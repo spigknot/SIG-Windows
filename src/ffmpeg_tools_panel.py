@@ -61,6 +61,7 @@ import smart_insert_planner
 import smart_insert_flac
 import smart_insert_wave
 from ffmpeg_recovery import RecoveryJob
+from video_convert_tab import VideoConvertTab
 from video_encoders import (
     CATALOG,
     ENCODER_ADVANCED_AUTO,
@@ -1188,6 +1189,7 @@ class FfmpegTaskTracker:
         self.app = app
         self.tasks: dict[str, dict[str, object]] = {task: {"progress": 0, "state": "pending", "detail": ""} for task in tasks}
         self.commands: list[tuple[list[object], bool]] = []
+        self.command_states: list[str | None] = []
         self.live_status = ""
         self.success_message = ""
         self.error_message = ""
@@ -1238,14 +1240,33 @@ class FfmpegTaskTracker:
             self.error_message = text
         self._render_later()
 
-    def command(self, command: list[object], *, probe: bool = False) -> None:
+    def command(self, command: list[object], *, probe: bool = False, track_state: bool = False) -> int:
         """Mantem cada comando FFmpeg executado visivel durante os updates.
 
         Guarda o comando CRU (argumentos reais) para que a numeração
         input/output e o agrupamento de sondas sejam aplicados na renderização,
         quando a sequência completa já é conhecida."""
         with self._lock:
+            idx = len(self.commands)
             self.commands.append((list(command), bool(probe)))
+            self.command_states.append("running" if track_state else None)
+        self._render_later()
+        return idx
+
+    def complete_command(self, index: int, succeeded: bool) -> None:
+        """Marca um comando especifico (por indice) como concluído (verde) ou falho."""
+        with self._lock:
+            if 0 <= index < len(self.command_states) and self.command_states[index] == "running":
+                self.command_states[index] = "done" if succeeded else "failed"
+        self._render_later()
+
+    def complete_last_command(self, succeeded: bool) -> None:
+        """Marca o último comando rastreado como concluído (verde) ou falho."""
+        with self._lock:
+            for index in range(len(self.command_states) - 1, -1, -1):
+                if self.command_states[index] == "running":
+                    self.command_states[index] = "done" if succeeded else "failed"
+                    break
         self._render_later()
 
     def _render_later(self):
@@ -1253,13 +1274,18 @@ class FfmpegTaskTracker:
             if self._scheduled:
                 return
             self._scheduled = True
-        self.app.root.after(100, self._render)
+        try:
+            self.app.root.after(100, self._render)
+        except Exception:
+            with self._lock:
+                self._scheduled = False
 
     def _render(self):
         with self._lock:
             self._scheduled = False
             tasks = [(name, dict(data)) for name, data in self.tasks.items()]
             commands = list(self.commands)
+            command_states = list(self.command_states)
             live, success, error = self.live_status, self.success_message, self.error_message
         box = self.app.activity_log
         if not box.winfo_exists():
@@ -1270,8 +1296,10 @@ class FfmpegTaskTracker:
         box.tag_configure("active", foreground="#1d2b2a")
         box.tag_configure("pending", foreground="#667371")
         box.tag_configure("error", foreground="#b3261e")
-        box.tag_configure("ffmpeg_command", foreground="#c99a2e")
         box.tag_configure(FFMPEG_COMMAND_BLOCK_TAG, foreground="#c99a2e")
+        box.tag_configure("ffmpeg_command", foreground="#c99a2e")
+        box.tag_configure("ffmpeg_command_done", foreground="#16833a")
+        box.tag_configure("ffmpeg_command_failed", foreground="#b3261e")
         for name, item in tasks:
             state, progress, detail = item["state"], int(item["progress"]), str(item["detail"])
             if state == "completed":
@@ -1296,7 +1324,14 @@ class FfmpegTaskTracker:
                 # arquivos; sondas consecutivas ficam em um único bloco.
                 if position and not (previous_probe and probe):
                     box.insert(END, "\n", block_tags)
-                box.insert(END, f"$ {rendered_command}\n", block_tags)
+                cmd_state = command_states[position] if position < len(command_states) else None
+                if cmd_state == "done":
+                    line_tags = (FFMPEG_COMMAND_BLOCK_TAG, "ffmpeg_command_done")
+                elif cmd_state == "failed":
+                    line_tags = (FFMPEG_COMMAND_BLOCK_TAG, "ffmpeg_command_failed")
+                else:
+                    line_tags = block_tags
+                box.insert(END, f"$ {rendered_command}\n", line_tags)
                 previous_probe = probe
         if live:
             box.insert(END, f"{live}\n", "active")
@@ -1305,6 +1340,167 @@ class FfmpegTaskTracker:
         elif success:
             box.insert(END, f"\nEstatísticas:\n{success}\n", "done")
         box.configure(state="disabled")
+
+
+def _format_bytes_compact(size: int) -> str:
+    value = max(0.0, float(size))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit in ("B", "KB") else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} GB"
+
+
+_AUDIO_OUTPUT_EXTENSIONS = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wma"}
+
+
+class ToolResultCard:
+    """Quadro verde compacto de conclusão ancorado no bottom da lateral esquerda."""
+
+    def __init__(
+        self,
+        panel: "FfmpegToolsPanel",
+        sidebar: ttk.Frame,
+        *,
+        default_open_label: str = "Abrir arquivo",
+        on_layout_change=None,
+    ) -> None:
+        self.panel = panel
+        self.root = panel.root
+        self.tk = panel.tk
+        self.sidebar = sidebar
+        self.default_open_label = default_open_label
+        self._on_layout_change = on_layout_change
+        self.last_output_path: Path | None = None
+        self.last_stats_text = ""
+        self.result_title_var = StringVar(master=self.root, value="")
+        self.result_stats_var = StringVar(master=self.root, value="")
+
+        self.result_pin = ttk.Frame(sidebar)
+        self.result_pin.pack(side=BOTTOM, fill=X)
+        self.result_card = self.tk.Frame(
+            self.result_pin,
+            background="#eef6f1",
+            highlightthickness=1,
+            highlightbackground="#9ccbb0",
+            padx=6,
+            pady=4,
+        )
+        self.tk.Label(
+            self.result_card,
+            textvariable=self.result_title_var,
+            background="#eef6f1",
+            foreground="#16833a",
+            font=("Segoe UI Semibold", 8),
+            anchor="w",
+        ).pack(fill=X)
+        self.result_stats_label = self.tk.Label(
+            self.result_card,
+            textvariable=self.result_stats_var,
+            background="#eef6f1",
+            foreground="#14532d",
+            font=("Segoe UI", 8),
+            anchor="w",
+            justify="left",
+            wraplength=FFMPEG_SIDEBAR_WIDTH - 28,
+        )
+        self.result_stats_label.pack(fill=X, pady=(2, 3))
+        res_actions = self.tk.Frame(self.result_card, background="#eef6f1")
+        res_actions.pack(fill=X)
+        res_actions.columnconfigure(0, weight=1, uniform="tool_res_btn")
+        res_actions.columnconfigure(1, weight=1, uniform="tool_res_btn")
+        self.open_output_file_button = ttk.Button(
+            res_actions, text=default_open_label, command=self.open_last_output_file,
+            style="Ffmpeg.Sidebar.TButton",
+        )
+        self.open_output_file_button.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self.open_output_folder_button = ttk.Button(
+            res_actions, text="Abrir pasta", command=self.open_last_output_folder,
+            style="Ffmpeg.Sidebar.TButton",
+        )
+        self.open_output_folder_button.grid(row=0, column=1, sticky="ew")
+
+    def clear(self) -> None:
+        self.last_output_path = None
+        self.last_stats_text = ""
+        if self.result_card.winfo_manager():
+            self.result_card.pack_forget()
+        if self._on_layout_change is not None:
+            self.root.after_idle(self._on_layout_change)
+
+    def show_single(
+        self,
+        output_path: Path | None,
+        stats_text: str,
+        *,
+        title: str | None = None,
+        open_label: str | None = None,
+    ) -> None:
+        self.last_output_path = output_path
+        self.last_stats_text = stats_text
+        if title:
+            self.result_title_var.set(title)
+        elif output_path is not None:
+            self.result_title_var.set(f"Concluído — {output_path.name}")
+        else:
+            self.result_title_var.set("Concluído")
+        compact_lines = [ln for ln in stats_text.splitlines() if ln.strip()][:5]
+        self.result_stats_var.set("\n".join(compact_lines))
+        if output_path is not None:
+            label = open_label or self.default_open_label
+            self.open_output_file_button.configure(text=label)
+            self.open_output_file_button.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+            self.open_output_folder_button.grid(row=0, column=1, columnspan=1, sticky="ew")
+        else:
+            self.open_output_file_button.grid_forget()
+            self.open_output_folder_button.grid(row=0, column=0, columnspan=2, sticky="ew")
+        if not self.result_card.winfo_manager():
+            self.result_card.pack(fill=X, pady=(0, 4))
+        if self._on_layout_change is not None:
+            self.root.after_idle(self._on_layout_change)
+
+    def show_batch(
+        self,
+        summary_text: str,
+        last_output: Path | None = None,
+        *,
+        title: str = "Concluído — lote",
+    ) -> None:
+        self.last_output_path = last_output
+        self.last_stats_text = summary_text
+        self.result_title_var.set(title)
+        compact_lines = [ln for ln in summary_text.splitlines() if ln.strip()][:5]
+        self.result_stats_var.set("\n".join(compact_lines))
+        self.open_output_file_button.grid_forget()
+        self.open_output_folder_button.grid(row=0, column=0, columnspan=2, sticky="ew")
+        if not self.result_card.winfo_manager():
+            self.result_card.pack(fill=X, pady=(0, 4))
+        if self._on_layout_change is not None:
+            self.root.after_idle(self._on_layout_change)
+
+    def open_last_output_file(self) -> None:
+        path = self.last_output_path
+        if path is None or not path.is_file():
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(path)
+            else:
+                webbrowser.open(path.as_uri())
+        except Exception as exc:
+            messagebox.showerror("FFmpeg", f"Não foi possível abrir o arquivo:\n{exc}")
+
+    def open_last_output_folder(self) -> None:
+        path = self.last_output_path
+        folder = path.parent if path is not None else self.panel.output_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == "nt":
+                os.startfile(folder)
+            else:
+                webbrowser.open(folder.as_uri())
+        except Exception as exc:
+            messagebox.showerror("FFmpeg", f"Não foi possível abrir a pasta:\n{exc}")
 
 
 class FfmpegToolsPanel:
@@ -1435,6 +1631,11 @@ class FfmpegToolsPanel:
         self.cancel_event = threading.Event()
         self.current_process: subprocess.Popen | None = None
         self.process_lock = threading.Lock()
+        self._extra_active_processes: set[subprocess.Popen] = set()
+        self._worker_custom_summary: str | None = None
+        self._worker_tool_name: str = ""
+        self._worker_candidate_outputs: list[Path] = []
+        self.tool_result_cards: dict[str, ToolResultCard] = {}
         self.acceleration: VideoAcceleration | None = None
         self.selected_acceleration_label = ""
         self.selected_video_quality = "Alta"
@@ -1446,6 +1647,10 @@ class FfmpegToolsPanel:
         self.encoder_advanced_var = StringVar(value=self.ENCODER_ADVANCED_AUTO_LABEL)
         self.encoder_effective_var = StringVar(value="Encoder de vídeo: detectando opções...")
         self.available_encoder_options: list[EncoderOption] = []
+        self.aac_encoder_available = True
+        self.convert_input: Path | None = None
+        self.convert_inputs: list[Path] = []
+        self.convert_tab_controller: VideoConvertTab | None = None
         self.worker_acceleration: VideoAcceleration | None = None
         self.encoder_help: dict[str, str] = {}
         self.video_quality_var = StringVar(value="Alta")
@@ -1629,6 +1834,7 @@ class FfmpegToolsPanel:
             state="readonly",
             width=12,
         )
+        self.encoder_advanced_combo.bind("<<ComboboxSelected>>", lambda _event: self._on_encoder_advanced_changed())
         self.encoder_advanced_label = ttk.Label(tool_tab_bar, text="Avançado:", style="Muted.TLabel")
         self.encoder_help_button = create_info_marker(tool_tab_bar, "Encoder de vídeo", self._encoder_help_text)
         self.encoder_effective_label = ttk.Label(encoder_message, textvariable=self.encoder_effective_var, style="Muted.TLabel", wraplength=730)
@@ -1671,13 +1877,14 @@ class FfmpegToolsPanel:
             ("Girar vídeo", "Girar"),
             ("Juntar áudios/vídeos", "Juntar"),
             ("Inserir áudio", "Inserir"),
+            ("Converter Vídeos", "Converter"),
             ("Limpar áudio", "Limpar"),
         )
         for name, display_name in tab_specs:
             button = self.tk.Label(
                 tool_tabs,
                 text=display_name,
-                width=ffmpeg_tab_width,
+                width=max(ffmpeg_tab_width, len(display_name) + 1),
                 height=1,
                 borderwidth=1,
                 relief="solid",
@@ -1696,6 +1903,7 @@ class FfmpegToolsPanel:
         self.join_tab = ttk.Frame(self.tool_content, padding=12)
         self.insert_tab = ttk.Frame(self.tool_content, padding=12)
         self.clean_tab = ttk.Frame(self.tool_content, padding=12)
+        self.convert_tab = ttk.Frame(self.tool_content, padding=12)
         self.ffmpeg_tool_frames = {
             "Cortar": self.cut_tab,
             "Extrair áudio": self.extract_tab,
@@ -1703,6 +1911,7 @@ class FfmpegToolsPanel:
             "Juntar áudios/vídeos": self.join_tab,
             "Inserir áudio": self.insert_tab,
             "Limpar áudio": self.clean_tab,
+            "Converter Vídeos": self.convert_tab,
         }
 
         self._build_cut_tab()
@@ -1711,6 +1920,7 @@ class FfmpegToolsPanel:
         self._build_join_tab()
         self._build_insert_tab()
         self._build_clean_tab()
+        self._build_convert_tab()
         self._select_ffmpeg_tool("Cortar")
 
         bottom = ttk.Frame(frame)
@@ -1760,6 +1970,24 @@ class FfmpegToolsPanel:
         name = ttk.Label(row, textvariable=variable, style="Muted.TLabel", width=1, anchor="w")
         name.pack(fill=X, pady=(6, 0))
         create_tooltip(name, variable.get)
+
+    def _attach_tool_result_card(
+        self,
+        tool_key: str,
+        sidebar: ttk.Frame,
+        *,
+        default_open_label: str = "Abrir arquivo",
+        on_layout_change=None,
+    ) -> ToolResultCard:
+        card = ToolResultCard(
+            self, sidebar, default_open_label=default_open_label, on_layout_change=on_layout_change,
+        )
+        cards = getattr(self, "tool_result_cards", None)
+        if cards is None:
+            cards = {}
+            self.tool_result_cards = cards
+        cards[tool_key] = card
+        return card
 
     def _output_buttons(self, row) -> None:
         button = ttk.Button(row, text="Abrir Pasta", command=self.open_or_choose_output_dir,
@@ -2523,6 +2751,7 @@ class FfmpegToolsPanel:
         self.cut_audio_hint_var = StringVar(master=self.root, value="")
         ttk.Label(sidebar, textvariable=self.cut_audio_hint_var, style="Muted.TLabel",
                   wraplength=FFMPEG_SIDEBAR_WIDTH - 16).pack(fill=X, pady=(4, 0))
+        self._attach_tool_result_card("cut", sidebar, default_open_label="Abrir vídeo")
         self._output_buttons(output)
         self._output_path_row(output)
         self._update_cut_controls()
@@ -2566,6 +2795,7 @@ class FfmpegToolsPanel:
         self.extract_rate_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_extract_bitrate_choices())
         self.extract_channels_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_extract_bitrate_choices())
         self._on_extract_format_changed()
+        self._attach_tool_result_card("extract", sidebar, default_open_label="Abrir áudio")
         self._output_buttons(output)
         self._output_path_row(output)
 
@@ -2616,6 +2846,7 @@ class FfmpegToolsPanel:
         self.rotate_device_limit_var = StringVar(value="")
         self.rotate_device_limit_label = ttk.Label(sidebar, textvariable=self.rotate_device_limit_var,
                                                    foreground="#b3261e", wraplength=FFMPEG_SIDEBAR_WIDTH - 16)
+        self._attach_tool_result_card("rotate", sidebar, default_open_label="Abrir vídeo")
         self._output_buttons(output)
         self._output_path_row(output)
         self._update_rotate_control_state()
@@ -2718,6 +2949,9 @@ class FfmpegToolsPanel:
             (self.join_audio_policy_combo, self.join_audio_policy_var),
         ):
             create_tooltip(combo, variable.get)
+        self._attach_tool_result_card(
+            "join", sidebar, default_open_label="Abrir vídeo", on_layout_change=self._fit_join_list,
+        )
         self._output_buttons(output)
         self._output_path_row(output)
         self._update_join_controls()
@@ -2781,6 +3015,7 @@ class FfmpegToolsPanel:
             "Sem reencodar, o ponto pode variar até o frame/pacote disponível e transições não são aplicadas. "
             "Quando uma transição está ativa, a prévia usa o mesmo filtro da saída.",
         )
+        self._attach_tool_result_card("insert_audio", sidebar, default_open_label="Abrir áudio")
         self._output_buttons(output)
         self._output_path_row(output)
 
@@ -2800,12 +3035,20 @@ class FfmpegToolsPanel:
             sidebar, text="Saída: WAV PCM\nTaxa e canais preservados da fonte.",
             style="Muted.TLabel", wraplength=FFMPEG_SIDEBAR_WIDTH - 16, justify="left",
         ).pack(fill=X, pady=(6, 0))
+        self._attach_tool_result_card("clean", sidebar, default_open_label="Abrir áudio")
+        self._output_buttons(output)
+        self._output_path_row(output)
+
+    def _build_convert_tab(self) -> None:
+        sidebar, workspace, output = self._tool_columns(self.convert_tab)
+        self.convert_tab_controller = VideoConvertTab(self, sidebar, workspace)
         self._output_buttons(output)
         self._output_path_row(output)
 
     PREVIEW_TOOL_KEYS = {
         "Cortar": "cut", "Extrair áudio": "extract", "Girar vídeo": "rotate",
         "Juntar áudios/vídeos": "join", "Inserir áudio": "insert_audio", "Limpar áudio": "clean",
+        "Converter Vídeos": "convert",
     }
 
     def _select_ffmpeg_tool(self, selected: str) -> None:
@@ -2828,6 +3071,8 @@ class FfmpegToolsPanel:
         self._refresh_encoder_control_state()
         self._fit_visible_preview_stages()
         self._refresh_effective_encoder_label()
+        if selected == "Converter Vídeos" and getattr(self, "convert_tab_controller", None) is not None:
+            self.convert_tab_controller.on_tab_selected()
 
     def _fit_visible_preview_stages(self) -> None:
         """Reencaixa os palcos da aba visível (largura/altura só existem mapeadas)."""
@@ -2835,7 +3080,11 @@ class FfmpegToolsPanel:
         if active is None:
             return
         for canvas, parent in list(self.preview_parents.items()):
-            if parent.winfo_toplevel() is active.winfo_toplevel() and str(parent).startswith(str(active) + "."):
+            if (
+                parent.winfo_manager()
+                and parent.winfo_toplevel() is active.winfo_toplevel()
+                and str(parent).startswith(str(active) + ".")
+            ):
                 self.root.after_idle(lambda target=canvas: self._fit_preview_stage(target))
 
     @staticmethod
@@ -2907,6 +3156,9 @@ class FfmpegToolsPanel:
             else:
                 has_reencode = False
             return not is_audio_only and has_reencode
+        if tool == "Converter Vídeos":
+            ctrl = getattr(self, "convert_tab_controller", None)
+            return ctrl.uses_video_encoder() if ctrl is not None else True
         return False
 
     ENCODER_ADVANCED_AUTO_LABEL = "Automático"
@@ -2936,6 +3188,16 @@ class FfmpegToolsPanel:
 
     def _on_encoder_path_changed(self) -> None:
         self._refresh_encoder_control_state()
+        self._refresh_effective_encoder_label()
+        ctrl = getattr(self, "convert_tab_controller", None)
+        if ctrl is not None:
+            ctrl.on_encoder_settings_changed()
+
+    def _on_encoder_advanced_changed(self) -> None:
+        self._refresh_effective_encoder_label()
+        ctrl = getattr(self, "convert_tab_controller", None)
+        if ctrl is not None:
+            ctrl.on_encoder_settings_changed()
 
     def _encoder_help_text(self) -> str:
         return (
@@ -2996,6 +3258,10 @@ class FfmpegToolsPanel:
         if tool == "Girar vídeo":
             media = getattr(self, "rotate_media_profile", None)
             return self._preserved_codec(media), self._rotate_job_seconds()
+        if tool == "Converter Vídeos":
+            ctrl = getattr(self, "convert_tab_controller", None)
+            if ctrl is not None:
+                return ctrl.task_codec_and_seconds()
         return "h264", 0.0
 
     def _resolve_task_encoder(self, tool: str) -> VideoAcceleration | None:
@@ -3045,22 +3311,64 @@ class FfmpegToolsPanel:
 
     def _refresh_encoder_control_state(self) -> None:
         uses_video_encoder = self._current_tool_uses_video_encoder()
+        is_convert = self.active_tool_var.get() == "Converter Vídeos"
 
         has_encoder = bool(self.available_accelerations)
         if not hasattr(self, "acceleration_combo") or not hasattr(self, "quality_label"):
             return
+        # Na subaba Converter Vídeos, qualidade/bitrate e velocidade pertencem aos
+        # controles próprios da ferramenta (evita controles concorrentes na barra).
+        speed_help = getattr(self, "speed_help_button", None)
+        speed_menu = getattr(self, "speed_menu_button", None)
+        speed_lbl = getattr(self, "speed_label", None)
+        if is_convert:
+            for widget in (speed_help, speed_menu, speed_lbl):
+                if widget is not None:
+                    widget.pack_forget()
+            self.quality_menu_button.pack_forget()
+            self.quality_label.pack_forget()
+            self.quality_help_button.pack_forget()
+            if not uses_video_encoder or not has_encoder:
+                self.acceleration_combo.configure(state="disabled")
+                self._forget_encoder_extras()
+                return
+            self.acceleration_combo.configure(state="readonly")
+            ajuda = self._encoder_extra("encoder_help_button")
+            if ajuda is not None and not ajuda.winfo_ismapped():
+                ajuda.pack(side=RIGHT, padx=(4, 0), pady=(2, 0))
+            self._refresh_encoder_advanced_controls()
+            return
+
+        need_restore_speed = speed_lbl is not None and not speed_lbl.winfo_manager()
+        if need_restore_speed:
+            self.quality_menu_button.pack_forget()
+            self.quality_label.pack_forget()
+            self.quality_help_button.pack_forget()
+            self._forget_encoder_extras()
         if not uses_video_encoder or not has_encoder:
             self.acceleration_combo.configure(state="disabled")
             self.quality_menu_button.pack_forget()
             self.quality_label.pack_forget()
             self.quality_help_button.pack_forget()
             self._forget_encoder_extras()
+            if need_restore_speed:
+                if speed_help is not None:
+                    speed_help.pack(side=RIGHT, padx=(4, 0), pady=(2, 0))
+                if speed_menu is not None:
+                    speed_menu.pack(side=RIGHT, pady=(2, 0))
+                speed_lbl.pack(side=RIGHT, padx=(12, 4), pady=(4, 0))
             return
         self.acceleration_combo.configure(state="readonly")
         if not self.quality_label.winfo_ismapped():
             self.quality_help_button.pack(side=RIGHT, padx=(4, 0), pady=(2, 0))
             self.quality_menu_button.pack(side=RIGHT, pady=(2, 0))
             self.quality_label.pack(side=RIGHT, padx=(12, 4), pady=(4, 0))
+        if need_restore_speed:
+            if speed_help is not None:
+                speed_help.pack(side=RIGHT, padx=(4, 0), pady=(2, 0))
+            if speed_menu is not None:
+                speed_menu.pack(side=RIGHT, pady=(2, 0))
+            speed_lbl.pack(side=RIGHT, padx=(12, 4), pady=(4, 0))
         ajuda = self._encoder_extra("encoder_help_button")
         if ajuda is not None and not ajuda.winfo_ismapped():
             ajuda.pack(side=RIGHT, padx=(4, 0), pady=(2, 0))
@@ -5177,6 +5485,9 @@ class FfmpegToolsPanel:
             self.output_dir = Path(chosen)
             self.output_dir_var.set(str(self.output_dir))
             self.output_dir_chosen = True
+            ctrl = getattr(self, "convert_tab_controller", None)
+            if ctrl is not None:
+                ctrl.on_output_dir_changed()
 
     def open_or_choose_output_dir(self) -> None:
         if self.output_dir_chosen:
@@ -5207,6 +5518,9 @@ class FfmpegToolsPanel:
             self._update_cut_controls()
         if hasattr(self, "join_reencode_check"):
             self._update_join_controls()
+        ctrl = getattr(self, "convert_tab_controller", None)
+        if ctrl is not None:
+            ctrl.set_running(running)
 
     def _append_log(self, message: str) -> None:
         # Avisos de ajuste automático (transição reduzida, fallback de paralelo, etc.)
@@ -5243,7 +5557,10 @@ class FfmpegToolsPanel:
                     self.max_progress_seen = max(self.max_progress_seen, safe_progress)
                     safe_progress = self.max_progress_seen
                 self.progress_var.set(safe_progress)
-        self.root.after(0, apply)
+        try:
+            self.root.after(0, apply)
+        except Exception:
+            pass
 
     def _log_saved_output(self) -> None:
         """Conclusão da ferramenta: só no log de atividade (padrão verde automático)."""
@@ -5326,6 +5643,16 @@ class FfmpegToolsPanel:
             return
         if tool == "Juntar áudios/vídeos" and not self._ask_join_rotation():
             return
+        convert = getattr(self, "convert_tab_controller", None) if tool == "Converter Vídeos" else None
+        if convert is not None:
+            if convert.probing:
+                messagebox.showinfo("sig", "Aguarde a leitura das informações do vídeo terminar.")
+                return
+            count_error = convert.parallel_count_error()
+            if count_error:
+                messagebox.showwarning("Converter Vídeos", count_error, parent=self.root)
+                convert.parallel_segments_entry.focus_set()
+                return
         if not self._confirm_preview_selection(tool):
             return
         if not self._confirm_clean_strong():
@@ -5367,6 +5694,8 @@ class FfmpegToolsPanel:
                 for option in self.available_encoder_options
             ],
         }
+        if tool == "Converter Vídeos" and getattr(self, "convert_tab_controller", None) is not None:
+            self.worker_options.update(self.convert_tab_controller.capture_worker_snapshot())
         workers = {
             "Cortar": self._cut_worker,
             "Extrair áudio": self._extract_worker,
@@ -5374,21 +5703,25 @@ class FfmpegToolsPanel:
             "Juntar áudios/vídeos": self._join_worker,
             "Inserir áudio": self._insert_worker,
             "Limpar áudio": self._clean_worker,
+            "Converter Vídeos": self._convert_worker,
         }
         worker = workers.get(tool)
         if worker is None:
             return
         from app_env import settings_path
         fields = {}
-        for name in ("cut_input", "rotate_input", "insert_main_input", "insert_secondary_input", "clean_input"):
+        for name in ("cut_input", "rotate_input", "insert_main_input", "insert_secondary_input", "clean_input", "convert_input"):
             value = getattr(self, name, None)
             fields[name] = str(value) if value else None
         fields["extract_inputs"] = [str(p) for p in self.extract_inputs]
         fields["join_inputs"] = [str(p) for p in self.join_inputs]
+        fields["convert_inputs"] = [str(p) for p in self.convert_inputs]
+        convert_selected = list(self.convert_inputs) if self.convert_inputs else ([self.convert_input] if self.convert_input else [])
         selected_inputs = {
             "Cortar": [self.cut_input], "Extrair áudio": self.extract_inputs,
             "Girar vídeo": [self.rotate_input], "Juntar áudios/vídeos": self.join_inputs,
             "Inserir áudio": [self.insert_main_input, self.insert_secondary_input], "Limpar áudio": [self.clean_input],
+            "Converter Vídeos": convert_selected,
         }[tool]
         request = {"tool": tool, "output_dir": str(self.output_dir), "fields": fields,
                    "options": self.worker_options, "insertion": self.insert_timeline.insertion,
@@ -5402,6 +5735,13 @@ class FfmpegToolsPanel:
 
     def _launch_ffmpeg_worker(self, worker, tool) -> None:
         self.cancel_event.clear()
+        self._worker_custom_summary = None
+        self._worker_tool_name = tool
+        self._worker_candidate_outputs = []
+        tool_key = self.PREVIEW_TOOL_KEYS.get(tool, "")
+        card = (getattr(self, "tool_result_cards", None) or {}).get(tool_key)
+        if card is not None:
+            card.clear()
         self.progress_var.set(0)
         self.max_progress_seen = 0
         self.task_started_at = time.monotonic()
@@ -5430,8 +5770,11 @@ class FfmpegToolsPanel:
             if tool_uses_video_encoder is None:
                 tool_uses_video_encoder = self._current_tool_uses_video_encoder()
             if tool_uses_video_encoder:
-                quality = getattr(self, "selected_video_quality", None) or self.video_quality_var.get()
-                self._set_status(f"Encoder selecionado: {self.acceleration.label}; qualidade: {quality}", 0)
+                if worker == self._convert_worker:
+                    self._set_status(f"Encoder selecionado: {self.acceleration.label}", 0)
+                else:
+                    quality = getattr(self, "selected_video_quality", None) or self.video_quality_var.get()
+                    self._set_status(f"Encoder selecionado: {self.acceleration.label}; qualidade: {quality}", 0)
             else:
                 self._set_status("Preparando processamento.", 0)
             worker()
@@ -5442,7 +5785,11 @@ class FfmpegToolsPanel:
                 self._log_saved_output()
                 elapsed = max(.001, time.monotonic() - self.task_started_at)
                 encoder = self.acceleration.encoder if (self.acceleration and tool_uses_video_encoder) else "não aplicável"
-                self.task_tracker.success(f"Tempo de processamento: {elapsed:.1f}s\nEncoder: {encoder}") if self.task_tracker else None
+                custom_summary = getattr(self, "_worker_custom_summary", None)
+                summary = custom_summary or f"Tempo de processamento: {elapsed:.1f}s\nEncoder: {encoder}"
+                self.task_tracker.success(summary) if self.task_tracker else None
+                if worker != self._convert_worker:
+                    self._publish_tool_result_card(elapsed, encoder, bool(tool_uses_video_encoder))
         except Cancelled:
             if getattr(self, "recovery_job", None): self.recovery_job.finish("cancelled")
             self._set_status("Operação cancelada.")
@@ -5467,13 +5814,15 @@ class FfmpegToolsPanel:
             job = RecoveryJob.load(pending[0])
             request = job.state["request"]
             workers = {"Cortar": self._cut_worker, "Extrair áudio": self._extract_worker, "Girar vídeo": self._rotate_worker,
-                       "Juntar áudios/vídeos": self._join_worker, "Inserir áudio": self._insert_worker, "Limpar áudio": self._clean_worker}
+                       "Juntar áudios/vídeos": self._join_worker, "Inserir áudio": self._insert_worker, "Limpar áudio": self._clean_worker,
+                       "Converter Vídeos": self._convert_worker}
             worker = workers[request["tool"]]
-            for name in ("cut_input", "rotate_input", "insert_main_input", "insert_secondary_input", "clean_input"):
+            for name in ("cut_input", "rotate_input", "insert_main_input", "insert_secondary_input", "clean_input", "convert_input"):
                 raw = request["fields"].get(name)
                 setattr(self, name, Path(raw) if raw else None)
             self.extract_inputs = [Path(p) for p in request["fields"].get("extract_inputs", [])]
             self.join_inputs = [Path(p) for p in request["fields"].get("join_inputs", [])]
+            self.convert_inputs = [Path(p) for p in request["fields"].get("convert_inputs", [])]
             self.join_media_profiles = {}
             self.cut_media_profile = self.rotate_media_profile = None
             self.worker_options = request["options"]
@@ -5510,7 +5859,162 @@ class FfmpegToolsPanel:
     def _recoverable_output(self, base: Path, suffix: str, extension: str) -> Path:
         job = getattr(self, "recovery_job", None)
         factory = lambda: self._safe_output(base, suffix, extension)
-        return job.allocate("output:" + str(base) + suffix + extension, factory) if job else factory()
+        result = job.allocate("output:" + str(base) + suffix + extension, factory) if job else factory()
+        if hasattr(self, "_worker_candidate_outputs"):
+            self._worker_candidate_outputs.append(result)
+        return result
+
+    @staticmethod
+    def _safe_file_size(path: Path | None) -> int | None:
+        if path is None:
+            return None
+        try:
+            if path.is_file():
+                return path.stat().st_size
+        except OSError:
+            return None
+        return None
+
+    def _format_tool_result_card(
+        self,
+        tool_key: str,
+        outputs: list[Path],
+        elapsed: float,
+        encoder: str,
+        uses_video_encoder: bool,
+    ) -> tuple[bool, str | None, str, Path | None, str]:
+        opts = getattr(self, "worker_options", None) or {}
+        primary = outputs[-1] if outputs else None
+        open_label = (
+            "Abrir áudio"
+            if (primary is not None and primary.suffix.lower() in _AUDIO_OUTPUT_EXTENSIONS)
+            else "Abrir vídeo"
+        )
+        lines: list[str] = []
+
+        if tool_key == "extract" and len(outputs) > 1:
+            total_inputs = max(len(outputs), len(getattr(self, "extract_inputs", []) or []))
+            lines.append(f"Arquivos: {len(outputs)} de {total_inputs} extraído(s)")
+            lines.append(f"Tempo: {elapsed:.1f}s")
+            total_size = sum(s for p in outputs if (s := self._safe_file_size(p)) is not None)
+            if total_size > 0:
+                lines.append(f"Tamanho total: {_format_bytes_compact(total_size)}")
+            ext = str(opts.get("extract_extension") or "").upper()
+            if ext:
+                lines.append(f"Formato: {ext}")
+            return True, "Concluído — lote", "\n".join(lines), primary, open_label
+
+        lines.append(f"Tempo: {elapsed:.1f}s")
+        out_size = self._safe_file_size(primary)
+
+        if tool_key == "cut":
+            try:
+                s_val = self._seconds(str(opts.get("cut_start") or ""), "Início", True)
+                e_val = self._seconds(str(opts.get("cut_end") or ""), "Fim", True)
+                if s_val is not None and e_val is not None and e_val > s_val:
+                    lines.append(f"Trecho: {self._clock(e_val - s_val)}")
+            except Exception:
+                pass
+            in_size = self._safe_file_size(getattr(self, "cut_input", None))
+            if in_size is not None and out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            cut_mode = str(opts.get("cut_mode") or "").strip()
+            if cut_mode:
+                lines.append(f"Modo: {cut_mode}")
+            if uses_video_encoder and encoder and encoder != "não aplicável":
+                lines.append(f"Encoder: {encoder}")
+
+        elif tool_key == "extract":
+            ext = str(opts.get("extract_extension") or "").upper()
+            rate = str(opts.get("extract_rate") or "")
+            channels = str(opts.get("extract_channels") or "")
+            if ext:
+                detail = f" ({rate} Hz, {channels}ch)" if (rate and channels) else ""
+                lines.append(f"Formato: {ext}{detail}")
+            src = self.extract_inputs[0] if len(getattr(self, "extract_inputs", []) or []) == 1 else None
+            in_size = self._safe_file_size(src)
+            if in_size is not None and out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            open_label = "Abrir áudio"
+
+        elif tool_key == "rotate":
+            in_size = self._safe_file_size(getattr(self, "rotate_input", None))
+            if in_size is not None and out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            if opts.get("rotate_metadata") and not opts.get("rotate_crop"):
+                lines.append("Modo: Somente metadados")
+            elif uses_video_encoder and encoder and encoder != "não aplicável":
+                lines.append(f"Encoder: {encoder}")
+            open_label = "Abrir vídeo"
+
+        elif tool_key == "join":
+            clip_count = len(getattr(self, "join_inputs", []) or [])
+            if clip_count:
+                lines.insert(0, f"Clipes: {clip_count} unido(s)")
+            if out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            if opts.get("join_smart"):
+                lines.append("Modo: SmartJoin")
+            elif opts.get("join_reencode"):
+                lines.append("Modo: Reencode Completo")
+            else:
+                lines.append("Modo: Cópia direta")
+            if uses_video_encoder and encoder and encoder != "não aplicável":
+                lines.append(f"Encoder: {encoder}")
+
+        elif tool_key == "insert_audio":
+            in_size = self._safe_file_size(getattr(self, "insert_main_input", None))
+            if in_size is not None and out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            if opts.get("insert_smart"):
+                lines.append("Modo: Smart Insert")
+            elif opts.get("insert_reencode"):
+                lines.append("Modo: Reencode Completo")
+            else:
+                lines.append("Modo: Cópia direta")
+            open_label = "Abrir áudio"
+
+        elif tool_key == "clean":
+            clean_mode = str(opts.get("clean_mode") or "equilibrado").capitalize()
+            lines.append(f"Filtro: {clean_mode}")
+            in_size = self._safe_file_size(getattr(self, "clean_input", None))
+            if in_size is not None and out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            open_label = "Abrir áudio"
+
+        return False, None, "\n".join(lines), primary, open_label
+
+    def _publish_tool_result_card(self, elapsed: float, encoder: str, uses_video_encoder: bool) -> None:
+        tool_name = getattr(self, "_worker_tool_name", "")
+        tool_key = self.PREVIEW_TOOL_KEYS.get(tool_name, "")
+        card = (getattr(self, "tool_result_cards", None) or {}).get(tool_key)
+        if card is None:
+            return
+        candidates = list(dict.fromkeys(getattr(self, "_worker_candidate_outputs", []) or []))
+        existing = [p for p in candidates if p.is_file()]
+        outputs = existing or (candidates[-1:] if candidates else [])
+        is_batch, title, stats_text, primary, open_label = self._format_tool_result_card(
+            tool_key, outputs, elapsed, encoder, uses_video_encoder,
+        )
+        def apply():
+            if is_batch:
+                card.show_batch(stats_text, primary, title=title or "Concluído — lote")
+            else:
+                card.show_single(primary, stats_text, title=title, open_label=open_label)
+        try:
+            self.root.after(0, apply)
+        except Exception:
+            pass
 
     def _publish_completed_output(self, staged: Path, output: Path) -> None:
         job = getattr(self, "recovery_job", None)
@@ -5564,6 +6068,18 @@ class FfmpegToolsPanel:
         variable = getattr(self, variable_name, None)
         return variable.get() if variable is not None else default
 
+    def _register_extra_process(self, process: subprocess.Popen) -> None:
+        with self.process_lock:
+            self._extra_active_processes.add(process)
+        with self.app.process_lock:
+            self.app.active_processes.add(process)
+
+    def _unregister_extra_process(self, process: subprocess.Popen) -> None:
+        with self.process_lock:
+            self._extra_active_processes.discard(process)
+        with self.app.process_lock:
+            self.app.active_processes.discard(process)
+
     def cancel(self) -> None:
         if not self.running:
             return
@@ -5571,14 +6087,18 @@ class FfmpegToolsPanel:
         self._set_status("Cancelando...")
         with self.process_lock:
             process = self.current_process
-        if process:
+            extras = list(self._extra_active_processes)
+        for proc in ([process] if process else []) + extras:
             try:
-                process.terminate()
+                proc.terminate()
             except Exception:
                 pass
 
     def shutdown(self) -> None:
         self.preview_shutting_down = True
+        ctrl = getattr(self, "convert_tab_controller", None)
+        if ctrl is not None:
+            ctrl.shutdown()
         self.cancel()
         self._stop_preview()
         for pending in [self.preview_poll_after_id, *self.preview_paint_after_ids.values()]:
@@ -5657,6 +6177,9 @@ class FfmpegToolsPanel:
                 self.acceleration_var.set(PATH_LABELS[ENCODER_PATH_GPU])
             self._refresh_encoder_control_state()
             self._refresh_effective_encoder_label()
+            ctrl = getattr(self, "convert_tab_controller", None)
+            if ctrl is not None:
+                ctrl.on_encoder_settings_changed()
 
         self.root.after(0, apply)
 
@@ -5675,6 +6198,7 @@ class FfmpegToolsPanel:
             encoders = (result.stdout + result.stderr).lower()
         except Exception:
             encoders = ""
+        self.aac_encoder_available = bool(re.search(r"(?m)^\s*a\S{5}\s+aac\b", encoders)) if encoders else True
         return [self._catalog_video_acceleration(option) for option in self._probe_catalog(encoders)]
 
     def _probe_catalog(self, encoders: str) -> list[EncoderOption]:
@@ -5925,6 +6449,8 @@ class FfmpegToolsPanel:
             "nvenc", "cuda", "qsv", "mfx", "amf", "vaapi", "d3d11", "d3d12",
             "hardware device", "device setup failed", "encoder initialization",
             "initializing output stream", "no capable devices", "session limit",
+            "initializeencoder failed", "openencodesessionex failed",
+            "frame dimension", "minimum supported",
         )
         return any(marker in lower for marker in markers)
 
@@ -9065,3 +9591,9 @@ class FfmpegToolsPanel:
         format_args = ["-ar", str(media.audio_rate), "-ac", str(media.audio_channels)]
         command = [str(self._ffmpeg()), "-hide_banner", "-y", "-i", str(source), "-vn", "-map", "0:a:0", "-af", filter_value, "-c:a", "pcm_s16le", *format_args, "-f", "wav", str(output)]
         self._execute(command, "Limpando áudio", 1, 1, media.duration)
+
+    def _convert_worker(self) -> None:
+        ctrl = getattr(self, "convert_tab_controller", None)
+        if ctrl is None:
+            raise RuntimeError("Subaba Converter Vídeos não inicializada.")
+        ctrl.run_worker()

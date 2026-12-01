@@ -70,6 +70,9 @@ Ambiente ...... app_env.py
 | `ui_widgets.py` | Widgets reutilizaveis (`create_tooltip`, `PreviewIconButton`) | Regra de negocio |
 | `ffmpeg_tools_panel.py` | Aba FFmpeg: conversao, corte, juncao, aceleracao, player, linha do tempo | STT/transcricao |
 | `ffmpeg_recovery.py` | Checkpoints locais, integridade de entradas e reutilização das etapas FFmpeg concluídas | UI, execução de FFmpeg |
+| `video_conversion.py` | Regras puras do Converter (metadados, presets, estimativas, perfis de concorrência e threads, comandos FFmpeg, estatísticas) | UI, execução de processos |
+| `video_conversion_queue.py` | Fila adaptativa: retentativas individuais, redução de concorrência e cancelamento | UI, comandos FFmpeg |
+| `video_convert_tab.py` | Subaba Converter: UI desktop, sondagem, execução FFmpeg e publicação dos resultados validados | Regras puras (estão em `video_conversion`), STT |
 | `smart_cut_planner.py` | Intervalos e fronteiras de GOP do SmartCut pelos timestamps dos pacotes | UI, execução de FFmpeg |
 | `smart_insert_planner.py` | Duração e limites de pacotes/amostras do Smart Insert de áudio | UI, execução de FFmpeg |
 | `smart_insert_flac.py` | Remontagem dos headers e metadados FLAC, preservando subframes comprimidos | UI, encode de áudio |
@@ -85,6 +88,7 @@ Ambiente ...... app_env.py
 - **Adicionar uma configuracao**: chave + default em `DEFAULT_SETTINGS`
   (`providers.py`); normalizacao em `settings_store.normalize_settings`;
   campo na aba Configuracoes em `sig_app.py`.
+- **Mudar padrões de CPU/GPU ou retentativas do Converter**: ver [design do Converter](design-converter-adaptativo.md).
 - **Mudar formato de log de comando FFmpeg**: `log_formatting.py`.
 - **Mudar texto de relatorio/status**: `reporting.py`.
 - **Mudar modelo Word / PDF**: `documents.py` (+ pasta `modelos/`).

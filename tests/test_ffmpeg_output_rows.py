@@ -35,6 +35,7 @@ ABAS = (
     "_build_join_tab",
     "_build_insert_tab",
     "_build_clean_tab",
+    "_build_convert_tab",
 )
 
 

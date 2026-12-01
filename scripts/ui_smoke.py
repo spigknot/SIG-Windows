@@ -1002,6 +1002,7 @@ def _check_ffmpeg_output_rows(app, root) -> None:
             ("Juntar áudios/vídeos", panel.join_tab),
             ("Inserir áudio", panel.insert_tab),
             ("Limpar áudio", panel.clean_tab),
+            ("Converter Vídeos", panel.convert_tab),
         ):
             panel._select_ffmpeg_tool(ferramenta)
             root.update()
@@ -1325,6 +1326,117 @@ def _check_ffmpeg_encoder_selector(app, root) -> None:
             if trecho not in texto:
                 raise RuntimeError(f"a explicacao do encoder nao fala de {trecho!r}")
     finally:
+        if not mapeado:
+            root.withdraw()
+
+
+def _check_ffmpeg_convert_tab(app, root) -> None:
+    """Subaba Converter Vídeos: painel esquerdo compacto, player individual e modo batch."""
+    import video_conversion as vc
+    from pathlib import Path
+    from video_encoders import catalog_options
+    from ffmpeg_tools_panel import VideoAcceleration
+
+    panel = app.ffmpeg_tools
+    ctrl = getattr(panel, "convert_tab_controller", None)
+    if ctrl is None:
+        raise RuntimeError("subaba Converter Vídeos não foi inicializada no painel FFmpeg")
+    if "Converter Vídeos" not in panel.ffmpeg_tab_buttons:
+        raise RuntimeError("botão da subaba Converter Vídeos ausente na barra FFmpeg")
+    if panel.ffmpeg_tab_buttons["Converter Vídeos"].cget("text") != "Converter":
+        raise RuntimeError("rótulo da aba deveria ser apenas 'Converter'")
+    if list(panel.ffmpeg_tab_buttons).index("Converter Vídeos") > list(panel.ffmpeg_tab_buttons).index("Limpar áudio"):
+        raise RuntimeError("aba Converter deveria vir antes da aba Limpar")
+    if hasattr(ctrl, "command_text"):
+        raise RuntimeError("pré-visualização de comandos FFmpeg deveria ter sido removida")
+
+    app.select_main_tab("ffmpeg")
+    mapeado = bool(root.winfo_ismapped())
+    if not mapeado:
+        root.deiconify()
+        root.update()
+    saved_opts = list(panel.available_encoder_options)
+    saved_accs = list(panel.available_accelerations)
+    try:
+        panel.available_encoder_options = catalog_options()
+        panel.available_accelerations = [
+            VideoAcceleration("nvenc", "NVENC (NVIDIA)", "h264_nvenc"),
+            VideoAcceleration("cpu", "CPU", "libx264"),
+        ]
+        panel._select_ffmpeg_tool("Converter Vídeos")
+        root.update()
+        if panel.active_tool_var.get() != "Converter Vídeos":
+            raise RuntimeError("não foi possível selecionar a subaba Converter Vídeos")
+
+        meta = vc.VideoMeta(1920, 1080, 0, "h264", 1, "aac", 60_000, 60_000_000, 8_000_000, 128_000, 60.0)
+        sample = Path("video_smoke_teste.mp4")
+        ctrl._probe_generation += 1
+        ctrl._on_probe_success(ctrl._probe_generation, sample, meta)
+        root.update()
+        if "(Atual)" not in ctrl.resolution_var.get():
+            raise RuntimeError(f"resolução inicial sem sufixo (Atual): {ctrl.resolution_var.get()!r}")
+        if "(Atual)" not in ctrl.fps_var.get():
+            raise RuntimeError(f"FPS inicial sem sufixo (Atual): {ctrl.fps_var.get()!r}")
+        if "Resolução: 1920 × 1080 (1,78:1)" not in ctrl.source_info_var.get():
+            raise RuntimeError(f"informações do vídeo sem resolução/proporção: {ctrl.source_info_var.get()!r}")
+        if not ctrl.single_view.winfo_ismapped():
+            raise RuntimeError("player individual não está visível na área direita")
+
+        if ctrl.advanced_card.winfo_manager() != "pack":
+            raise RuntimeError("Configurações avançadas deveria estar sempre visível no painel esquerdo")
+        if ctrl.advanced_title_label.cget("text") != "Configurações avançadas":
+            raise RuntimeError("título das configurações avançadas ausente ou alterado")
+        if ctrl.parallel_check.cget("text") != "Paralelismo":
+            raise RuntimeError("checkbox paralelo deveria se chamar 'Paralelismo'")
+
+        ctrl.apply_preset(vc.Preset.SHARE)
+        root.update()
+        est_txt = ctrl.estimate_var.get()
+        if "Economia:" not in est_txt or "Modo:" in est_txt or "Bitrate:" in est_txt:
+            raise RuntimeError(f"estimativa deveria ter só Tamanho + Economia no preset Compartilhar: {est_txt!r}")
+        if not ctrl.parallel_auto_var.get() or not ctrl.parallel_summary_var.get().startswith("Padrão: "):
+            raise RuntimeError("estratégia automática e seu padrão devem aparecer no Converter")
+        if not ctrl.threads_button.winfo_ismapped() or "-filter_threads " not in ctrl.parallel_summary_var.get():
+            raise RuntimeError("controles ou resumo de threads ausentes na recodificação")
+
+        # Modo batch (2+ vídeos): oculta player e mostra fila consolidada
+        sample2 = Path("video_smoke_teste_2.mp4")
+        meta2 = vc.VideoMeta(854, 480, 0, "h264", 1, "aac", 30_000, 10_000_000, 2_000_000, 128_000, 24.0)
+        ctrl.source_metas = {sample: meta, sample2: meta2}
+        ctrl.probe_errors = {}
+        ctrl.input_paths = [sample, sample2]
+        panel.convert_inputs = [sample, sample2]
+        ctrl.input_path = sample
+        panel.convert_input = sample
+        ctrl.source_meta = None
+        ctrl._probe_generation += 1
+        ctrl._finalize_batch_probe(ctrl._probe_generation)
+        root.update()
+        if not ctrl.batch_view.winfo_ismapped() or ctrl.single_view.winfo_ismapped():
+            raise RuntimeError("modo batch não trocou a área direita para a fila de conversão")
+        if "Vídeos selecionados: 2" not in ctrl.source_info_var.get():
+            raise RuntimeError(f"resumo consolidado de batch ausente: {ctrl.source_info_var.get()!r}")
+        snapshot = ctrl.capture_worker_snapshot()
+        if not snapshot["convert_parallel_by_files"] or not ctrl.parallel_by_files_row.winfo_manager():
+            raise RuntimeError("dois vídeos válidos devem ativar automaticamente o modo por arquivos")
+        if not ctrl.parallel_summary_var.get().startswith("Padrão: Por arquivos · "):
+            raise RuntimeError("estratégia e contagem padrão do lote não aparecem no resumo")
+        ctrl.parallel_check.invoke()
+        root.update()
+        if ctrl.parallel_auto_var.get() or ctrl.parallel_by_files_row.winfo_manager():
+            raise RuntimeError("desmarcar Paralelismo deve passar ao modo manual e ocultar a opção por arquivos")
+        ctrl.parallel_auto_check.invoke()
+        root.update()
+        if not ctrl.capture_worker_snapshot()["convert_parallel_by_files"]:
+            raise RuntimeError("Automático não restaurou a estratégia padrão do lote")
+
+        ctrl.clear_videos()
+        panel._select_ffmpeg_tool("Cortar")
+        root.update()
+    finally:
+        panel.available_encoder_options = saved_opts
+        panel.available_accelerations = saved_accs
+        panel._refresh_encoder_control_state()
         if not mapeado:
             root.withdraw()
 
@@ -2348,6 +2460,7 @@ def run(*, quiet: bool = False) -> int:
             _check_ffmpeg_timeline_markers(app, root)
             _check_ffmpeg_stage_hints(app, root)
             _check_ffmpeg_area_selection(app, root)
+            _check_ffmpeg_convert_tab(app, root)
 
             before = set(root.winfo_children())
             app.open_settings()

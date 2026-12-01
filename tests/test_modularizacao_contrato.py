@@ -65,6 +65,8 @@ MODULOS_SEM_UI = [
     "media_probe",
     "prompt_store",
     "transcription_history",
+    "video_conversion",
+    "video_conversion_queue",
 ]
 
 FONTE_SIG_APP = (SRC / "sig_app.py").read_text(encoding="utf-8")
@@ -310,7 +312,7 @@ class CamadasTest(unittest.TestCase):
 
     def test_modulos_extraidos_declaram_responsabilidade(self):
         sem_docstring = []
-        for modulo in MODULOS_SEM_UI + ["ui_widgets", "ffmpeg_tools_panel", "prompts_panel", "transcriptions_panel"]:
+        for modulo in MODULOS_SEM_UI + ["ui_widgets", "ffmpeg_tools_panel", "video_convert_tab", "prompts_panel", "transcriptions_panel"]:
             arvore = ast.parse((SRC / f"{modulo}.py").read_text(encoding="utf-8"))
             if not ast.get_docstring(arvore):
                 sem_docstring.append(modulo)
