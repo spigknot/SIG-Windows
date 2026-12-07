@@ -35,5 +35,5 @@
     "conditionalSuffix": "load only the segments selected by task routing",
     "metadataOnly": "record segment id, version, bytes and sha256; never content"
   },
-  "staticMaxBytes": 16000
+  "staticMaxBytes": 8000
 }

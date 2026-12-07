@@ -1,6 +1,6 @@
 """Historico das tabelas de transcricao (aba Transcricao -> tela Transcricoes).
 
-Responsabilidade unica (docs/agents/module-map.md): guardar, listar, renomear,
+Responsabilidade unica (MODULE-MAP.md): guardar, listar, renomear,
 excluir, juntar e exportar os registros de cada tarefa de transcricao, e medir/
 limpar a pasta de temporarios. Sem Tkinter, sem rede.
 

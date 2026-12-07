@@ -1,6 +1,6 @@
 """Tela "Transcricoes" da aba Transcricao: historico, junção e temporarios.
 
-Responsabilidade unica (docs/agents/module-map.md): a INTERFACE do historico
+Responsabilidade unica (MODULE-MAP.md): a INTERFACE do historico
 de tabelas — listar, buscar, visualizar, renomear, juntar, exportar e excluir
 registros, e mostrar/limpar o tamanho dos temporarios. A regra (formato do
 registro, junção pelo nome do arquivo, exportação, varredura do disco) está em

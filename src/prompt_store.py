@@ -1,7 +1,7 @@
 """Prompts editaveis do SIG: layout em disco, escolha do prompt em uso e
 atualizacao do padrao pelo bucket R2.
 
-Responsabilidade unica (docs/agents/module-map.md): a REGRA dos prompts de
+Responsabilidade unica (MODULE-MAP.md): a REGRA dos prompts de
 historico, oitiva e qualificacao — onde cada arquivo mora, qual id esta em uso
 em cada slot, como o `Padrao` e protegido, e como o padrao baixa do R2. A aba
 `Prompts` de `sig_app.py` cuida so da UI e chama estas funcoes.

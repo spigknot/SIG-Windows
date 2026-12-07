@@ -16,6 +16,7 @@ bundle for static assets whose source is currently outside Git.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import io
 import importlib
 import json
@@ -32,6 +33,7 @@ import warnings
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from hidden_desktop import maybe_reexec_in_hidden_desktop
 from release_validation import (
     ValidationError,
     frozen_app_version,
@@ -89,7 +91,7 @@ def latest_generated_full_package(root: Path) -> Path:
     if not candidates:
         raise ValidationError(
             "nenhum pacote full validado foi encontrado em release/generated; "
-            "informe --package-zip ou gere uma release primeiro"
+            "informe --package-zip, gere uma release ou use --skip-updater-harness no preflight"
         )
     return max(candidates, key=lambda path: path.stat().st_mtime)
 
@@ -371,7 +373,13 @@ def build_release(args: argparse.Namespace) -> int:
     # preflight interno não deve rodá-lo contra o pacote da última release:
     # quando um runtime asset novo é adicionado (ex.: ffprobe), o pacote
     # antigo não o contém e o updater novo o rejeitaria (falso negativo).
-    run_preflight(root, quiet=True, skip_updater_harness=True)
+    run_preflight(
+        root,
+        quiet=True,
+        skip_updater_harness=True,
+        serial=bool(getattr(args, "serial", False)),
+        workers=getattr(args, "workers", None),
+    )
     runtime_root = (args.runtime_root or root / "dist").resolve()
     runtime_manifest = root / "scripts/runtime_artifact.json"
     validate_runtime_assets(runtime_root, runtime_manifest)
@@ -384,58 +392,64 @@ def build_release(args: argparse.Namespace) -> int:
     work_root = Path(tempfile.mkdtemp(prefix=f"sig-clean-build-{version}-"))
     try:
         updater_build_dir = work_root / "updater-dist"
-        updater_work_dir = work_root / "updater-work"
         updater_environment = os.environ.copy()
         updater_environment["SOURCE_DATE_EPOCH"] = "946684800"
         updater_environment["PYTHONHASHSEED"] = "0"
-        # Use a stable PyInstaller work/spec path. A random temporary path
-        # changes the one-file binary hash and makes the release gate reject
-        # an otherwise identical updater.
-        run_command(
-            [
-                sys.executable,
-                "-m",
-                "PyInstaller",
-                "--noconfirm",
-                "--clean",
-                "--onefile",
-                "--windowed",
-                "--noupx",
-                "--name",
-                "SigUpdater",
-                "--distpath",
-                str(updater_build_dir),
-                "--workpath",
-                str(root / "build" / "updater_v2"),
-                "--specpath",
-                str(root / "build" / "updater_v2"),
-                str(root / "updater_v2" / "updater.py"),
-            ],
-            root,
-            output_root / "pyinstaller-updater.log",
-            updater_environment,
-        )
+        pyinstaller_dist = work_root / "pyinstaller-dist"
+        pyinstaller_work = work_root / "pyinstaller-work"
+        # Use a stable PyInstaller work/spec path for SigUpdater. A random
+        # temporary path changes the one-file binary hash and makes the
+        # release gate reject an otherwise identical updater.
+        updater_cmd = [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--onefile",
+            "--windowed",
+            "--noupx",
+            "--name",
+            "SigUpdater",
+            "--distpath",
+            str(updater_build_dir),
+            "--workpath",
+            str(root / "build" / "updater_v2"),
+            "--specpath",
+            str(root / "build" / "updater_v2"),
+            str(root / "updater_v2" / "updater.py"),
+        ]
+        app_cmd = [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--distpath",
+            str(pyinstaller_dist),
+            "--workpath",
+            str(pyinstaller_work),
+            "sig.spec",
+        ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_updater = pool.submit(
+                run_command,
+                updater_cmd,
+                root,
+                output_root / "pyinstaller-updater.log",
+                updater_environment,
+            )
+            fut_app = pool.submit(
+                run_command,
+                app_cmd,
+                root,
+                output_root / "pyinstaller.log",
+            )
+            fut_updater.result()
+            fut_app.result()
         fresh_updater = updater_build_dir / "SigUpdater.exe"
         if not fresh_updater.is_file():
             raise ValidationError("PyInstaller não produziu o SigUpdater.exe endurecido")
-        pyinstaller_dist = work_root / "pyinstaller-dist"
-        pyinstaller_work = work_root / "pyinstaller-work"
-        run_command(
-            [
-                sys.executable,
-                "-m",
-                "PyInstaller",
-                "--noconfirm",
-                "--clean",
-                "--distpath",
-                str(pyinstaller_dist),
-                "--workpath",
-                str(pyinstaller_work),
-                "sig.spec",
-            ],
-            root,
-            output_root / "pyinstaller.log",
-        )
         fresh_pyinstaller_root = pyinstaller_dist / "sig"
         if not fresh_pyinstaller_root.is_dir():
             raise ValidationError("PyInstaller não produziu a pasta sig no dist limpo")
@@ -467,12 +481,26 @@ def build_release(args: argparse.Namespace) -> int:
 
         if args.incremental:
             full_zip_path = output_root / f"{version}_full.zip"
-            zip_directory(package_root, full_zip_path)
-            validate_zip_layout(full_zip_path, full=True)
+
+            def _zip_and_validate() -> None:
+                zip_directory(package_root, full_zip_path)
+                validate_zip_layout(full_zip_path, full=True)
+
+            # Os quatro passos abaixo apenas leem package_root (ou installer_online.py)
+            # e gravam artefatos distintos em output_root — seguros em paralelo.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                fut_zip = pool.submit(_zip_and_validate)
+                fut_snapshot = pool.submit(build_content_snapshot, package_root)
+                fut_installer = pool.submit(build_installer, root, version, quiet=quiet)
+                fut_online = pool.submit(build_installer_online, root, version, quiet=quiet)
+                fut_zip.result()
+                snapshot_files = fut_snapshot.result()
+                fut_installer.result()
+                fut_online.result()
             # A sincronização por arquivo é publicada depois pelo
             # scripts/sync_r2.py com o package gerado aqui. O ZIP incremental
             # foi aposentado: o snapshot continua como referência de conteúdo.
-            write_snapshot_entry(root, version, build_content_snapshot(package_root))
+            write_snapshot_entry(root, version, snapshot_files)
             if not quiet:
                 print(
                     "AVISO: release/content_snapshot.json foi atualizado; "
@@ -480,8 +508,6 @@ def build_release(args: argparse.Namespace) -> int:
                 )
                 print(f"PASS: pacote full local preservado para GitHub: {full_zip_path}")
                 print("PASS: sincronização incremental será publicada por sync_r2.py (arquivo por arquivo).")
-            build_installer(root, version, quiet=quiet)
-            build_installer_online(root, version, quiet=quiet)
         else:
             zip_path = output_root / f"{version}.zip"
             zip_directory(package_root, zip_path)
@@ -543,8 +569,78 @@ def _bounded_tail(text: str, *, max_lines: int = 20, max_chars: int = 4000) -> s
     return tail
 
 
-def tests_command(*, quiet: bool = False, emit_summary: bool = False) -> int:
-    root = repo_root()
+HEAVY_TEST_MODULES = (
+    "tests.test_ffmpeg_insert_integration",
+    "tests.test_ffmpeg_convert_integration",
+    "tests.test_ffmpeg_join_integration",
+    "tests.test_ffmpeg_cut_integration",
+    "tests.test_transcriptions_integration",
+    "tests.test_ffmpeg_recovery_integration",
+    "tests.test_modularizacao_contrato",
+)
+
+# Modulos sensiveis a temporizacao em tempo real (reproducao de video/player):
+# rodam isolados logo apos o lote paralelo para nao sofrer jitter de CPU.
+SERIAL_SENSITIVE_MODULES = frozenset({"tests.test_ffmpeg_players_layout"})
+
+HIDDEN_DESKTOP_COMMANDS = frozenset(
+    {"tests", "updater-test", "updater-v2-test", "preflight", "ui-smoke", "release"}
+)
+
+
+def _default_test_workers() -> int:
+    return min(8, max(2, (os.cpu_count() or 4) // 2))
+
+
+def _discover_test_modules(root: Path) -> list[str]:
+    """Descobre módulos `test_*.py` em tests/ e updater_v2/, ordenados LPT."""
+    found: dict[str, int] = {}
+    for folder in ("tests", "updater_v2"):
+        base = root / folder
+        if not base.is_dir():
+            continue
+        for path in sorted(base.glob("test_*.py")):
+            if not path.is_file():
+                continue
+            module = f"{folder}.{path.stem}"
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            found[module] = size
+    priority = {name: index for index, name in enumerate(HEAVY_TEST_MODULES)}
+    return sorted(
+        found,
+        key=lambda mod: (
+            0 if mod in priority else 1,
+            priority.get(mod, 0),
+            -found[mod],
+            mod,
+        ),
+    )
+
+
+def _run_test_module(root: Path, module: str, *, quiet: bool) -> tuple[str, int, float, str]:
+    command = [sys.executable]
+    if quiet:
+        command.extend(["-W", "ignore"])
+    command.extend(["-m", "unittest", module])
+    started = time.monotonic()
+    completed = subprocess.run(
+        command,
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    elapsed = time.monotonic() - started
+    combined = ((completed.stdout or "") + (completed.stderr or "")).strip()
+    return module, completed.returncode, elapsed, combined
+
+
+def _run_tests_serial(root: Path, *, quiet: bool, emit_summary: bool) -> int:
     suite = unittest.TestSuite()
     suite.addTests(
         unittest.defaultTestLoader.discover(
@@ -575,6 +671,78 @@ def tests_command(*, quiet: bool = False, emit_summary: bool = False) -> int:
     elif quiet and emit_summary:
         print("PASS: tests")
     return 0 if result.wasSuccessful() else 1
+
+
+def tests_command(
+    *,
+    quiet: bool = False,
+    emit_summary: bool = False,
+    serial: bool = False,
+    workers: int | None = None,
+) -> int:
+    root = repo_root()
+    if serial:
+        return _run_tests_serial(root, quiet=quiet, emit_summary=emit_summary)
+    modules = _discover_test_modules(root)
+    if not modules:
+        if quiet and emit_summary:
+            print("PASS: tests modules=0")
+        return 0
+    worker_count = max(1, workers if workers is not None else _default_test_workers())
+    parallel_modules = [m for m in modules if m not in SERIAL_SENSITIVE_MODULES]
+    serial_modules = [m for m in modules if m in SERIAL_SENSITIVE_MODULES]
+    started = time.monotonic()
+    failures: list[tuple[str, int, float, str]] = []
+    if parallel_modules:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+            future_map = {
+                pool.submit(_run_test_module, root, module, quiet=quiet): module
+                for module in parallel_modules
+            }
+            for future in concurrent.futures.as_completed(future_map):
+                module, rc, elapsed, output = future.result()
+                if rc != 0:
+                    failures.append((module, rc, elapsed, output))
+                    if not quiet:
+                        print(f"FAIL: {module} ({elapsed:.2f}s)", flush=True)
+                elif not quiet:
+                    print(f"PASS: {module} ({elapsed:.2f}s)", flush=True)
+    for module in serial_modules:
+        module, rc, elapsed, output = _run_test_module(root, module, quiet=quiet)
+        if rc != 0:
+            failures.append((module, rc, elapsed, output))
+            if not quiet:
+                print(f"FAIL: {module} ({elapsed:.2f}s)", flush=True)
+        elif not quiet:
+            print(f"PASS: {module} ({elapsed:.2f}s)", flush=True)
+    total_elapsed = time.monotonic() - started
+    if failures:
+        failures.sort(key=lambda item: item[0])
+        log_path = root / "build" / "tests-failures.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        sections = [
+            f"=== FAIL {module} (rc={rc}, {elapsed:.2f}s) ===\n{output}"
+            for module, rc, elapsed, output in failures
+        ]
+        full_text = "\n\n".join(sections) + "\n"
+        log_path.write_text(full_text, encoding="utf-8")
+        failed_names = ", ".join(module for module, _, _, _ in failures[:10])
+        if len(failures) > 10:
+            failed_names += f" (+{len(failures) - 10})"
+        print(
+            f"FAIL: tests ({len(failures)}/{len(modules)} módulos falharam: "
+            f"{failed_names}; log: {log_path})"
+        )
+        tail = _bounded_tail(full_text)
+        if tail:
+            print(tail)
+        return 1
+    if quiet:
+        if emit_summary:
+            print(f"PASS: tests modules={len(modules)} elapsed={total_elapsed:.1f}s")
+    else:
+        print(f"PASS: tests ({len(modules)} módulos em {total_elapsed:.1f}s, {worker_count} workers)")
+    return 0
 
 
 def updater_test_command(args: argparse.Namespace) -> int:
@@ -693,13 +861,20 @@ def _current_validation_args(root: Path, *, quiet: bool) -> argparse.Namespace:
     )
 
 
-def run_preflight(root: Path, *, quiet: bool = False, skip_updater_harness: bool = False) -> None:
+def run_preflight(
+    root: Path,
+    *,
+    quiet: bool = False,
+    skip_updater_harness: bool = False,
+    serial: bool = False,
+    workers: int | None = None,
+) -> None:
     """Run every operator-facing gate before a clean release build."""
     if syntax_command(root, quiet=quiet) != 0:
         raise ValidationError("preflight: o gate de sintaxe falhou")
     if prompt_context_command(root, quiet=quiet) != 0:
         raise ValidationError("preflight: o contrato de contexto do agente falhou")
-    if tests_command(quiet=quiet) != 0:
+    if tests_command(quiet=quiet, serial=serial, workers=workers) != 0:
         raise ValidationError("preflight: a suíte de testes falhou")
     if validate_command(_current_validation_args(root, quiet=quiet)) != 0:
         raise ValidationError("preflight: a validação do estado atual falhou")
@@ -719,7 +894,13 @@ def run_preflight(root: Path, *, quiet: bool = False, skip_updater_harness: bool
 
 def preflight_command(args: argparse.Namespace) -> int:
     root = repo_root()
-    run_preflight(root, quiet=bool(getattr(args, "quiet", False)))
+    run_preflight(
+        root,
+        quiet=bool(getattr(args, "quiet", False)),
+        skip_updater_harness=bool(getattr(args, "skip_updater_harness", False)),
+        serial=bool(getattr(args, "serial", False)),
+        workers=getattr(args, "workers", None),
+    )
     if not getattr(args, "quiet", False):
         print("PASS: preflight completo")
     else:
@@ -744,24 +925,34 @@ def parser() -> argparse.ArgumentParser:
 
     tests = sub.add_parser("tests", help="executar as regressões unitárias")
     tests.add_argument("--quiet", action="store_true")
+    tests.add_argument("--serial", action="store_true", help="executar em processo único (diagnóstico)")
+    tests.add_argument("--workers", type=int, help="número de workers paralelos por módulo")
+    tests.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
 
     updater = sub.add_parser("updater-test", help="executar o updater real em diretório temporário")
     updater.add_argument("--package-zip", type=Path)
     updater.add_argument("--updater", type=Path)
     updater.add_argument("--timeout", type=int, default=120)
     updater.add_argument("--quiet", action="store_true")
+    updater.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
 
     updater_v2 = sub.add_parser("updater-v2-test", help="testar o novo updater em cenários de falha")
     updater_v2.add_argument("--package-zip", type=Path)
     updater_v2.add_argument("--updater", type=Path)
     updater_v2.add_argument("--timeout", type=int, default=180)
     updater_v2.add_argument("--quiet", action="store_true")
+    updater_v2.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
 
     preflight = sub.add_parser("preflight", help="executar todos os gates antes do build")
     preflight.add_argument("--quiet", action="store_true")
+    preflight.add_argument("--skip-updater-harness", action="store_true", help="pular harness do updater (útil quando release/generated está vazio)")
+    preflight.add_argument("--serial", action="store_true", help="executar a suíte em processo único")
+    preflight.add_argument("--workers", type=int, help="número de workers paralelos na suíte")
+    preflight.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
 
     ui_smoke = sub.add_parser("ui-smoke", help="verificar a construção da interface Tk")
     ui_smoke.add_argument("--quiet", action="store_true")
+    ui_smoke.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
 
     syntax = sub.add_parser("syntax", help="verificar sintaxe Python sem dependências extras")
     syntax.add_argument("--quiet", action="store_true")
@@ -785,11 +976,18 @@ def parser() -> argparse.ArgumentParser:
     release.add_argument("--output-root", type=Path)
     release.add_argument("--updater-timeout", type=int, default=180)
     release.add_argument("--quiet", action="store_true")
+    release.add_argument("--serial", action="store_true", help="executar a suíte em processo único")
+    release.add_argument("--workers", type=int, help="número de workers paralelos na suíte")
+    release.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
     return result
 
 
 def main() -> int:
     args = parser().parse_args()
+    if args.command in HIDDEN_DESKTOP_COMMANDS:
+        reexec_rc = maybe_reexec_in_hidden_desktop(visible=bool(getattr(args, "visible", False)))
+        if reexec_rc is not None:
+            return reexec_rc
     try:
         if args.command == "validate":
             result = validate_command(args)
@@ -797,7 +995,12 @@ def main() -> int:
                 print("PASS: validate")
             return result
         if args.command == "tests":
-            return tests_command(quiet=args.quiet, emit_summary=True)
+            return tests_command(
+                quiet=args.quiet,
+                emit_summary=True,
+                serial=args.serial,
+                workers=args.workers,
+            )
         if args.command == "updater-test":
             args.emit_summary = True
             return updater_test_command(args)

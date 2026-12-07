@@ -1,0 +1,18 @@
+# Arquivos que a busca do agente NUNCA precisa ler.
+# Fonte própria (src/, scripts/, tests/, prompts/, docs/, MODEL-MAP.md) fica de
+# fora: ignorar código nosso esconderia justamente onde o agente deve procurar.
+# Gerados (dist/, build/, __pycache__/, *.exe, *.zip) já são excluídos pelo
+# .gitignore e não existem num checkout limpo — padrão para eles aqui ficaria
+# morto e reprovaria o gate; não duplicar.
+# O mesmo vale no outro sentido: o gate só considera arquivos versionáveis,
+# então um padrão precisa casar com algo que exista num clone novo.
+# Gate: python scripts/check_module_map.py (padrão sem alvo existente reprova).
+
+# ---- Manifesto gerado do release (17 MB de hashes; não é fonte) ----
+release/content_snapshot.json
+
+# ---- Artefatos entregues ao lado do exe, não são fonte ----
+*.docx
+*.png
+*.ico
+*.jpg

@@ -40,8 +40,10 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "updater_v2"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from hidden_desktop import maybe_reexec_in_hidden_desktop
 from sync_common import R2_PUBLIC_HOST, classify_sync_files, sha256_file, validate_sync_manifest
 from release import frozen_app_version
+from harness import _stop_sig_processes
 
 try:  # mesmo downloader do app; fallback para urllib se o import falhar
     from documents import download_github_url as _app_download
@@ -74,18 +76,7 @@ def settings_hash() -> str:
 
 
 def stop_copy_processes(target: Path) -> None:
-    escaped = str(target / "sig.exe").replace("'", "''")
-    command = (
-        "$t = '" + escaped + "'; "
-        "Get-CimInstance Win32_Process -Filter \"Name = 'sig.exe'\" | "
-        "Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ieq $t } | "
-        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-    )
-    subprocess.run(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_WINDOWLESS", 0) or getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    _stop_sig_processes(target)
 
 
 def main() -> int:
@@ -94,7 +85,12 @@ def main() -> int:
     parser.add_argument("--work", type=Path, default=Path(tempfile.gettempdir()) / "sig_real_update_test")
     parser.add_argument("--keep", action="store_true", help="não apagar o diretório de trabalho no fim")
     parser.add_argument("--timeout", type=int, default=600, help="timeout do updater em segundos")
+    parser.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
     args = parser.parse_args()
+
+    reexec_rc = maybe_reexec_in_hidden_desktop(visible=args.visible)
+    if reexec_rc is not None:
+        return reexec_rc
 
     install: Path = args.install
     work: Path = args.work

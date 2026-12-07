@@ -1,6 +1,6 @@
 """Aba Prompts da tela de Configuracoes: lista, edicao e atualizacao pelo R2.
 
-Responsabilidade unica (docs/agents/module-map.md): a INTERFACE de managear os
+Responsabilidade unica (MODULE-MAP.md): a INTERFACE de managear os
 prompts de historico, oitiva e qualificacao. A regra (quais slots existem, o
 que e o `Padrao` protegido, como o padrao baixa do R2) esta em
 `prompt_store.py`; aqui so ha widgets, callbacks e a orquestracao da tela —

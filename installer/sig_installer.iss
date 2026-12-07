@@ -19,6 +19,7 @@ OutputDir=..\release\generated\{#AppVersion}
 OutputBaseFilename=setup_sig_{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
+LZMANumBlockThreads=8
 WizardStyle=modern
 UninstallDisplayIcon={app}\sig.exe
 SetupLogging=yes

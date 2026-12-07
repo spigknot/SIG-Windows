@@ -30,7 +30,7 @@ COMO USAR: os nomes extraidos continuam importaveis daqui (blocos
 "API historica" logo apos os imports locais), para nao quebrar testes e
 chamadas antigas. Ao alterar comportamento, edite o MODULO de origem -
 nunca duplique a implementacao neste arquivo.
-Mapa completo, camadas e receitas: docs/agents/module-map.md
+Mapa completo, camadas e receitas: MODULE-MAP.md
 """
 
 import base64

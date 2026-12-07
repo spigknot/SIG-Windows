@@ -1,7 +1,19 @@
 # Instrucoes permanentes do SIG Windows
 
-Estas regras sao o contexto universal do projeto. Detalhes de uma tarefa devem
-ser carregados somente pelo roteamento em `docs/agents/README.md`.
+Estas regras sao o contexto universal do projeto. Para localizar onde uma
+funcionalidade vive, comece pela rota do mapa (bloco abaixo) em vez de varrer
+`src/`; os detalhes operacionais condicionais continuam vindo do roteamento em
+`docs/agents/README.md`, que e carregado sempre junto deste arquivo. Em
+tarefas de entrega, o `UPDATE.md` inteiro continua obrigatorio antes de
+qualquer comando operacional.
+
+<!-- code-map:begin -->
+Mapa: [MODULE-MAP.md](MODULE-MAP.md#rotas-por-tarefa) — leia só as ~40 linhas
+iniciais (tabela de rotas), escolha a linha pelo pedido e abra o arquivo dono e
+a prova no fim dela; depois busca localizada no símbolo, nunca o Markdown
+inteiro. Manutenção: `python scripts/check_module_map.py` (verifica) e
+`python scripts/check_module_map.py --sync` (espelha este bloco).
+<!-- code-map:end -->
 
 ## Ownership e fontes canonicas
 
@@ -36,7 +48,8 @@ ser carregados somente pelo roteamento em `docs/agents/README.md`.
 
 ## Roteamento de contexto
 
-- Sempre: este arquivo e `docs/agents/README.md`.
+- Sempre: este arquivo e `docs/agents/README.md` (prefixo estatico; nao
+  repetir aqui o que o indice de roteamento ja cobre).
 - Prompts e interface: somente os arquivos de fonte envolvidos e os testes
   relacionados.
 - Build, release, sincronizacao, instalador ou updater: ler `UPDATE.md` inteiro
@@ -44,6 +57,8 @@ ser carregados somente pelo roteamento em `docs/agents/README.md`.
 - Diagnostico de migracao antiga: ler tambem
   `docs/maintenance/release-history.md`, somente quando necessario.
 - Handoff: `prompt_update.txt` e apenas um ponteiro; ele nao duplica o runbook.
+- Localizacao: usar `## Rotas por tarefa` do `MODULE-MAP.md` (bloco curado
+  abaixo) antes de varrer `src/`.
 
 ## Gates canonicos
 

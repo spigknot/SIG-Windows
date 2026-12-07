@@ -18,6 +18,7 @@ Estes testes existem para impedir que a refatoracao se degrade com o tempo:
 """
 import ast
 import builtins
+import functools
 import importlib
 import os
 import re
@@ -181,6 +182,7 @@ def _alvos(alvo, destino):
         _alvos(alvo.value, destino)
 
 
+@functools.lru_cache(maxsize=None)
 def nomes_de_topo(caminho):
     """Todo nome alcancavel como `modulo.nome` (inclui membros de classe)."""
     arvore = ast.parse(caminho.read_text(encoding="utf-8"))
@@ -208,7 +210,7 @@ def nomes_de_topo(caminho):
                     _alvos(item.optional_vars, nomes)
         elif isinstance(no, ast.ExceptHandler) and no.name:
             nomes.add(no.name)
-    return nomes
+    return frozenset(nomes)
 
 
 def modulos_do_projeto():

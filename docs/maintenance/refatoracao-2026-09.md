@@ -2,6 +2,7 @@
 
 > Relatorio em linguagem simples, para pessoas e para agentes de IA que forem
 > mexer no projeto depois. Escrito em 08/09/2026.
+> As menções a `docs/agents/module-map.md` abaixo registram o caminho da época. Para navegar na árvore atual, use [Rotas por tarefa](../../MODULE-MAP.md#rotas-por-tarefa).
 >
 > Branch: `refactor/modularizacao-conservadora` (8 commits, ainda **nao** mesclada
 > em `main`). Rollback = `git checkout main`.

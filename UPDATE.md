@@ -10,7 +10,7 @@
 ## 0. Visão geral do fluxo
 
 ```
-bump da versão → preflight → release.py (build + harness completo) → sync no R2 (diff) → commit + push → GitHub (full + instaladores)
+bump da versão → release.py (preflight interno + build paralelo + harness completo) → sync no R2 (diff) → commit + push → GitHub (full + instaladores)
 ```
 
 - **Sync por arquivo (atualização automática)**: Cloudflare R2, SEMPRE no bucket `sig` (`https://pub-abb3913e7d83457bae19e41b1e4020cc.r2.dev`).
@@ -55,10 +55,21 @@ bump da versão → preflight → release.py (build + harness completo) → sync
    - Se faltar: Cloudflare → R2 → Manage R2 API Tokens → Account API Token (Object Read & Write, escopo: bucket `sig`).
 4. **Chave privada do manifesto**: `release/update_private_key.pem` (usada pelo `sync_r2.py` para assinar o manifesto; NUNCA commitar).
 5. **Gate rápido e contrato de contexto**: antes do preflight, executar
-   `python scripts\release.py syntax --quiet` e
-   `python scripts\check_prompt_context.py --quiet`. A verificacao confirma que
+   `python scripts\release.py syntax --quiet`,
+   `python scripts\check_prompt_context.py --quiet` e
+   `python scripts\check_module_map.py` (este último confere o mapa canônico,
+   as rotas e o espelho do `AGENTS.md`; `--sync` só quando o texto do mapa
+   mudou de propósito). A verificacao confirma que
    a sintaxe Python está válida e que o prefixo estatico continua separado dos
    documentos condicionais sem divulgar conteudo de prompts, credenciais ou estado privado.
+   O `preflight` já roda `syntax`, o contrato de contexto e a suíte (que
+   inclui os testes do mapa); repetir os três aqui serve como diagnóstico
+   rápido e fail-fast antes dos gates caros.
+   O mesmo `check_module_map.py` também é o gate de economia de contexto: reprova
+   `AGENTS.md` acima de 5.000 bytes (o prefixo estático total tem teto de 8.000 no
+   manifesto), `.ignore` ausente na raiz, texto/código ≥ 200 KB fora do `.ignore`
+   e da allowlist de fontes próprias, e padrão do `.ignore` que não casa com nada.
+   É check-only e fail-closed; não escreve nem "conserta" nada.
 6. **Binário de referência do updater**: o gate `updater-v2-test` (dentro do
    preflight) valida `updater_v2/bin/SigUpdater.exe` contra
    `updater_v2/artifact.json`. Esse `.exe` é ignorado pelo git (`*.exe`) e pode
@@ -77,19 +88,19 @@ APP_VERSION = "YYYYMMDD_NNN"   # ex.: 20260821_014
 - Formato obrigatório: `\d{8}_\d{3}` (o harness e o updater validam).
 - A versão DEVE ser a mesma em: `APP_VERSION`, o pacote gerado, o manifesto sync e o tag da release.
 
-## 3. Release (build + harness)
+## 3. Release (preflight interno + build + harness)
 
 ```bash
 cd "D:/Projetos/SIG Windows"
-"C:/Users/Gustavo/AppData/Local/Programs/Python/Python311/python.exe" scripts/release.py preflight --quiet
 "C:/Users/Gustavo/AppData/Local/Programs/Python/Python311/python.exe" scripts/release.py release --version YYYYMMDD_NNN --incremental --quiet
 ```
 
 - Gera: `release/generated/YYYYMMDD_NNN/` (package + `*_full.zip` + `setup_sig_*.exe` + `online_setup_sig*.exe`).
-- O `preflight` roda os testes unitários, a validação do estado atual, o `updater-v2-test` e `ui-smoke`, em ordem fail-fast.
-- O comando `release` repete o preflight automaticamente antes do build limpo e depois roda o harness completo (9 cenários): build onedir, updater, diffs, sync e rollbacks.
-- **`release` deve rodar em BACKGROUND, nunca em foreground.** O tempo depende dos testes de exportação reais e do harness: a execução `20261007_001` levou aproximadamente 29 min nesta máquina (incluindo o preflight interno, o build e os 9 cenários do harness). Um foreground pode expirar e matar o processo antes do fim — mas o `release/generated/<v>/` e o `content_snapshot.json` podem já registrar a versão, então a repetição da MESMA versão é recusada. Ver seção 3.2.
-- **Critério de sucesso**: preflight sem erro, código zero no release, pacote/manifesto válidos e harness completo. Em modo quiet, o resumo deve conter `PASS`; NÃO é sucesso se houver qualquer `FAIL`.
+- **Não é necessário rodar `preflight` avulso antes do `release`**: o próprio `release` já executa `run_preflight()` fail-fast antes de compilar (`syntax`, `check_prompt_context`, suíte paralela por módulo, `validate` e `ui-smoke`) e roda o harness completo (`updater-v2-test`, 9 cenários) ao final contra o pacote recém-gerado.
+- **Verificação prévia opcional (fora da publicação)**: `python scripts/release.py preflight --quiet` (use `--skip-updater-harness` se `release/generated/` estiver vazio).
+- **Desktop Windows oculto por padrão**: `tests`, `ui-smoke`, `updater-v2-test`, `preflight`, `release` e `verify_real_update.py` rodam automaticamente no desktop dedicado `WinSta0\SigGates` (`scripts/hidden_desktop.py`), sem abrir janelas nem roubar foco da tela do usuário. Passe `--visible` apenas quando quiser assistir para debug; passe `--serial` em `tests`/`preflight`/`release` para rodar a suíte em processo único.
+- **`release` deve rodar em BACKGROUND, nunca em foreground.** Mesmo com testes paralelos, build/empacotamento paralelos e harness otimizado, o comando envolve PyInstaller, Inno Setup e testes reais de FFmpeg; um foreground pode expirar e matar o processo antes do fim — e o `release/generated/<v>/` e o `content_snapshot.json` podem já registrar a versão, recusando repetição da MESMA versão. Ver seção 3.2.
+- **Critério de sucesso**: preflight interno sem erro, código zero no release, pacote/manifesto válidos e harness completo. Em modo quiet, o resumo deve conter `PASS`; NÃO é sucesso se houver qualquer `FAIL`.
 
 ### 3.1 SE o harness falhar com o SigUpdater
 
@@ -251,6 +262,15 @@ documentado, ou se você encontrou um pitfall novo (erro, atalho, detalhe de
 ambiente), ATUALIZE este documento para refletir a realidade e inclua o
 pitfall na tabela de resolução — no mesmo commit da versão. Este documento é
 a fonte da verdade e deve evoluir com a prática.
+
+**Revisão semântica do mapa (obrigatória quando a estrutura muda):** ao criar,
+mover, dividir ou remover módulo, aba, script ou contrato, revise
+`MODULE-MAP.md` no mesmo commit — a rota em `## Rotas por tarefa` continua
+apontando para o arquivo e a prova reais, e o inventário/fronteiras não ficam
+mentindo. Depois rode `python scripts/check_module_map.py` (cobertura + rotas +
+bloco) e, se o texto curado mudou, `python scripts/check_module_map.py --sync`
+para reespelhar o bloco no `AGENTS.md`. O verificador nunca edita nada sozinho:
+`--sync` é explícito e idempotente; marcador inválido reprova sem escrever.
 
 ---
 

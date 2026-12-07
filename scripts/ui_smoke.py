@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -2509,7 +2510,16 @@ def run(*, quiet: bool = False) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Smoke test da interface Tk do SIG Windows")
     parser.add_argument("--quiet", action="store_true", help="ocultar linhas PASS")
+    parser.add_argument("--visible", action="store_true", help="executar na área de trabalho visível")
     args = parser.parse_args(argv)
+    scripts_dir = str((ROOT / "scripts").resolve())
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from hidden_desktop import maybe_reexec_in_hidden_desktop
+
+    reexec_rc = maybe_reexec_in_hidden_desktop(visible=args.visible)
+    if reexec_rc is not None:
+        return reexec_rc
     return run(quiet=args.quiet)
 
 
