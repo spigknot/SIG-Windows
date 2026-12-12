@@ -31,14 +31,14 @@ repositório.
 | build-release-updater | compilar, release, updater, sincronizar, publicar | [scripts/release.py](scripts/release.py) | [UPDATE.md](UPDATE.md) |
 | mapa-e-agentes | onde mora, mapa de módulos, contexto do agente, AGENTS | [MODULE-MAP.md](MODULE-MAP.md) | [scripts/check_module_map.py](scripts/check_module_map.py) |
 
-## Panorama (inventário de 11/12/2026: 58 fontes, 54.769 linhas em `src/`)
+## Panorama (inventário de 12/12/2026: 58 fontes, 56.732 linhas em `src/`)
 
-- **Hotspots** (risco concentrado): `src/sig_app.py` (~19,5k, monólito de
+- **Hotspots** (risco concentrado): `src/sig_app.py` (~19,8k, monólito de
   orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (9.599),
   `src/video_convert_tab.py` (3.549) e `src/video_conversion.py` (2.473) —
   somam ~2/3 do código. Todo o resto tem < 1,1k linhas, exceto
   `src/local_asr_engine.py` (~2k, motores + costura + benchmark) e
-  `src/local_asr_panel.py` (~1,5k, gestão e testes em duas colunas).
+  `src/local_asr_panel.py` (~1,6k, gestão e testes em duas colunas).
 - **Camadas:** UI Tk só nas áreas A–B; regra nas áreas C–F sem `tkinter`;
   persistência só na área F; `sig_app.py` orquestra e reexporta, nunca
   implementa domínio.
@@ -93,11 +93,11 @@ repositório.
 | `src/sig_app.py` | ~19k | Janela principal: 7 abas (`live`, `files`, `qualification`, `imei`, `ffmpeg`, `diarias`, `qrcode`), Configurações (Modelos, Policial, Chaves API, Prompts, Avançado), threads de conversão/transcrição/VAD, `main()` e bootstrap. |
 | `src/ffmpeg_tools_panel.py` | ~9,6k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
 | `src/video_convert_tab.py` | ~3,5k | Subaba Converter Vídeos: presets, sondagem, conversão individual/lote com fallback para CPU e validação do MP4. |
-| `src/transcriptions_panel.py` | 795 | Tela Transcrições: histórico de tabelas, prévia, renomear/juntar/exportar/excluir, uso de `temp/`. |
-| `src/prompts_panel.py` | 452 | Aba Prompts das Configurações: listar/editar/salvar/importar/apagar e baixar o padrão do R2 (sem conhecer SigApp nem rede). |
+| `src/transcriptions_panel.py` | 806 | Tela Transcrições: histórico de tabelas, prévia, renomear/juntar/exportar/excluir, uso de `temp/`. |
+| `src/prompts_panel.py` | 433 | Aba Prompts das Configurações: listar/editar/salvar/importar/apagar e baixar o padrão do R2 (sem conhecer SigApp nem rede). |
 | `src/diarias_profiles_panel.py` | 205 | Formulário/seletor/tabela dos perfis de Diárias em Configurações → Policial → Diárias. |
 | `src/qrcode_history_panel.py` | 194 | Lista visual e navegação do histórico de QR Codes (só UI; persistência fora). |
-| `src/local_asr_panel.py` | ~1,5k | Modal "Modelos locais" (offline/streaming): prós/contras, Baixar → Instalar → Excluir, benchmark e Aplicar recomendação (só UI; sem inferência ou rede). |
+| `src/local_asr_panel.py` | ~1,6k | Modal "Modelos locais" (offline/streaming): prós/contras, Baixar → Instalar → Excluir, benchmark e Aplicar recomendação (só UI; sem inferência ou rede). |
 
 ## B. Widgets reutilizáveis (sem regra de negócio)
 
@@ -115,7 +115,7 @@ repositório.
 | `src/gemini_stt_client.py` | 494 | Gemini 3.5 Transcribe: REST Files/Interactions, protocolo Live WebSocket, configuração e cancelamento. |
 | `src/transcription_parsing.py` | 412 | JSON/texto cru da resposta STT → `ParsedTranscription` (texto, timestamps, palavras); sem rede. |
 | `src/text_models.py` | 304 | Modelo de texto por tarefa (`selected_text_model_for`) e extração/decodificação do texto das respostas (`TextModelStream`). |
-| `src/concatenated_audio.py` | 296 | WAV com silêncio PCM, agrupamento de arquivos inteiros sob limites de API e atribuição de timestamps por arquivo. |
+| `src/concatenated_audio.py` | 297 | WAV com silêncio PCM, agrupamento de arquivos inteiros sob limites de API e atribuição de timestamps por arquivo. |
 | `src/vad_worker.py` | 266 | Aplica VAD (Silero/WebRTC) em WAV PCM e grava WAV só com voz; roda como subprocesso em fan-out (`split_balanced`). |
 | `src/reporting.py` | 237 | HTML do relatório final e da janela ao vivo a partir dos `AudioJob`. |
 | `src/name_database.py` | 176 | Base de nomes: extração de maiúsculas, normalização, chave fonética e persistência em `%APPDATA%\sig\Nomes`. |
@@ -123,7 +123,7 @@ repositório.
 | `src/domain_models.py` | 151 | `AudioJob` (não-hashable — usar `id(job)` como chave), `Cancelled` e acessores do job. |
 | `src/batch_errors.py` | 119 | Rótulos curtos dos erros do lote (uma linha viva por TIPO, com contagem). |
 | `src/media_probe.py` | 107 | Duração de mídia: cabeçalho WAV (barato) e sonda `ffprobe`/`ffmpeg -i` (resumo antes do envio). |
-| `src/batch_execution.py` | 102 | Futures do lote com cancelamento imediato (`cancellable_executor`, `iter_completed`) e `split_balanced` do VAD. |
+| `src/batch_execution.py` | 85 | Futures do lote com cancelamento imediato (`cancellable_executor`, `iter_completed`) e `split_balanced` do VAD. |
 | `src/media_files.py` | 93 | Extensões/MIME suportados e detecção de tipo (`is_video_file`, `is_transcription_ready_*`). |
 | `src/text_tools.py` | 80 | `ajustar_texto_oitiva`: normaliza a oitiva em linha única com `"; "` padrão (botão varinha). |
 | `src/audio_io.py` | 40 | Conversão PCM ↔ WAV da captura ao vivo (só constantes e escrita). |
@@ -149,30 +149,30 @@ repositório.
 
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
-| `src/documents.py` | 1053 | DOCX a partir dos modelos Word, PDF via Word, prévia renderizada e requerimentos de Diárias. |
+| `src/documents.py` | 1052 | DOCX a partir dos modelos Word, PDF via Word, prévia renderizada e requerimentos de Diárias. |
 | `src/diarias_mapa.py` | 602 | Mapa de diária a partir de `modelo_mapa.xlsx` (células e shapes, preservando fontes/fórmulas). |
 | `src/diarias_store.py` | 383 | Perfis, UFESP, holerite, escala e pasta de saída das Diárias em JSON local. |
-| `src/diarias_protocolo.py` | 230 | Extrai campos dos PDFs de escala, protocolo, talão e holerite. |
+| `src/diarias_protocolo.py` | 227 | Extrai campos dos PDFs de escala, protocolo, talão e holerite. |
 | `src/diarias_workflow.py` | 221 | Nove campos obrigatórios, geração conjunta e plano de impressão (vias/ordem/duplex). |
 | `src/pdf_printing.py` | 163 | Impressoras Windows e envio de PDFs ao GDI em processo isolado. |
-| `src/assistant_prompts.py` | 158 | Monta as partes variáveis dos prompts (histórico, oitiva, qualificação, partes) a partir de `prompts/`. |
+| `src/assistant_prompts.py` | 157 | Monta as partes variáveis dos prompts (histórico, oitiva, qualificação, partes) a partir de `prompts/`. |
 | `src/imei_lookup.py` | 119 | Consulta de IMEI (Luhn + API) e histórico local. |
-| `src/diarias_profiles.py` | 91 | Campos e validação dos perfis de Diárias (classe/padrão, cargo, nome). |
+| `src/diarias_profiles.py` | 90 | Campos e validação dos perfis de Diárias (classe/padrão, cargo, nome). |
 | `src/qr_encoder.py` | 660 | Gerador de QR Code autossuficiente (Reed-Solomon, matriz, PNG/DIB para clipboard). |
 
 ## F. Estado, configuração e persistência
 
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
-| `src/prompt_store.py` | 855 | Prompts de histórico/oitiva/qualificação: slots, layout em `%APPDATA%\sig\Prompts`, `Padrao` protegido, download R2 all-or-nothing. |
-| `src/providers.py` | 753 | Catálogo de provedores STT/texto, `DEFAULT_SETTINGS`, seleção atual, fallbacks e validação de chaves. |
+| `src/prompt_store.py` | 829 | Prompts de histórico/oitiva/qualificação: slots, layout em `%APPDATA%\sig\Prompts`, `Padrao` protegido, download R2 all-or-nothing. |
+| `src/providers.py` | 902 | Catálogo de provedores STT/texto, `DEFAULT_SETTINGS`, seleção atual, fallbacks e validação de chaves. |
 | `src/transcription_history.py` | 457 | Histórico das transcrições em `%APPDATA%\sig\transcricoes` (um JSON por tarefa): gravar, listar, renomear, excluir, juntar, exportar; mede/limpa `temp/`. |
-| `src/settings_store.py` | 314 | `settings.json`: `load_settings`, `normalize_settings`, `save_settings`, `clamp_int` (toda key nova precisa entrar no `normalize`). |
+| `src/settings_store.py` | 459 | `settings.json`: `load_settings`, `normalize_settings`, `save_settings`, `clamp_int` (toda key nova precisa entrar no `normalize`). |
 | `src/sync_common.py` | 291 | Protocolo de sincronização por arquivo com o updater (assinatura, validação, classificação). |
-| `src/gemini_stt_quota.py` | 235 | Cota Gemini REST: pacing 8/min, teto local 100/dia, SQLite por chave anonimizada, backoff. |
-| `src/app_env.py` | 159 | Identidade do app, caminhos (`app_base_dir`, `settings_path`), núcleos físicos e opções de paralelismo. |
+| `src/gemini_stt_quota.py` | 234 | Cota Gemini REST: pacing 8/min, teto local 100/dia, SQLite por chave anonimizada, backoff. |
+| `src/app_env.py` | 220 | Identidade do app, caminhos (`app_base_dir`, `settings_path`), núcleos físicos e opções de paralelismo. |
 | `src/qrcode_history.py` | 47 | Histórico local de QR Codes em `%APPDATA%\sig\qrcode_history.jsonl` (sem UI). |
-| `src/local_asr_store.py` | 939 | Catálogo (5 modelos), download retomável (HTTP Range + SHA-256), instalação em 2 etapas, estado e GC do runtime Sherpa em `%APPDATA%\sig\asr_local` (sem UI). |
+| `src/local_asr_store.py` | 927 | Catálogo (5 modelos), download retomável (HTTP Range + SHA-256), instalação em 2 etapas, estado e GC do runtime Sherpa em `%APPDATA%\sig\asr_local` (sem UI). |
 
 ## G. Sistema, build, updater e scripts (informativa — fora do verificador)
 
@@ -209,7 +209,7 @@ repositório.
 
 ## I. Testes e docs (informativa — fora do verificador)
 
-`tests/` tem 135 arquivos `test_*.py` (~1,9k funções) + `updater_v2/test_*.py` (55 testes via `pytest.ini`). Grupos por prefixo: `ffmpeg*`/`ffprobe*` (14 arqs), `transcription*` (9), `diarias*` (11), `video_*` (6), `smart_join*` (4), `smart_insert*` (5), `smart_cut*` (2), `stt_*`/`keywords_*` (3), provedores (`alibaba`, `gemini_*`, `grok_*`, `deepgram`, `metamuse`, `elevenlabs`, `assemblyai` — 11), `text_*`/`deepseek_*`/`model_*` (5), `prompt*`/`assistant_*`/`check_*` (7), `local_*`/`server_progress` (7), `parallel_*`/`cpu_*`/`vad_parallel` (4), UI/log (`log_*`, `activity_*`, tooltips, `zip_progress`, `phase_counters`, `params_block`, `range_timeline`, `color_depth`, `multi_model`, `tools_tabs`, `update_check` — 13), gates (`release_*`, `validation_*`, `build_*`, `sync_*`, `updater_bootstrap` — 7), `batch_*` (3), `qr*` (3), `live_*` (3), `concatenated_*` (3), miscelânea (`join_*`, `audio_track_profiles`, `rate_and_offset`, `ready_files`, `copy_interval` — 6), `document_templates`/`pdf_printing`/`qualification_fields` (3), `magic_wand_*` (2), `api_key_*` (2), `modularizacao_contrato`/`microphone_detection` (2).
+`tests/` tem 142 arquivos `test_*.py` (~1,9k funções) + `updater_v2/test_*.py` (55 testes via `pytest.ini`). Grupos por prefixo: `ffmpeg*`/`ffprobe*` (14 arqs), `transcription*` (9), `diarias*` (11), `video_*` (6), `smart_join*` (4), `smart_insert*` (5), `smart_cut*` (2), `stt_*`/`keywords_*` (3), provedores (`alibaba`, `gemini_*`, `grok_*`, `deepgram`, `metamuse`, `elevenlabs`, `assemblyai` — 11), `text_*`/`deepseek_*`/`model_*` (5), `prompt*`/`assistant_*`/`check_*` (7), `local_*`/`server_progress` (7), `parallel_*`/`cpu_*`/`vad_parallel` (4), UI/log (`log_*`, `activity_*`, tooltips, `zip_progress`, `phase_counters`, `params_block`, `range_timeline`, `color_depth`, `multi_model`, `tools_tabs`, `update_check` — 13), gates (`release_*`, `validation_*`, `build_*`, `sync_*`, `updater_bootstrap` — 7), `batch_*` (3), `qr*` (3), `live_*` (3), `concatenated_*` (3), miscelânea (`join_*`, `audio_track_profiles`, `rate_and_offset`, `ready_files`, `copy_interval` — 6), `document_templates`/`pdf_printing`/`qualification_fields` (3), `magic_wand_*` (2), `api_key_*` (2), `modularizacao_contrato`/`microphone_detection` (2).
 
 Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output.md` (contrato quiet dos gates), `docs/agents/design-*.md` (Prompts, Transcrições, workspace da Transcrição, Converter adaptativo), `docs/maintenance/refatoracao-2026-09.md` (histórico da modularização), `docs/maintenance/release-history.md` (transição Drive→R2), auditorias `smart{cut,insert,join}-audit/corrections`, `docs/validation/FFMPEG-RECOVERY-TIMESTAMPS-20261009.md`, `docs/gemini-3.5-transcribe-requisicoes.md`, `release/*.md` (designs STT/INSTALLER, não versionados).
 
