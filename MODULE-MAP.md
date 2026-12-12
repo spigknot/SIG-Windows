@@ -27,15 +27,18 @@ repositório.
 | historico-transcricoes | histórico de tabelas, renomear, juntar, exportar, temporários | [src/transcription_history.py](src/transcription_history.py) | [tests/test_transcription_history.py](tests/test_transcription_history.py) |
 | qr-code | QR Code, histórico de QR, matriz, Reed-Solomon, copiar imagem | [src/qr_encoder.py](src/qr_encoder.py) | [tests/test_qr_encoder.py](tests/test_qr_encoder.py) |
 | imei-consulta | IMEI, Luhn, consultar aparelho, histórico de IMEI | [src/imei_lookup.py](src/imei_lookup.py) `fetch_imei_info_record` | [tests/test_tools_tabs_layout.py](tests/test_tools_tabs_layout.py) `test_imei_result_copy_and_incomplete_input` |
+| asr-local | ASR local, modelo local, offline, streaming, Nemotron, Parakeet, threads | [src/local_asr_engine.py](src/local_asr_engine.py) | [motores e benchmark](tests/test_local_asr_engine.py), [download e instalação](tests/test_local_asr_store.py), [tarefas do painel](tests/test_local_asr_panel_jobs.py), [integração](tests/test_local_asr_ui.py), [refinamento](tests/test_live_local_refinement.py) |
 | build-release-updater | compilar, release, updater, sincronizar, publicar | [scripts/release.py](scripts/release.py) | [UPDATE.md](UPDATE.md) |
 | mapa-e-agentes | onde mora, mapa de módulos, contexto do agente, AGENTS | [MODULE-MAP.md](MODULE-MAP.md) | [scripts/check_module_map.py](scripts/check_module_map.py) |
 
-## Panorama (inventário de 06/12/2026: 55 fontes, 51.118 linhas em `src/`)
+## Panorama (inventário de 11/12/2026: 58 fontes, 54.769 linhas em `src/`)
 
-- **Hotspots** (risco concentrado): `src/sig_app.py` (18.958, monólito de
+- **Hotspots** (risco concentrado): `src/sig_app.py` (~19,5k, monólito de
   orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (9.599),
   `src/video_convert_tab.py` (3.549) e `src/video_conversion.py` (2.473) —
-  somam ~2/3 do código. Todo o resto tem < 1,1k linhas.
+  somam ~2/3 do código. Todo o resto tem < 1,1k linhas, exceto
+  `src/local_asr_engine.py` (~2k, motores + costura + benchmark) e
+  `src/local_asr_panel.py` (~1,5k, gestão e testes em duas colunas).
 - **Camadas:** UI Tk só nas áreas A–B; regra nas áreas C–F sem `tkinter`;
   persistência só na área F; `sig_app.py` orquestra e reexporta, nunca
   implementa domínio.
@@ -94,6 +97,7 @@ repositório.
 | `src/prompts_panel.py` | 452 | Aba Prompts das Configurações: listar/editar/salvar/importar/apagar e baixar o padrão do R2 (sem conhecer SigApp nem rede). |
 | `src/diarias_profiles_panel.py` | 205 | Formulário/seletor/tabela dos perfis de Diárias em Configurações → Policial → Diárias. |
 | `src/qrcode_history_panel.py` | 194 | Lista visual e navegação do histórico de QR Codes (só UI; persistência fora). |
+| `src/local_asr_panel.py` | ~1,5k | Modal "Modelos locais" (offline/streaming): prós/contras, Baixar → Instalar → Excluir, benchmark e Aplicar recomendação (só UI; sem inferência ou rede). |
 
 ## B. Widgets reutilizáveis (sem regra de negócio)
 
@@ -123,6 +127,7 @@ repositório.
 | `src/media_files.py` | 93 | Extensões/MIME suportados e detecção de tipo (`is_video_file`, `is_transcription_ready_*`). |
 | `src/text_tools.py` | 80 | `ajustar_texto_oitiva`: normaliza a oitiva em linha única com `"; "` padrão (botão varinha). |
 | `src/audio_io.py` | 40 | Conversão PCM ↔ WAV da captura ao vivo (só constantes e escrita). |
+| `src/local_asr_engine.py` | ~1,9k | ASR 100% local em CPU: Qualcomm Parakeet P (ORT + frontend log-mel + TDT + K1/W2c), Parakeet v3/Nemotron 320/560/1120 ms (Sherpa C API), `WordStabilizer` e benchmark com recomendação. |
 | `src/qualification.py` | 283 | Parsing do JSON de qualificação e formatação narrativa dos campos (idade/status). |
 | `src/log_formatting.py` | 440 | Comandos FFmpeg enxutos, blocos de parâmetros e `format_bytes`/`format_duration` para o log. |
 
@@ -167,6 +172,7 @@ repositório.
 | `src/gemini_stt_quota.py` | 235 | Cota Gemini REST: pacing 8/min, teto local 100/dia, SQLite por chave anonimizada, backoff. |
 | `src/app_env.py` | 159 | Identidade do app, caminhos (`app_base_dir`, `settings_path`), núcleos físicos e opções de paralelismo. |
 | `src/qrcode_history.py` | 47 | Histórico local de QR Codes em `%APPDATA%\sig\qrcode_history.jsonl` (sem UI). |
+| `src/local_asr_store.py` | 939 | Catálogo (5 modelos), download retomável (HTTP Range + SHA-256), instalação em 2 etapas, estado e GC do runtime Sherpa em `%APPDATA%\sig\asr_local` (sem UI). |
 
 ## G. Sistema, build, updater e scripts (informativa — fora do verificador)
 
@@ -179,6 +185,7 @@ repositório.
 | `scripts/ui_smoke.py` | Smoke Tk sem rede (~2,5k linhas, ~30 `_check_*` nas 7 abas). |
 | `scripts/sync_r2.py` | Publica `release/generated/<v>/package` no R2 (`sync_manifest.json` schema 2 assinado). |
 | `scripts/sync_prompts_r2.py` | Publica `prompts/` no bucket `prompts` (upload tudo, download só os 9 `.txt`). |
+| `scripts/sync_asr_models_r2.py` | Publica os 5 modelos ASR (incluindo Nemotron 320 ms) + runtime Sherpa + WAV de benchmark em `asr-models/` no bucket `sig` (nunca toca `sync_manifest.json`). |
 | `scripts/check_qualification_prompt.py` | Vacina: prompt REAL contra o modelo REAL; reprova regra de qualificação violada (fora do pytest — rede/GPU). |
 | `scripts/check_oitiva_prompt.py` | Idem para a oitiva (quebra de linha, abertura, dado probatório). |
 | `scripts/check_prompt_context.py` | Valida o contrato prefixo estático × documentos condicionais (roda no preflight). |
@@ -202,7 +209,7 @@ repositório.
 
 ## I. Testes e docs (informativa — fora do verificador)
 
-`tests/` tem 132 arquivos `test_*.py` (~1,8k funções) + `updater_v2/test_*.py` (55 testes via `pytest.ini`). Grupos por prefixo: `ffmpeg*`/`ffprobe*` (14 arqs), `transcription*` (9), `diarias*` (11), `video_*` (6), `smart_join*` (4), `smart_insert*` (5), `smart_cut*` (2), `stt_*`/`keywords_*` (3), provedores (`alibaba`, `gemini_*`, `grok_*`, `deepgram`, `metamuse`, `elevenlabs`, `assemblyai` — 11), `text_*`/`deepseek_*`/`model_*` (5), `prompt*`/`assistant_*`/`check_*` (7), `local_*`/`server_progress` (4), `parallel_*`/`cpu_*`/`vad_parallel` (4), UI/log (`log_*`, `activity_*`, tooltips, `zip_progress`, `phase_counters`, `params_block`, `range_timeline`, `color_depth`, `multi_model`, `tools_tabs`, `update_check` — 13), gates (`release_*`, `validation_*`, `build_*`, `sync_*`, `updater_bootstrap` — 7), `batch_*` (3), `qr*` (3), `live_*` (3), `concatenated_*` (3), miscelânea (`join_*`, `audio_track_profiles`, `rate_and_offset`, `ready_files`, `copy_interval` — 6), `document_templates`/`pdf_printing`/`qualification_fields` (3), `magic_wand_*` (2), `api_key_*` (2), `modularizacao_contrato`/`microphone_detection` (2).
+`tests/` tem 135 arquivos `test_*.py` (~1,9k funções) + `updater_v2/test_*.py` (55 testes via `pytest.ini`). Grupos por prefixo: `ffmpeg*`/`ffprobe*` (14 arqs), `transcription*` (9), `diarias*` (11), `video_*` (6), `smart_join*` (4), `smart_insert*` (5), `smart_cut*` (2), `stt_*`/`keywords_*` (3), provedores (`alibaba`, `gemini_*`, `grok_*`, `deepgram`, `metamuse`, `elevenlabs`, `assemblyai` — 11), `text_*`/`deepseek_*`/`model_*` (5), `prompt*`/`assistant_*`/`check_*` (7), `local_*`/`server_progress` (7), `parallel_*`/`cpu_*`/`vad_parallel` (4), UI/log (`log_*`, `activity_*`, tooltips, `zip_progress`, `phase_counters`, `params_block`, `range_timeline`, `color_depth`, `multi_model`, `tools_tabs`, `update_check` — 13), gates (`release_*`, `validation_*`, `build_*`, `sync_*`, `updater_bootstrap` — 7), `batch_*` (3), `qr*` (3), `live_*` (3), `concatenated_*` (3), miscelânea (`join_*`, `audio_track_profiles`, `rate_and_offset`, `ready_files`, `copy_interval` — 6), `document_templates`/`pdf_printing`/`qualification_fields` (3), `magic_wand_*` (2), `api_key_*` (2), `modularizacao_contrato`/`microphone_detection` (2).
 
 Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output.md` (contrato quiet dos gates), `docs/agents/design-*.md` (Prompts, Transcrições, workspace da Transcrição, Converter adaptativo), `docs/maintenance/refatoracao-2026-09.md` (histórico da modularização), `docs/maintenance/release-history.md` (transição Drive→R2), auditorias `smart{cut,insert,join}-audit/corrections`, `docs/validation/FFMPEG-RECOVERY-TIMESTAMPS-20261009.md`, `docs/gemini-3.5-transcribe-requisicoes.md`, `release/*.md` (designs STT/INSTALLER, não versionados).
 
@@ -210,15 +217,16 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 
 ```
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
-                transcriptions_panel.py
+                transcriptions_panel.py, local_asr_panel.py
 Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py
 Integrações ... stt_clients.py, gemini_stt_client.py, grok_stt_client.py, http_clients.py,
                 text_models.py, imei_lookup.py
 Processamento . transcription_parsing.py, log_formatting.py, documents.py,
                 reporting.py, qualification.py, name_database.py, audio_io.py,
                 batch_errors.py, media_probe.py, diarias_protocolo.py,
-                diarias_mapa.py
-Config ........ providers.py, settings_store.py, prompt_store.py, diarias_profiles.py
+                diarias_mapa.py, local_asr_engine.py
+Config ........ providers.py, settings_store.py, prompt_store.py, diarias_profiles.py,
+                local_asr_store.py
 Persistência .. diarias_store.py
 Domínio ....... domain_models.py
 Ambiente ...... app_env.py
@@ -229,6 +237,10 @@ Ambiente ...... app_env.py
 - **Adicionar/alterar provedor STT**: constantes e defaults em `providers.py`;
   form fields e transporte em `stt_clients.py`; parsing em
   `transcription_parsing.py`; regras de idioma em `stt_provider_rules.py`.
+- **ASR local (offline/streaming)**: catálogo/download em `local_asr_store.py`;
+  motores em `local_asr_engine.py`; modal em `local_asr_panel.py`; seletores
+  REST/streaming em `providers.read_rest/streaming_transcription_servers`;
+  publicação com `scripts/sync_asr_models_r2.py` (prefixo `asr-models/`).
 - **Adicionar uma configuração**: chave + default em `DEFAULT_SETTINGS`
   (`providers.py`); normalização em `settings_store.normalize_settings`;
   campo na aba Configurações em `sig_app.py`.

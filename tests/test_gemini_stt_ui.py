@@ -104,7 +104,7 @@ class GeminiSettingsUITests(unittest.TestCase):
         win.destroy()
 
     def test_gemini_language_and_diarization_controls(self):
-        self.app.settings = sig_app.normalize_settings({"transcription_server": sig_app.GEMINI_API_NAME, "g_ai_studio_api_key": "fict-studio"})
+        self.app.settings = sig_app.normalize_settings({"transcription_server": sig_app.GEMINI_API_NAME, "transcription_streaming_server": sig_app.GEMINI_API_NAME, "g_ai_studio_api_key": "fict-studio"})
         self.app._refresh_live_grok_controls()
         self.assertEqual(self.app._current_stt_provider(), "gemini")
         self.assertIn("disabled", self.app.live_diarize_check.state())
@@ -162,6 +162,7 @@ class GeminiSettingsUITests(unittest.TestCase):
 
     def test_start_routes_to_gemini_websocket_even_when_grok_rest_preference_is_set(self):
         sig_app.save_settings({**self.app.settings, "transcription_server": sig_app.GEMINI_API_NAME,
+                               "transcription_streaming_server": sig_app.GEMINI_API_NAME,
                                "g_ai_studio_api_key": "fict-studio", "grok_rest_requests": True})
         with patch.object(self.app, "_sounddevice_has_input_device", return_value=True), \
              patch.object(self.app, "_selected_multi_transcription_model_names", return_value=[]), \

@@ -6,7 +6,11 @@ Sem Tkinter; sem I/O proprio (recebe dicts de settings de quem chamou)."""
 
 # `app_env` só é usado para o default dos sliders dependerem dos NÚCLEOS desta
 # máquina (n/2) — não há ciclo: app_env não importa nenhum módulo do projeto.
-from app_env import default_parallelism, physical_cpu_count
+from app_env import (
+    default_local_asr_threads,
+    default_parallelism,
+    physical_cpu_count,
+)
 
 
 # API keys are supplied by the user in Settings and are never shipped in source.
@@ -23,6 +27,11 @@ DEFAULT_SETTINGS = {
     "grok_chunk_ms": 100,
     "grok_rest_requests": False,
     "transcription_server": "servidor",
+    # Seletor independente da aba Ocorrência (microfone vermelho / ao vivo).
+    "transcription_streaming_server": "servidor",
+    # Threads dos motores locais (padrão: núcleos físicos − 1).
+    "local_asr_offline_threads": default_local_asr_threads(physical_cpu_count()),
+    "local_asr_streaming_threads": default_local_asr_threads(physical_cpu_count()),
     "multi_transcription_models": ["servidor"],
     "transcription_language": "pt",
     "transcription_language_custom": {},
@@ -374,6 +383,114 @@ def is_local_nemotron_transcription_server() -> bool:
     return local_stt_engine() == "nemotron"
 
 
+# ---------------------------------------------------------------------------
+# ASR 100% LOCAL (CPU) — modelos baixados sob demanda do R2 (`asr-models/`).
+# Os nomes abaixo são SELETORES, não servidores de rede: `url` vazia e
+# o motor real vive em `local_asr_engine` (offline) / streaming Nemotron.
+# ---------------------------------------------------------------------------
+LOCAL_ASR_QUALCOMM_NAME = "local_qualcomm_parakeet"
+LOCAL_ASR_PARAKEET_V3_NAME = "local_parakeet_v3"
+LOCAL_ASR_NEMOTRON_560_NAME = "local_nemotron_560ms"
+LOCAL_ASR_NEMOTRON_1120_NAME = "local_nemotron_1120ms"
+LOCAL_ASR_NEMOTRON_320_NAME = "local_nemotron_320ms"
+
+LOCAL_ASR_OFFLINE_NAMES = (LOCAL_ASR_QUALCOMM_NAME, LOCAL_ASR_PARAKEET_V3_NAME)
+LOCAL_ASR_STREAMING_NAMES = (
+    LOCAL_ASR_NEMOTRON_320_NAME,
+    LOCAL_ASR_NEMOTRON_560_NAME,
+    LOCAL_ASR_NEMOTRON_1120_NAME,
+)
+LOCAL_ASR_ALL_NAMES = LOCAL_ASR_OFFLINE_NAMES + LOCAL_ASR_STREAMING_NAMES
+
+LOCAL_ASR_MODEL_ID_BY_SERVER = {
+    LOCAL_ASR_QUALCOMM_NAME: "qualcomm_parakeet_p",
+    LOCAL_ASR_PARAKEET_V3_NAME: "parakeet_v3_int8",
+    LOCAL_ASR_NEMOTRON_560_NAME: "nemotron_560ms_int8",
+    LOCAL_ASR_NEMOTRON_1120_NAME: "nemotron_1120ms_int8",
+    LOCAL_ASR_NEMOTRON_320_NAME: "nemotron_320ms_int8",
+}
+LOCAL_ASR_LABELS = {
+    LOCAL_ASR_QUALCOMM_NAME: "Local (Qualcomm Parakeet)",
+    LOCAL_ASR_PARAKEET_V3_NAME: "Local (Parakeet v3)",
+    LOCAL_ASR_NEMOTRON_560_NAME: "Local (Nemotron 560ms)",
+    LOCAL_ASR_NEMOTRON_1120_NAME: "Local (Nemotron 1120ms)",
+    LOCAL_ASR_NEMOTRON_320_NAME: "Local (Nemotron 320ms)",
+}
+
+
+def is_local_asr_offline_server(name: str) -> bool:
+    return str(name or "").strip() in LOCAL_ASR_OFFLINE_NAMES
+
+
+def is_local_asr_streaming_server(name: str) -> bool:
+    return str(name or "").strip() in LOCAL_ASR_STREAMING_NAMES
+
+
+def is_local_asr_server(name: str) -> bool:
+    return str(name or "").strip() in LOCAL_ASR_ALL_NAMES
+
+
+def local_asr_model_id_for_server(name: str) -> str | None:
+    return LOCAL_ASR_MODEL_ID_BY_SERVER.get(str(name or "").strip())
+
+
+def _local_asr_descriptors() -> list[dict]:
+    descritores = []
+    for name in LOCAL_ASR_ALL_NAMES:
+        categoria = "offline" if name in LOCAL_ASR_OFFLINE_NAMES else "streaming"
+        descritores.append(
+            {
+                "name": name,
+                "url": "",
+                "parameters": {"model": LOCAL_ASR_MODEL_ID_BY_SERVER[name]},
+                "selected": False,
+                "is_local_asr": True,
+                "local_asr_category": categoria,
+                "local_asr_model_id": LOCAL_ASR_MODEL_ID_BY_SERVER[name],
+            }
+        )
+    return descritores
+
+
+def _installed_local_model_ids() -> set[str]:
+    """Import tardio: ``local_asr_store`` não importa ``providers`` (sem ciclo)."""
+    try:
+        from local_asr_store import installed_model_ids
+        return set(installed_model_ids())
+    except Exception:
+        return set()
+
+
+def read_rest_transcription_servers(installed_model_ids: set[str] | None = None) -> list[dict]:
+    """Catálogo do seletor REST/offline: locais offline instalados no topo."""
+    instalados = _installed_local_model_ids() if installed_model_ids is None else set(installed_model_ids)
+    locais = [
+        server for server in _local_asr_descriptors()
+        if server["local_asr_category"] == "offline"
+        and server["local_asr_model_id"] in instalados
+    ]
+    remotos = [
+        server for server in read_transcription_servers()
+        if not server.get("is_local_asr")
+    ]
+    return locais + remotos
+
+
+def read_streaming_transcription_servers(installed_model_ids: set[str] | None = None) -> list[dict]:
+    """Catálogo do seletor Streaming/WebSocket: locais streaming instalados no topo."""
+    instalados = _installed_local_model_ids() if installed_model_ids is None else set(installed_model_ids)
+    locais = [
+        server for server in _local_asr_descriptors()
+        if server["local_asr_category"] == "streaming"
+        and server["local_asr_model_id"] in instalados
+    ]
+    remotos = [
+        server for server in read_transcription_servers()
+        if not server.get("is_local_asr")
+    ]
+    return locais + remotos
+
+
 def read_transcription_servers() -> list[dict]:
     servers = [
         {
@@ -446,7 +563,7 @@ def read_transcription_servers() -> list[dict]:
             "selected": alibaba_selected,
             "is_alibaba_api": True,
         },
-    ]
+    ] + _local_asr_descriptors()
 
 
 def read_text_models() -> list[dict]:
@@ -567,12 +684,43 @@ def selected_transcription_server(settings: dict) -> dict:
 
 
 def transcription_server_label(server: dict) -> str:
+    if server["name"] in LOCAL_ASR_LABELS:
+        return LOCAL_ASR_LABELS[server["name"]]
     if server["name"] in {GROK_API_NAME, GEMINI_API_NAME}:
         return server["name"]
     model = server["parameters"].get("model", "modelo não informado")
     if server["name"] == LOCAL_GRANITE_SERVER_NAME:
         model = local_granite_model_id() or model
     return f"{server['name']} ({model})"
+
+
+def selected_streaming_transcription_server(settings: dict) -> dict:
+    """Servidor do seletor Streaming/WebSocket (microfone vermelho).
+
+    Configurações antigas não têm a chave: herdam o ``transcription_server`` já
+    migrado. Um modelo local offline-only nunca é válido aqui.
+    """
+    servers = read_transcription_servers()
+    name = str(
+        settings.get("transcription_streaming_server")
+        or settings.get("transcription_server")
+        or ""
+    ).strip()
+    server = next((item for item in servers if item["name"] == name), None)
+    if server is None or server["name"] in LOCAL_ASR_OFFLINE_NAMES:
+        return next(item for item in servers if item["name"] == LOCAL_GRANITE_SERVER_NAME)
+    return server
+
+
+def settings_for_streaming_transcription(settings: dict) -> dict:
+    """Cópia de settings com ``transcription_server`` = seleção streaming.
+
+    Permite reusar ``is_grok_transcription``, ``transcribe_url`` etc. sem
+    duplicar a classificação por provedor.
+    """
+    selecionado = settings.copy()
+    selecionado["transcription_server"] = selected_streaming_transcription_server(settings)["name"]
+    return selecionado
 
 
 def parse_api_keys_text(text: str) -> dict[str, str]:
@@ -689,7 +837,11 @@ REALTIME_ONLY_TRANSCRIPTION_SERVERS: frozenset[str] = frozenset()
 
 def is_realtime_only_transcription_server(server_name: str) -> bool:
     """True para modelo exclusivo de WebSocket/ao vivo (não aceito em lote)."""
-    return str(server_name or "").strip() in REALTIME_ONLY_TRANSCRIPTION_SERVERS
+    candidate = str(server_name or "").strip()
+    return (
+        candidate in REALTIME_ONLY_TRANSCRIPTION_SERVERS
+        or candidate in LOCAL_ASR_STREAMING_NAMES
+    )
 
 
 def is_local_granite_transcription_server(server_name: str) -> bool:
@@ -724,6 +876,8 @@ STT_PROVIDER_FLAGS = (
 def transcription_provider_for_server(server_name: str) -> str | None:
     """Provedor de idioma de um servidor STT (None = servidor local/sem idioma)."""
     candidate = str(server_name or "").strip()
+    if candidate in LOCAL_ASR_ALL_NAMES:
+        return None
     for server in read_transcription_servers():
         if server["name"] != candidate:
             continue

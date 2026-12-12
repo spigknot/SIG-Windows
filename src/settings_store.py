@@ -4,7 +4,7 @@ Chaves persistidas sao COMPATIVEIS: nomes e defaults vem de providers.DEFAULT_SE
 e nunca devem ser renomeados sem migracao."""
 
 import json
-from app_env import settings_path
+from app_env import max_local_asr_threads, settings_path
 from providers import (
     DEEPSEEK_API_NAMES,
     DEEPSEEK_LEGACY_NAMES,
@@ -17,11 +17,14 @@ from providers import (
     GROK_TEXT_API_NAMES,
     GROK_TEXT_NAME,
     IA_PROXY_NAME,
+    LOCAL_ASR_OFFLINE_NAMES,
+    LOCAL_ASR_STREAMING_NAMES,
     PARTS_EXTRACTION_LABELS,
     LOCAL_TEXT_SERVER_NAME,
     TEXT_TASK_KEYS,
     fallback_transcription_server_for_missing_api_key,
     is_realtime_only_transcription_server,
+    local_asr_model_id_for_server,
     migrate_text_model_name,
     plausible_deepseek_api_key,
     plausible_xai_api_key,
@@ -49,6 +52,11 @@ def load_settings() -> dict:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 data.update({key: loaded[key] for key in data.keys() & loaded.keys()})
+            # O refinamento ainda não está em DEFAULT_SETTINGS (providers):
+            # sem isto, o nome configurado seria descartado a cada load.
+            if "transcription_refinement_server" in loaded:
+                data["transcription_refinement_server"] = loaded[
+                    "transcription_refinement_server"]
         except Exception:
             pass
     return normalize_settings(data)
@@ -127,36 +135,27 @@ def normalize_settings(data: dict) -> dict:
     metamuse_api_key = str(data.get("metamuse_api_key") or "").strip()
     alibaba_api_key = str(data.get("alibaba_api_key") or "").strip()
     deepseek_api_key = str(data.get("deepseek_api_key") or "").strip()
-    server_names = {server["name"] for server in read_transcription_servers()}
-    transcription_server = str(
-        data.get("transcription_server") or DEFAULT_SETTINGS["transcription_server"]
-    )
-    transcription_server = {
-        "Taguai-speech": "servidor",
-        "Grok (API)": GROK_API_NAME,
-    }.get(transcription_server, transcription_server)
-    transcription_server = fallback_transcription_server_for_missing_api_key(
-        transcription_server,
-        grok_api_key,
-        deepgram_api_key,
-        assemblyai_api_key,
-        elevenlabs_api_key,
-        metamuse_api_key,
-        alibaba_api_key,
-        str(data.get("g_ai_studio_api_key") or "").strip(),
-    )
-    clean["transcription_server"] = (
-        transcription_server
-        if transcription_server in server_names
-        else selected_transcription_server({})["name"]
-    )
-    multi_models = data.get("multi_transcription_models")
-    if not isinstance(multi_models, (list, tuple)):
-        multi_models = []
-    normalized_multi_models = []
-    for name in multi_models:
-        candidate = fallback_transcription_server_for_missing_api_key(
-            str(name).strip(),
+    # Modelos locais instalados: leitura rápida (sem rede/SHA) para os seletores
+    # e para o fallback quando o usuário desinstala um modelo ainda selecionado.
+    try:
+        from local_asr_store import installed_model_ids
+        installed_local_models = set(installed_model_ids())
+    except Exception:
+        installed_local_models = set()
+
+    def _local_installed(name: str) -> bool:
+        model_id = local_asr_model_id_for_server(name)
+        return bool(model_id) and model_id in installed_local_models
+
+    def _legacy_server_name(value) -> str:
+        return {
+            "Taguai-speech": "servidor",
+            "Grok (API)": GROK_API_NAME,
+        }.get(str(value or "").strip(), str(value or "").strip())
+
+    def _fallback_api(name: str) -> str:
+        return fallback_transcription_server_for_missing_api_key(
+            name,
             grok_api_key,
             deepgram_api_key,
             assemblyai_api_key,
@@ -165,9 +164,77 @@ def normalize_settings(data: dict) -> dict:
             alibaba_api_key,
             str(data.get("g_ai_studio_api_key") or "").strip(),
         )
+
+    server_names = {server["name"] for server in read_transcription_servers()}
+    transcription_server = _legacy_server_name(
+        data.get("transcription_server") or DEFAULT_SETTINGS["transcription_server"]
+    )
+    transcription_server = _fallback_api(transcription_server)
+    if transcription_server in LOCAL_ASR_STREAMING_NAMES:
+        # Modelo de streaming não serve ao seletor REST/offline.
+        transcription_server = DEFAULT_SETTINGS["transcription_server"]
+    elif transcription_server in LOCAL_ASR_OFFLINE_NAMES and not _local_installed(transcription_server):
+        transcription_server = DEFAULT_SETTINGS["transcription_server"]
+    clean["transcription_server"] = (
+        transcription_server
+        if transcription_server in server_names
+        else selected_transcription_server({})["name"]
+    )
+
+    # Seletor Streaming/WebSocket: migra settings antigas (sem a chave) a partir
+    # do REST já migrado, desde que o valor sirva para streaming.
+    streaming_raw = data.get("transcription_streaming_server")
+    if streaming_raw is None or not str(streaming_raw).strip():
+        streaming_server = (
+            clean["transcription_server"]
+            if clean["transcription_server"] not in LOCAL_ASR_OFFLINE_NAMES
+            else DEFAULT_SETTINGS["transcription_streaming_server"]
+        )
+    else:
+        streaming_server = _fallback_api(_legacy_server_name(streaming_raw))
+        if streaming_server in LOCAL_ASR_OFFLINE_NAMES:
+            streaming_server = DEFAULT_SETTINGS["transcription_streaming_server"]
+        elif streaming_server in LOCAL_ASR_STREAMING_NAMES and not _local_installed(streaming_server):
+            streaming_server = DEFAULT_SETTINGS["transcription_streaming_server"]
+    clean["transcription_streaming_server"] = (
+        streaming_server
+        if streaming_server in server_names
+        else DEFAULT_SETTINGS["transcription_streaming_server"]
+    )
+
+    # Refinamento: preserva o nome configurado mesmo indisponível agora
+    # (ex.: modelo local desinstalado). Quem usa valida na estrela contra a
+    # lista REST e recusa sem trocar de modelo silenciosamente.
+    refinement_raw = str(data.get("transcription_refinement_server") or "").strip()
+    clean["transcription_refinement_server"] = (
+        _legacy_server_name(refinement_raw)
+        if refinement_raw
+        else clean["transcription_server"]
+    )
+
+    multi_models = data.get("multi_transcription_models")
+    if not isinstance(multi_models, (list, tuple)):
+        multi_models = []
+    normalized_multi_models = []
+    for name in multi_models:
+        candidate = _fallback_api(str(name).strip())
+        if candidate in LOCAL_ASR_STREAMING_NAMES:
+            continue
+        if candidate in LOCAL_ASR_OFFLINE_NAMES and not _local_installed(candidate):
+            continue
         if candidate in server_names and not is_realtime_only_transcription_server(candidate):
             normalized_multi_models.append(candidate)
     clean["multi_transcription_models"] = list(dict.fromkeys(normalized_multi_models))[:3]
+
+    max_local_threads = max_local_asr_threads()
+    clean["local_asr_offline_threads"] = clamp_int(
+        data.get("local_asr_offline_threads"), 1, max_local_threads,
+        DEFAULT_SETTINGS["local_asr_offline_threads"],
+    )
+    clean["local_asr_streaming_threads"] = clamp_int(
+        data.get("local_asr_streaming_threads"), 1, max_local_threads,
+        DEFAULT_SETTINGS["local_asr_streaming_threads"],
+    )
     text_model_names = {model["name"] for model in read_text_models()}
 
     def proxy_model(value, provider):

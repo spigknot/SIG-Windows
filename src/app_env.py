@@ -157,3 +157,64 @@ def vad_parallel_options(cpu_count: int) -> list[int]:
     (ao contrário de Conversões, n + 6 opções até 4n, e Requisições, 2..16).
     """
     return list(range(1, max(1, int(cpu_count)) + 1))
+
+
+def logical_cpu_count() -> int:
+    """Threads lógicas do SO (isola ``os.cpu_count`` fora da UI).
+
+    ``open_settings`` não pode chamar ``os.cpu_count`` diretamente (vacina
+    AST): todo acesso passa por aqui.
+    """
+    return max(1, os.cpu_count() or 1)
+
+
+def default_local_asr_threads(physical_cores: int | None = None) -> int:
+    """Threads padrão do ASR local: núcleos físicos − 1 (mínimo 1)."""
+    nucleos = physical_cpu_count() if physical_cores is None else int(physical_cores)
+    return max(1, nucleos - 1)
+
+
+def max_local_asr_threads(physical_cores: int | None = None) -> int:
+    """Teto do campo Threads do ASR local.
+
+    Inclui o último ponto par do benchmark mesmo em PCs de 1 ou 2 núcleos.
+    """
+    nucleos = physical_cpu_count() if physical_cores is None else int(physical_cores)
+    ultimo_par = (max(1, nucleos) + 4) // 2 * 2
+    return max(nucleos * 2, logical_cpu_count(), ultimo_par)
+
+
+def system_memory_gb() -> tuple[float, float]:
+    """(total_gb, disponível_gb) via GlobalMemoryStatusEx; (0, 0) em falha."""
+    if os.name != "nt":
+        return (0.0, 0.0)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return (0.0, 0.0)
+        gib = 1024.0 ** 3
+        return (status.ullTotalPhys / gib, status.ullAvailPhys / gib)
+    except Exception:
+        return (0.0, 0.0)
+
+
+def local_asr_dir() -> Path:
+    """Raiz dos modelos locais: ``%APPDATA%\\sig\\asr_local``."""
+    return settings_path().parent / "asr_local"

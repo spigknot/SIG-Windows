@@ -8,6 +8,7 @@ git temporario (TemporaryDirectory exclusivo, nunca toca o indice real).
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -240,6 +241,81 @@ class FixtureBudgetTests(unittest.TestCase):
         (self.root / "build" / "a.txt").write_text("x", encoding="utf-8")
         self.assertEqual(checker.check_ignore_patterns(self.root), [])
 
+    # ---- (e) basename sem barra casa em subdiretorio (imunidade) --------
+
+    def test_basename_pattern_without_slash_matches_nested_file(self):
+        """Regra basename (sem `/`) casa em qualquer profundidade.
+
+        Semantica do Git: padrao sem barra ancora no basename, nao no topo.
+        O checker delega ao `git check-ignore` sem pre-filtro por diretorio,
+        entao `gerar.py` continua vivo cobrindo
+        `docs/especialista/rodada1/gerar.py` (classe que deu falso alarme
+        num checker com pre-filtro por primeiro componente).
+        """
+        self.write_ignore("gerar.py\n")
+        self.write("docs/especialista/rodada1/gerar.py", '"""Guia."""\n')
+        self._git("add", ".ignore")
+        self._git("add", "docs/especialista/rodada1/gerar.py")
+        self.assertEqual(checker.check_ignore_patterns(self.root), [])
+
+    # ---- (f) .ignore filho com `!` reabrindo guia (falso verde) ---------
+
+    def _require_rg(self):
+        self.assertIsNotNone(shutil.which("rg"), "rg ausente: a busca real e exigida")
+
+    def test_nested_ignore_negation_reopening_a_covered_guide_fails(self):
+        """`!AGENTS.md` que efetivamente reabre o guia reprova citando o caminho.
+
+        A cobertura usa so o `.ignore` da raiz (`core.excludesFile`) e nao
+        enxerga a hierarquia que a busca respeita (filho vence o pai): dizer
+        "coberto" aqui seria falso verde. Havendo `!` em filho, a decisao
+        vem do `rg --files` em lote (fail-closed sem `rg`).
+        """
+        self._require_rg()
+        self.write_ignore("nested/AGENTS.md\n")
+        self.write("nested/.ignore", "!AGENTS.md\n")
+        self.write("nested/AGENTS.md", "# guia\n")
+        self._git("add", ".ignore")
+        self._git("add", "nested/.ignore")
+        self._git("add", "nested/AGENTS.md")
+        problems = checker.check_nested_ignore_negations(self.root)
+        self.assertTrue(problems, "reabertura por .ignore filho passou em silencio")
+        self.assertIn("nested/AGENTS.md", "\n".join(problems))
+        self.assertEqual(
+            checker.check_large_files(self.root), [],
+            "pre-condicao: a raiz sozinha diria 'coberto' (o falso verde)",
+        )
+
+    def test_nested_ignore_negation_of_unrelated_file_passes(self):
+        """`!outro.txt` nao reabre o guia: PASS (sem o falso alarme do `!` amplo)."""
+        self._require_rg()
+        self.write_ignore("nested/AGENTS.md\n")
+        self.write("nested/.ignore", "!outro.txt\n")
+        self.write("nested/AGENTS.md", "# guia\n")
+        self.write("nested/outro.txt", "irrelevante\n")
+        self._git("add", ".ignore")
+        self._git("add", "nested/.ignore")
+        self._git("add", "nested/AGENTS.md")
+        self._git("add", "nested/outro.txt")
+        self.assertEqual(checker.check_nested_ignore_negations(self.root), [])
+
+    def test_nested_ignore_negation_cancelled_by_later_pattern_passes(self):
+        """`!AGENTS.md` seguido de `AGENTS.md` no mesmo filho: ainda oculto, PASS."""
+        self._require_rg()
+        self.write_ignore("nested/AGENTS.md\n")
+        self.write("nested/.ignore", "!AGENTS.md\nAGENTS.md\n")
+        self.write("nested/AGENTS.md", "# guia\n")
+        self._git("add", ".ignore")
+        self._git("add", "nested/.ignore")
+        self._git("add", "nested/AGENTS.md")
+        self.assertEqual(checker.check_nested_ignore_negations(self.root), [])
+
+    def test_nested_ignore_without_negation_passes(self):
+        """`.ignore` filho sem `!` so esconde mais: nao e falso verde."""
+        self.write_ignore("build/\n")
+        self.write("nested/.ignore", "*.log\n")
+        self.assertEqual(checker.check_nested_ignore_negations(self.root), [])
+
     # ---- gate end-to-end: o `run()` precisa ARREPIAR cada regra ----------
 
     def _gate_raw(self):
@@ -316,6 +392,39 @@ class FixtureBudgetTests(unittest.TestCase):
         result = self._gate_raw()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nao-existe", result.stdout + result.stderr)
+
+    def test_run_fails_when_nested_ignore_reopens_a_covered_guide(self):
+        """Gate ponta a ponta: `.ignore` filho com `!` efetivo reprova o `run()`."""
+        self._require_rg()
+        self.minimal_repo()
+        self.write_ignore("build/\nnested/AGENTS.md\n")
+        self._git("add", ".ignore")
+        (self.root / "build").mkdir(exist_ok=True)
+        (self.root / "build" / "a.log").write_text("x", encoding="utf-8")
+        self.write("nested/AGENTS.md", "# guia aninhado\n")
+        self.write("nested/.ignore", "!AGENTS.md\n")
+        self._git("add", "nested/AGENTS.md")
+        self._git("add", "nested/.ignore")
+        result = self._gate_raw()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nested/AGENTS.md", result.stdout + result.stderr)
+
+    def test_run_passes_when_nested_negation_reopens_nothing(self):
+        """Gate ponta a ponta: `!` de alvo irrelevante no filho nao reprova."""
+        self._require_rg()
+        self.minimal_repo()
+        self.write_ignore("build/\nnested/AGENTS.md\n")
+        self._git("add", ".ignore")
+        (self.root / "build").mkdir(exist_ok=True)
+        (self.root / "build" / "a.log").write_text("x", encoding="utf-8")
+        self.write("nested/AGENTS.md", "# guia aninhado\n")
+        self.write("nested/.ignore", "!outro.txt\n")
+        self.write("nested/outro.txt", "irrelevante\n")
+        self._git("add", "nested/AGENTS.md")
+        self._git("add", "nested/.ignore")
+        self._git("add", "nested/outro.txt")
+        result = self._gate_raw()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_run_passes_when_every_budget_rule_is_met(self):
         self.minimal_repo()

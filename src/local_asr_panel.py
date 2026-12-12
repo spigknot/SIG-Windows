@@ -1,0 +1,1534 @@
+"""Modal "Modelos locais" das Configurações (área A — somente UI Tk).
+
+Responsabilidade única: apresentar os cartões dos modelos de ASR local
+(offline/streaming), conduzir o fluxo Baixar → Instalar → Excluir arquivos e
+rodar o benchmark de 10 s com "Aplicar recomendação". Toda rede/inferência
+vive em ``local_asr_store``/``local_asr_engine``; aqui só há widgets, threads
+de apoio e callbacks para a janela de Configurações.
+"""
+from __future__ import annotations
+
+import math
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from app_env import physical_cpu_count, system_memory_gb
+from local_asr_engine import LOCAL_ASR_SERVER_BY_MODEL_ID, run_local_asr_benchmark
+from local_asr_store import (
+    LOCAL_ASR_CATALOG,
+    delete_model_files,
+    download_model,
+    ensure_benchmark_audio,
+    get_model_status,
+    install_model,
+    installed_model_ids,
+    refresh_manifest_cache_if_stale,
+)
+
+STATUS_LABELS = {
+    "not_downloaded": "Não baixado",
+    "downloaded": "Baixado (pronto para instalar)",
+    "installed": "Instalado",
+}
+
+
+def _fmt_mb(num_bytes) -> str:
+    valor = float(num_bytes) / (1024 * 1024)
+    return ("%.1f" % valor).replace(".", ",")
+
+
+def _fmt_size(num_bytes) -> str:
+    """Tamanho decimal coerente com Prós/Contras (~671 MB, ~2,44 GB)."""
+    try:
+        total = float(num_bytes)
+    except (TypeError, ValueError):
+        total = 0.0
+    if total < 0:
+        total = 0.0
+    mb_decimal = total / 1_000_000.0
+    if mb_decimal >= 1000:
+        gb_decimal = total / 1_000_000_000.0
+        return ("%.2f" % gb_decimal).replace(".", ",") + " GB"
+    return ("%.0f" % mb_decimal).replace(".", ",") + " MB"
+
+
+def _fmt_elapsed(seconds) -> str:
+    try:
+        total = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        total = 0
+    total = max(0, total)
+    horas, resto = divmod(total, 3600)
+    minutos, segundos = divmod(resto, 60)
+    if horas:
+        return f"{horas:02d}:{minutos:02d}:{segundos:02d}"
+    return f"{minutos:02d}:{segundos:02d}"
+
+
+def _card_disk_text(entry: dict) -> str:
+    base = _fmt_size(entry.get("total_bytes", 0))
+    if entry.get("requires_runtime") is not None:
+        base += " (+24 MB runtime Sherpa)"
+    return base
+
+
+# Registro global de jobs por modelo: impede duplicar a operação do mesmo
+# modelo ao reabrir o modal antes do worker anterior terminar. O worker
+# libera no ``finally`` (sem Tk); o diálogo novo adota a entrada e exibe
+# o estado real em vez de iniciar um segundo worker.
+_ACTIVE_MODEL_JOBS: dict[str, dict] = {}
+_ACTIVE_JOBS_LOCK = threading.Lock()
+
+# Intervalo do dreno da fila UI (agendado somente na UI thread).
+_UI_DRAIN_MS = 50
+
+
+def _claim_job(model_id: str, job: dict) -> bool:
+    """Registra globalmente; False se já houver job ativo no modelo."""
+    with _ACTIVE_JOBS_LOCK:
+        if model_id in _ACTIVE_MODEL_JOBS:
+            return False
+        _ACTIVE_MODEL_JOBS[model_id] = job
+        return True
+
+
+def _release_job(model_id: str, job: dict) -> None:
+    """Libera o registro global (somente se for o mesmo objeto). Sem Tk."""
+    with _ACTIVE_JOBS_LOCK:
+        if _ACTIVE_MODEL_JOBS.get(model_id) is job:
+            del _ACTIVE_MODEL_JOBS[model_id]
+
+
+def _active_job(model_id: str) -> dict | None:
+    with _ACTIVE_JOBS_LOCK:
+        return _ACTIVE_MODEL_JOBS.get(model_id)
+
+
+# Benchmark compartilhado por raiz: impede dois testes simultâneos sobre o
+# mesmo diretório ao fechar/reabrir o modal. O worker libera no ``finally``
+# (sem Tk); o diálogo novo adota o cancelamento e o resultado.
+_ACTIVE_BENCHMARKS: dict[str, dict] = {}
+
+
+def _bench_key(root_dir) -> str:
+    if root_dir is None:
+        return "<default>"
+    try:
+        return os.path.normcase(os.path.abspath(os.fspath(root_dir)))
+    except Exception:
+        return str(root_dir)
+
+
+def _benchmark_claim(key: str, info: dict) -> bool:
+    """Registra o benchmark; False se já houver um ativo nesta raiz."""
+    with _ACTIVE_JOBS_LOCK:
+        if key in _ACTIVE_BENCHMARKS:
+            return False
+        _ACTIVE_BENCHMARKS[key] = info
+        return True
+
+
+def _benchmark_release(key: str, info: dict) -> None:
+    """Libera o registro (somente se for o mesmo objeto). Sem Tk."""
+    with _ACTIVE_JOBS_LOCK:
+        if _ACTIVE_BENCHMARKS.get(key) is info:
+            del _ACTIVE_BENCHMARKS[key]
+
+
+def _active_benchmark(key: str) -> dict | None:
+    with _ACTIVE_JOBS_LOCK:
+        return _ACTIVE_BENCHMARKS.get(key)
+
+
+class LocalAsrDialog(tk.Toplevel):
+    def __init__(self, parent, *, category: str, on_models_changed,
+                 on_apply_recommendation, root_dir=None):
+        super().__init__(parent)
+        self.category = category
+        self.on_models_changed = on_models_changed or (lambda: None)
+        self.on_apply_recommendation = on_apply_recommendation or (lambda *_: None)
+        self.root_dir = root_dir
+        self.cards: dict[str, dict] = {}
+        self.recommendation: dict | None = None
+        self._jobs: dict[str, dict] = {}
+        self._bench_key = _bench_key(root_dir)
+        self._benchmark_running = False
+        self._benchmark_cancel = threading.Event()
+        self._benchmark_info: dict | None = None
+        self._benchmark_valid_results: list[dict] = []
+        self._benchmark_failures: list[dict] = []
+        self._recommendation_valid = False
+        self._benchmark_elapsed_seconds: float | None = None
+        self._destroyed = False
+        # Fila UI: workers apenas enfileiram (sem nenhuma chamada Tk);
+        # o dreno abaixo roda exclusivamente na UI thread via ``after``.
+        self._ui_queue: queue.Queue = queue.Queue()
+        self._ui_timer = None
+
+        titulo = (
+            "Modelos locais — REST / offline"
+            if category == "offline" else "Modelos locais — Streaming / WebSocket"
+        )
+        self.title(titulo)
+        self.configure(background="#f4f7f6")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        viewport = ttk.Frame(self, style="Settings.TFrame")
+        viewport.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(viewport, highlightthickness=0, background="#f4f7f6")
+        canvas.grid(row=0, column=0)
+        sy = self.content_scroll_y = ttk.Scrollbar(viewport, command=canvas.yview)
+        sx = self.content_scroll_x = ttk.Scrollbar(viewport, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+        frame = ttk.Frame(canvas, padding=14, style="Settings.TFrame")
+        canvas.create_window(0, 0, window=frame, anchor="nw")
+        max_width = self.winfo_screenwidth() - 20 - sy.winfo_reqwidth()
+        max_height = self.winfo_screenheight() - 80 - sx.winfo_reqheight()
+
+        def fit_content(event):
+            height = max(1, max_height - close_button.winfo_reqheight() - 10)
+            canvas.configure(width=min(max_width, event.width), height=min(height, event.height),
+                             scrollregion=(0, 0, event.width, event.height))
+            if event.height > height:
+                sy.grid(row=0, column=1, sticky="ns")
+            else:
+                sy.grid_remove()
+            if event.width > max_width:
+                sx.grid(row=1, column=0, sticky="ew")
+            else:
+                sx.grid_remove()
+
+        close_button = ttk.Button(self, text="Fechar", command=self._on_close)
+        frame.bind("<Configure>", fit_content)
+        frame.columnconfigure(0, weight=1)
+        frame.columnconfigure(1, weight=0)
+        self.content_frame = frame
+        self.cards_frame = ttk.Frame(frame, style="Settings.Inner.TFrame")
+        self.cards_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        total_ram, _avail = system_memory_gb()
+        ttk.Label(
+            self.cards_frame,
+            text=(
+                f"Núcleos físicos: {physical_cpu_count()} · "
+                f"RAM total: {total_ram:.0f} GB"
+            ),
+            style="Settings.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            self.cards_frame,
+            text=(
+                "Baixe e instale os modelos que desejar. Após instalar, eles "
+                "aparecem no topo do seletor."
+            ),
+            style="Muted.TLabel",
+            wraplength=440,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 10))
+
+        self.model_ids = [
+            model_id for model_id, entry in LOCAL_ASR_CATALOG.items()
+            if entry["category"] == category
+        ]
+        for model_id in self.model_ids:
+            self._build_card(self.cards_frame, model_id)
+
+        perf = ttk.LabelFrame(
+            frame, text="Desempenho neste PC", padding=(10, 8),
+            style="Settings.TLabelframe",
+        )
+        self.benchmark_section = perf
+        perf.grid(row=0, column=1, sticky="nsew")
+        self.benchmark_button = ttk.Button(
+            perf, text="Testar desempenho deste PC", command=self._start_benchmark
+        )
+        self.benchmark_button.pack(anchor="w")
+        self.benchmark_status_var = tk.StringVar(master=self, value="")
+        ttk.Label(
+            perf, textvariable=self.benchmark_status_var,
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(4, 0))
+        self.benchmark_var = tk.StringVar(value="")
+        ttk.Label(
+            perf, textvariable=self.benchmark_var, style="Muted.TLabel",
+            wraplength=390, justify="left",
+        ).pack(anchor="w", pady=(6, 0))
+        self._bench_bar_rows: dict[str, tuple] = {}
+        self.benchmark_models_frame = ttk.Frame(
+            perf, style="Settings.Inner.TFrame"
+        )
+        self.benchmark_models_frame.pack(fill=tk.X, pady=(4, 0))
+
+        self.benchmark_results_frame = ttk.Frame(
+            perf, style="Settings.Inner.TFrame")
+        self.benchmark_results_frame.pack(fill=tk.X, pady=(6, 0))
+        if category == "streaming":
+            colunas = ("modelo", "threads", "velocidade", "rtf", "p95",
+                       "prazo")
+            titulos = {"modelo": "Modelo", "threads": "Threads",
+                       "velocidade": "Velocidade", "rtf": "RTF",
+                       "p95": "p95", "prazo": "No prazo"}
+            larguras = {"modelo": 112, "threads": 48, "velocidade": 62,
+                        "rtf": 55, "p95": 62, "prazo": 58}
+        else:
+            colunas = ("modelo", "threads", "velocidade", "rtf")
+            titulos = {"modelo": "Modelo", "threads": "Threads",
+                       "velocidade": "Velocidade", "rtf": "RTF"}
+            larguras = {"modelo": 150, "threads": 70, "velocidade": 90,
+                        "rtf": 80}
+        self.benchmark_results = ttk.Treeview(
+            self.benchmark_results_frame, columns=colunas,
+            show="headings", height=8, selectmode="none")
+        for coluna in colunas:
+            self.benchmark_results.heading(coluna, text=titulos[coluna])
+            self.benchmark_results.column(
+                coluna, width=larguras[coluna], stretch=False,
+                anchor="center" if coluna != "modelo" else "w")
+        self.benchmark_results_scroll = ttk.Scrollbar(
+            self.benchmark_results_frame, orient="vertical",
+            command=self.benchmark_results.yview)
+        self.benchmark_results.configure(
+            yscrollcommand=self.benchmark_results_scroll.set)
+        self.benchmark_results.tag_configure(
+            "recommended", background="#d9f2e3", foreground="#14532d")
+        self.benchmark_results.tag_configure(
+            "failure", background="#fde8e8", foreground="#9b1c1c")
+        self.benchmark_results.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.benchmark_results_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.apply_button = ttk.Button(
+            perf, text="Aplicar recomendação", command=self._apply_recommendation,
+            state="disabled",
+        )
+        self.apply_button.pack(anchor="w", pady=(6, 0))
+
+        close_button.pack(anchor="e", padx=14, pady=(0, 10))
+        self.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units")
+                  if e.widget is not self.benchmark_results and sy.winfo_manager() else None)
+        self._sync_jobs()
+        self.refresh()
+        self.update_idletasks()
+        self._start_ui_drain()
+        self._start_manifest_refresh()
+
+    def _build_card(self, parent, model_id):
+        entry = LOCAL_ASR_CATALOG[model_id]
+        card = ttk.LabelFrame(
+            parent, text=entry["display_name"], padding=(10, 8),
+            style="Settings.TLabelframe",
+        )
+        card.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(
+            card,
+            text=(
+                f"Disco: ~{_card_disk_text(entry)} · "
+                f"RAM em uso: ~{str(entry['ram_gb']).replace('.', ',')} GB"
+            ),
+            style="Muted.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            card, text=f"Prós: {entry['pros']}", style="Settings.TLabel",
+            wraplength=440, justify="left",
+        ).pack(anchor="w", pady=(4, 0))
+        ttk.Label(
+            card, text=f"Contras: {entry['cons']}", style="Muted.TLabel",
+            wraplength=440, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        badge_var = tk.StringVar(value="")
+        ttk.Label(card, textvariable=badge_var, style="Settings.TLabel").pack(
+            anchor="w", pady=(6, 0)
+        )
+        progress_var = tk.DoubleVar(value=0.0)
+        progress = ttk.Progressbar(
+            card, variable=progress_var, maximum=100.0, length=420
+        )
+        progress_label = tk.StringVar(value="")
+        ttk.Label(
+            card, textvariable=progress_label, style="Muted.TLabel",
+            wraplength=440, justify="left",
+        ).pack(anchor="w")
+        progress.pack(anchor="w", pady=(2, 0))
+        progress.pack_forget()
+
+        buttons = ttk.Frame(card, style="Settings.Inner.TFrame")
+        buttons.pack(anchor="w", pady=(6, 0))
+        download_btn = ttk.Button(
+            buttons, text="Baixar",
+            command=lambda mid=model_id: self._toggle_download(mid),
+        )
+        install_btn = ttk.Button(
+            buttons, text="Instalar",
+            command=lambda mid=model_id: self._start_install(mid),
+        )
+        delete_btn = ttk.Button(
+            buttons, text="Excluir arquivos",
+            command=lambda mid=model_id: self._confirm_delete(mid),
+        )
+        download_btn.pack(side=tk.LEFT)
+        install_btn.pack(side=tk.LEFT, padx=(6, 0))
+        delete_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.cards[model_id] = {
+            "frame": card,
+            "badge_var": badge_var,
+            "progress": progress,
+            "progress_var": progress_var,
+            "progress_label": progress_label,
+            "download": download_btn,
+            "install": install_btn,
+            "delete": delete_btn,
+        }
+
+    def _post_ui(self, fn):
+        """Enfileira ``fn`` para a UI thread. Seguro em qualquer thread.
+
+        Não faz nenhuma chamada Tk: apenas ``queue.put`` (thread-safe).
+        O dreno (:meth:`_drain_ui_queue`), agendado somente na UI thread,
+        executa cada ``fn`` já na UI. Se o modal foi destruído, o dreno
+        descarta sem executar.
+        """
+        if self._destroyed:
+            return
+        self._ui_queue.put(fn)
+
+    def _start_manifest_refresh(self):
+        """Atualiza o manifesto em worker e repinta os cartões pela fila UI."""
+        def worker():
+            try:
+                refresh_manifest_cache_if_stale(root_dir=self.root_dir)
+            except Exception:
+                pass
+            self._post_ui(lambda: self.refresh())
+
+        threading.Thread(
+            target=worker, daemon=True, name="asr-manifest-refresh").start()
+
+    def _start_ui_drain(self):
+        """Agenda o dreno periódico. Chamar somente na UI thread."""
+        if self._destroyed:
+            return
+        try:
+            self._ui_timer = self.after(_UI_DRAIN_MS, self._drain_ui_queue)
+        except tk.TclError:
+            self._ui_timer = None
+
+    def _drain_ui_queue(self):
+        """Executa na UI thread os callbacks enfileirados pelos workers."""
+        self._ui_timer = None
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if self._destroyed:
+                continue
+            try:
+                if not self.winfo_exists():
+                    continue
+            except tk.TclError:
+                continue
+            try:
+                fn()
+            except tk.TclError:
+                # Corrida de fechamento: só engole se o diálogo sumiu;
+                # qualquer outro TclError propaga para o handler do Tk.
+                try:
+                    sumiu = self._destroyed or not self.winfo_exists()
+                except tk.TclError:
+                    sumiu = True
+                if not sumiu:
+                    raise
+        if self._destroyed:
+            return
+        try:
+            self._ui_timer = self.after(_UI_DRAIN_MS, self._drain_ui_queue)
+        except tk.TclError:
+            self._ui_timer = None
+        self._sync_benchmark_progress()
+        self._maybe_finish_adopted_benchmark()
+
+    def _other_category_benchmark(self):
+        """Benchmark ativo nesta raiz, mas iniciado pela outra categoria."""
+        info = _active_benchmark(self._bench_key)
+        if info is not None and info.get("category") != self.category:
+            return info
+        return None
+
+    def _sync_benchmark(self):
+        """Adota benchmark global ativo da MESMA categoria nesta raiz."""
+        if self._benchmark_running:
+            return
+        info = _active_benchmark(self._bench_key)
+        if info is None:
+            return
+        done = info.get("done")
+        if done is not None and done.is_set():
+            return
+        if info.get("category") != self.category:
+            try:
+                self.benchmark_var.set(
+                    "Outro teste de desempenho (outra categoria) está em "
+                    "andamento; aguarde terminar.")
+                self.apply_button.configure(state="disabled")
+            except tk.TclError:
+                pass
+            return
+        info.setdefault("started_at", time.monotonic())
+        info.setdefault("progress", {})
+        info.setdefault("modelos", [])
+        info.setdefault("pontos", [])
+        info.setdefault("total", 0)
+        self._benchmark_info = info
+        self._benchmark_running = True
+        self._benchmark_cancel = info.get("cancel") or self._benchmark_cancel
+        try:
+            if self._benchmark_cancel.is_set():
+                self.benchmark_button.configure(
+                    text="Cancelando teste...", state="disabled")
+            else:
+                self.benchmark_button.configure(text="Cancelar teste")
+            self.apply_button.configure(state="disabled")
+            self.benchmark_var.set("Teste de desempenho em andamento...")
+        except tk.TclError:
+            pass
+        self._sync_benchmark_progress()
+
+    def _request_benchmark_cancel(self):
+        """Pede cancelamento e mostra o estado enquanto o worker encerra."""
+        if not self._benchmark_running:
+            return
+        try:
+            self._benchmark_cancel.set()
+        except Exception:
+            pass
+        try:
+            self.benchmark_button.configure(
+                text="Cancelando teste...", state="disabled")
+        except tk.TclError:
+            pass
+        self._sync_benchmark_progress()
+
+    def _maybe_finish_adopted_benchmark(self):
+        """Na UI thread: conclui benchmark adotado cujo worker terminou."""
+        info = self._benchmark_info
+        if not self._benchmark_running or info is None:
+            return
+        if info.get("category") != self.category:
+            return
+        done = info.get("done")
+        if done is None or not done.is_set():
+            return
+        if _active_benchmark(self._bench_key) is info:
+            return
+        self._finish_benchmark(info)
+
+    def _prepare_benchmark_bars(self, modelos=None):
+        """Cria uma barra por modelo instalado, na ordem em que será testado."""
+        for filho in self.benchmark_models_frame.winfo_children():
+            filho.destroy()
+        self._bench_bar_rows.clear()
+        if modelos is not None:
+            # A ordem das barras é a ordem do teste (payload do engine), não
+            # uma releitura do disco: preserva exatamente a sequência recebida.
+            permitidos = set(self.model_ids)
+            ordem = [m for m in modelos if m in permitidos]
+        else:
+            try:
+                instalados = set(installed_model_ids(self.root_dir))
+            except Exception:
+                instalados = set()
+            ordem = [m for m in self.model_ids if m in instalados]
+        for model_id in ordem:
+            linha = ttk.Frame(
+                self.benchmark_models_frame, style="Settings.Inner.TFrame"
+            )
+            linha.pack(fill=tk.X, pady=(2, 0))
+            ttk.Label(
+                linha,
+                text=LOCAL_ASR_CATALOG[model_id]["display_name"],
+                style="Settings.TLabel",
+                width=16,
+            ).pack(side=tk.LEFT)
+            valor = tk.DoubleVar(master=self, value=0.0)
+            ttk.Progressbar(
+                linha, variable=valor, maximum=100.0, length=130
+            ).pack(side=tk.LEFT, padx=(4, 6))
+            rotulo = tk.StringVar(master=self, value="Aguardando")
+            ttk.Label(
+                linha, textvariable=rotulo, style="Muted.TLabel", width=20
+            ).pack(side=tk.LEFT)
+            self._bench_bar_rows[model_id] = (valor, rotulo)
+
+    def _benchmark_status_text(self, info, total, progresso):
+        def _inteiro(valor):
+            try:
+                return int(valor or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        started = info.get("started_at")
+        if info.get("elapsed_seconds") is not None:
+            elapsed = float(info.get("elapsed_seconds") or 0)
+        elif started is not None:
+            elapsed = max(0.0, time.monotonic() - float(started))
+        else:
+            elapsed = 0.0
+        modelos = list(info.get("modelos") or [])
+        pontos = list(info.get("pontos") or [])
+        planned = _inteiro(info.get("planned_total"))
+        if not planned and modelos and pontos:
+            planned = len(modelos) * len(pontos)
+        elif not planned and modelos and total:
+            planned = len(modelos) * total
+        if modelos:
+            completed = sum(_inteiro(progresso.get(m)) for m in modelos)
+        else:
+            completed = sum(_inteiro(v) for v in progresso.values())
+        cancel = info.get("cancel")
+        prefixo = ("Cancelando teste… · " if cancel is not None
+                   and cancel.is_set() else "")
+        partes = [f"Decorrido {_fmt_elapsed(elapsed)}"]
+        if planned and completed >= planned:
+            partes.append("concluído")
+        elif planned and completed > 0:
+            restante = elapsed / completed * (planned - completed)
+            partes.append(f"restante estimado {_fmt_elapsed(restante)}")
+        elif planned:
+            partes.append("estimando restante")
+        else:
+            partes.append("preparando")
+        modelo_atual = info.get("current_model_id")
+        if modelo_atual in LOCAL_ASR_CATALOG:
+            detalhe = LOCAL_ASR_CATALOG[modelo_atual]["display_name"]
+            threads = _inteiro(info.get("current_threads"))
+            if threads > 0:
+                detalhe += f" — {threads} threads"
+            if planned and modelos:
+                detalhe += f" ({completed}/{planned})"
+            partes.append(detalhe)
+        return prefixo + " · ".join(partes)
+
+    def _sync_benchmark_progress(self):
+        info = self._benchmark_info
+        if info is None:
+            return
+        if not self._bench_bar_rows and info.get("modelos"):
+            self._prepare_benchmark_bars(info.get("modelos"))
+        try:
+            total = int(info.get("total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        progresso = info.get("progress") or {}
+        modelo_atual = info.get("current_model_id")
+        threads_atual = info.get("current_threads")
+        for model_id, linha in list(self._bench_bar_rows.items()):
+            try:
+                done = int(progresso.get(model_id) or 0)
+            except (TypeError, ValueError):
+                done = 0
+            try:
+                if total:
+                    # Trunca (não arredonda): 1/6 = 16%, 2/6 = 33%...
+                    pct = max(0, min(100, int(100.0 * done / total)))
+                    texto = f"{pct}% ({done}/{total})"
+                    if model_id == modelo_atual and threads_atual:
+                        texto += f" · {int(threads_atual)} threads"
+                else:
+                    pct = 0
+                    texto = "Aguardando"
+                linha[0].set(pct)
+                linha[1].set(texto)
+            except (tk.TclError, TypeError, ValueError):
+                pass
+        try:
+            self.benchmark_status_var.set(
+                self._benchmark_status_text(info, total, progresso))
+        except tk.TclError:
+            pass
+        cancel = info.get("cancel")
+        if cancel is not None and cancel.is_set() and self._benchmark_running:
+            try:
+                self.benchmark_button.configure(
+                    text="Cancelando teste...", state="disabled")
+            except tk.TclError:
+                pass
+
+    def _clear_benchmark_table(self):
+        self.recommendation = {}
+        self._recommendation_valid = False
+        self._benchmark_valid_results = []
+        self._benchmark_failures = []
+        tree = getattr(self, "benchmark_results", None)
+        if tree is not None:
+            try:
+                for iid in tree.get_children():
+                    tree.delete(iid)
+            except tk.TclError:
+                pass
+        try:
+            self.apply_button.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _invalidate_benchmark_results(
+            self,
+            message="Resultados do benchmark invalidados porque os "
+                    "modelos instalados mudaram."):
+        self._clear_benchmark_table()
+        frame = getattr(self, "benchmark_models_frame", None)
+        if frame is not None:
+            try:
+                for filho in frame.winfo_children():
+                    filho.destroy()
+            except tk.TclError:
+                pass
+        self._bench_bar_rows = {}
+        try:
+            self.benchmark_status_var.set("")
+            self.benchmark_var.set(message)
+        except Exception:
+            pass
+
+    def _sync_jobs(self):
+        """Adota jobs globais ativos e limpa locais já finalizados."""
+        with _ACTIVE_JOBS_LOCK:
+            snapshot = dict(_ACTIVE_MODEL_JOBS)
+        for mid in getattr(self, "model_ids", ()):
+            job = snapshot.get(mid)
+            if job is not None:
+                self._jobs[mid] = job
+        for mid in list(self._jobs):
+            local = self._jobs[mid]
+            done = local.get("done")
+            if done is not None and done.is_set():
+                with _ACTIVE_JOBS_LOCK:
+                    atual = _ACTIVE_MODEL_JOBS.get(mid)
+                if atual is not local:
+                    self._jobs.pop(mid, None)
+
+    def refresh(self):
+        self._sync_jobs()
+        self._sync_benchmark()
+        for model_id, widgets in self.cards.items():
+            try:
+                status = get_model_status(model_id, self.root_dir)
+            except Exception:
+                status = {"state": "not_downloaded", "partial_bytes": 0}
+            state = status["state"]
+            widgets["badge_var"].set(STATUS_LABELS.get(state, state))
+            job = self._jobs.get(model_id)
+            if job is not None:
+                kind = job.get("kind", "download")
+                if kind == "install":
+                    widgets["download"].configure(
+                        state="disabled", text="Instalando...")
+                elif kind == "delete":
+                    widgets["download"].configure(
+                        state="disabled", text="Excluindo...")
+                else:
+                    widgets["download"].configure(
+                        state="normal", text="Cancelar download")
+                widgets["install"].configure(state="disabled")
+                widgets["delete"].configure(state="disabled")
+                continue
+            widgets["progress"].pack_forget()
+            widgets["progress_label"].set("")
+            if state == "installed":
+                widgets["download"].configure(state="disabled", text="Instalado")
+                widgets["install"].configure(state="disabled")
+                widgets["delete"].configure(state="normal")
+            elif state == "downloaded":
+                widgets["download"].configure(state="disabled", text="Baixado")
+                widgets["install"].configure(state="normal")
+                widgets["delete"].configure(state="normal")
+            else:
+                widgets["download"].configure(state="normal", text="Baixar")
+                widgets["install"].configure(state="disabled")
+                widgets["delete"].configure(
+                    state="normal" if status.get("partial_bytes") else "disabled"
+                )
+        bloqueia_benchmark = any(
+            job.get("kind") in ("install", "delete")
+            for job in self._jobs.values()
+        )
+        try:
+            if self._benchmark_running:
+                if self._benchmark_cancel.is_set():
+                    self.benchmark_button.configure(
+                        text="Cancelando teste...", state="disabled")
+                else:
+                    self.benchmark_button.configure(
+                        text="Cancelar teste", state="normal")
+            elif _active_benchmark(self._bench_key) is not None:
+                self.benchmark_button.configure(
+                    text="Testar desempenho deste PC", state="disabled")
+            else:
+                self.benchmark_button.configure(
+                    text="Testar desempenho deste PC",
+                    state="disabled" if bloqueia_benchmark else "normal")
+        except tk.TclError:
+            pass
+
+    def _set_progress(self, model_id, done, total, filename):
+        def aplicar():
+            if self._destroyed or model_id not in self.cards:
+                return
+            widgets = self.cards[model_id]
+            pct = (100.0 * done / total) if total else 0.0
+            widgets["progress_var"].set(max(0.0, min(100.0, pct)))
+            widgets["progress"].pack(anchor="w", pady=(2, 0))
+            widgets["progress_label"].set(
+                f"{_fmt_mb(done)} / {_fmt_mb(total)} MB "
+                f"({pct:.0f}%) — {filename}"
+            )
+        self._post_ui(aplicar)
+
+    def _toggle_download(self, model_id):
+        self._sync_jobs()
+        job = self._jobs.get(model_id)
+        if job is not None:
+            try:
+                job["cancel"].set()
+            except Exception:
+                pass
+            return
+        if _active_job(model_id) is not None:
+            self._sync_jobs()
+            self.refresh()
+            return
+        cancel = threading.Event()
+        done = threading.Event()
+        job = {"kind": "download", "cancel": cancel, "done": done}
+        if not _claim_job(model_id, job):
+            self._sync_jobs()
+            self.refresh()
+            return
+        self._jobs[model_id] = job
+        try:
+            self.refresh()
+        except Exception:
+            pass
+
+        def worker():
+            erro = None
+            try:
+                download_model(
+                    model_id,
+                    root_dir=self.root_dir,
+                    cancel_event=cancel,
+                    progress_cb=lambda done_, total, nome: self._set_progress(
+                        model_id, done_, total, nome
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 — UI mostra a mensagem
+                if not cancel.is_set():
+                    erro = str(exc)
+            finally:
+                _release_job(model_id, job)
+                done.set()
+            self._post_ui(
+                lambda _m=model_id, _e=erro: self._download_done(_m, _e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _download_done(self, model_id, erro):
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._jobs.pop(model_id, None)
+        try:
+            self.refresh()
+        except tk.TclError:
+            return
+        if erro:
+            try:
+                messagebox.showerror(
+                    "Modelos locais",
+                    f"Falha no download de {model_id}:\n{erro}",
+                    parent=self,
+                )
+            except tk.TclError:
+                pass
+            return
+        try:
+            self.on_models_changed()
+        except tk.TclError:
+            pass
+
+    def _start_install(self, model_id):
+        self._sync_jobs()
+        self._sync_benchmark()
+        if (self._benchmark_running
+                or _active_benchmark(self._bench_key) is not None):
+            return
+        if model_id in self._jobs or _active_job(model_id) is not None:
+            self.refresh()
+            return
+        job = {"kind": "install", "cancel": threading.Event(),
+               "done": threading.Event()}
+        if not _claim_job(model_id, job):
+            self._sync_jobs()
+            self.refresh()
+            return
+        self._jobs[model_id] = job
+        done = job["done"]
+        self._invalidate_benchmark_results(
+            "Resultados do benchmark invalidados: a instalação altera "
+            "os modelos medidos.")
+        self.refresh()
+
+        def worker():
+            erro = None
+            try:
+                def _validate(mid, target):
+                    # Import tardio: o validador vive no engine e é
+                    # implementado por outra frente (seção 2.5).
+                    from local_asr_engine import (
+                        validate_installed_model_runtime,
+                    )
+                    return validate_installed_model_runtime(
+                        mid, target, root_dir=self.root_dir)
+
+                install_model(model_id, root_dir=self.root_dir,
+                              validate_runtime_cb=_validate)
+            except Exception as exc:  # noqa: BLE001
+                erro = str(exc)
+            finally:
+                _release_job(model_id, job)
+                done.set()
+            self._post_ui(
+                lambda _m=model_id, _e=erro: self._install_done(_m, _e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _install_done(self, model_id, erro):
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._jobs.pop(model_id, None)
+        try:
+            self.refresh()
+        except tk.TclError:
+            return
+        if erro:
+            try:
+                messagebox.showerror(
+                    "Modelos locais",
+                    f"Falha ao instalar {model_id}:\n{erro}",
+                    parent=self,
+                )
+            except tk.TclError:
+                pass
+            return
+        self._invalidate_benchmark_results()
+        try:
+            self.on_models_changed()
+        except tk.TclError:
+            pass
+
+    def _confirm_delete(self, model_id):
+        self._sync_jobs()
+        self._sync_benchmark()
+        if (self._benchmark_running
+                or _active_benchmark(self._bench_key) is not None):
+            return
+        if model_id in self._jobs or _active_job(model_id) is not None:
+            self.refresh()
+            return
+        entry = LOCAL_ASR_CATALOG[model_id]
+        aviso_runtime = ""
+        if entry.get("requires_runtime"):
+            aviso_runtime = (
+                "\n\nSe este for o último modelo que usa o runtime Sherpa-ONNX, "
+                "as DLLs compartilhadas também serão removidas."
+            )
+        if not messagebox.askyesno(
+            "Excluir arquivos",
+            f"Excluir os arquivos de {entry['display_name']}?{aviso_runtime}",
+            parent=self,
+        ):
+            return
+        job = {"kind": "delete", "cancel": threading.Event(),
+               "done": threading.Event()}
+        if not _claim_job(model_id, job):
+            self._sync_jobs()
+            self.refresh()
+            return
+        self._jobs[model_id] = job
+        done = job["done"]
+        self._invalidate_benchmark_results(
+            "Resultados do benchmark invalidados: a exclusão altera "
+            "os modelos medidos.")
+        self.refresh()
+
+        def worker():
+            erro = None
+            resultado = None
+            try:
+                resultado = delete_model_files(
+                    model_id, root_dir=self.root_dir)
+            except Exception as exc:  # noqa: BLE001
+                erro = str(exc)
+            finally:
+                _release_job(model_id, job)
+                done.set()
+            self._post_ui(
+                lambda _m=model_id, _e=erro, _r=resultado:
+                self._delete_done(_m, _e, _r))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _delete_done(self, model_id, erro, resultado=None):
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._jobs.pop(model_id, None)
+        try:
+            self.refresh()
+        except tk.TclError:
+            return
+        if erro:
+            try:
+                messagebox.showerror(
+                    "Modelos locais",
+                    f"Falha ao excluir {model_id}:\n{erro}",
+                    parent=self,
+                )
+            except tk.TclError:
+                pass
+            return
+        if isinstance(resultado, dict) and resultado.get(
+                "runtime_pending_restart"):
+            try:
+                messagebox.showinfo(
+                    "Modelos locais",
+                    "Arquivos do modelo excluídos. As DLLs compartilhadas "
+                    "do Sherpa-ONNX (em uso nesta sessão) serão removidas "
+                    "automaticamente na próxima abertura do SIG.",
+                    parent=self,
+                )
+            except tk.TclError:
+                pass
+        self._invalidate_benchmark_results()
+        try:
+            self.on_models_changed()
+        except tk.TclError:
+            pass
+
+    def _start_benchmark(self):
+        self._sync_jobs()
+        self._sync_benchmark()
+        if any(job.get("kind") in ("install", "delete")
+               for job in self._jobs.values()):
+            return
+        if self._benchmark_running:
+            # Próprio ou adotado da mesma categoria: cancela o evento comum.
+            self._request_benchmark_cancel()
+            return
+        ativo = _active_benchmark(self._bench_key)
+        if ativo is not None:
+            if ativo.get("category") == self.category:
+                self._sync_benchmark()
+            else:
+                self.benchmark_var.set(
+                    "Outro teste de desempenho (outra categoria) está em "
+                    "andamento; aguarde terminar.")
+            self.refresh()
+            return
+        cancel = threading.Event()
+        done = threading.Event()
+        info = {"category": self.category,
+                "cancel": cancel, "done": done,
+                "resultado": None, "erro": None,
+                "modelos": None, "progress": {}, "total": 0,
+                "pontos": [], "planned_total": 0,
+                "current_model_id": None, "current_threads": None,
+                "started_at": time.monotonic(), "elapsed_seconds": None}
+        self._clear_benchmark_table()
+        self._prepare_benchmark_bars()
+        if not _benchmark_claim(self._bench_key, info):
+            self._sync_benchmark()
+            self.refresh()
+            return
+        self._benchmark_info = info
+        self._benchmark_running = True
+        self._benchmark_cancel = cancel
+        self._benchmark_elapsed_seconds = None
+        self.benchmark_button.configure(text="Cancelar teste",
+                                        state="normal")
+        self.apply_button.configure(state="disabled")
+        self.benchmark_var.set("Preparando áudio de benchmark...")
+        self.benchmark_status_var.set("Decorrido 00:00 · preparando")
+
+        def progresso(mensagem):
+            self._post_ui(
+                lambda _msg=mensagem: self._safe_benchmark_msg(_msg))
+
+        def detalhe(payload):
+            # Mantém o progresso no registro global para um diálogo reaberto
+            # durante o benchmark adotar as barras no mesmo ponto.
+            if not isinstance(payload, dict):
+                return
+            with _ACTIVE_JOBS_LOCK:
+                if payload.get("tipo") == "inicio":
+                    modelos = list(payload.get("modelos") or [])
+                    pontos = list(payload.get("pontos") or [])
+                    info["modelos"] = modelos
+                    info["pontos"] = pontos
+                    info["total"] = len(pontos)
+                    info["planned_total"] = len(modelos) * len(pontos)
+                    progresso = info.setdefault("progress", {})
+                    for model_id in modelos:
+                        progresso.setdefault(model_id, 0)
+                    if modelos:
+                        info["current_model_id"] = modelos[0]
+                        info["current_threads"] = (
+                            pontos[0] if pontos else None)
+                elif payload.get("tipo") == "progresso":
+                    try:
+                        total = int(payload.get("total")
+                                    or info.get("total") or 0)
+                    except (TypeError, ValueError):
+                        total = 0
+                    info["total"] = total
+                    model_id = payload.get("model_id")
+                    if model_id is not None:
+                        try:
+                            done = int(payload.get("done") or 0)
+                        except (TypeError, ValueError):
+                            done = 0
+                        info.setdefault("progress", {})[model_id] = done
+                        info["current_model_id"] = model_id
+                        threads = payload.get("current_threads")
+                        if threads is None:
+                            pontos = list(info.get("pontos") or [])
+                            if pontos and done < len(pontos):
+                                threads = pontos[done]
+                            elif pontos:
+                                threads = pontos[-1]
+                        try:
+                            info["current_threads"] = (
+                                int(threads) if threads else None)
+                        except (TypeError, ValueError):
+                            info["current_threads"] = None
+                        modelos = list(info.get("modelos") or [])
+                        pontos = list(info.get("pontos") or [])
+                        if modelos and pontos:
+                            info["planned_total"] = (
+                                len(modelos) * len(pontos))
+
+        def worker():
+            erro = None
+            resultado = None
+            try:
+                bench = ensure_benchmark_audio(
+                    root_dir=self.root_dir, cancel_event=cancel
+                )
+                resultado = run_local_asr_benchmark(
+                    self.category, bench, root_dir=self.root_dir,
+                    cancel_event=cancel,
+                    progress_cb=progresso,
+                    progress_detail_cb=detalhe,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if not cancel.is_set():
+                    erro = str(exc)
+            finally:
+                info["resultado"] = resultado
+                info["erro"] = erro
+                info["elapsed_seconds"] = max(
+                    0.0, time.monotonic() - float(info["started_at"]))
+                _benchmark_release(self._bench_key, info)
+                done.set()
+            self._post_ui(lambda: self._finish_benchmark(info))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _safe_benchmark_msg(self, mensagem):
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            self.benchmark_var.set(mensagem)
+        except tk.TclError:
+            pass
+        self._sync_benchmark_progress()
+
+    def _finish_benchmark(self, info):
+        """Conclui na UI sem duplicar (dono via fila, adotante via dreno)."""
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if self._benchmark_info is not info:
+            return
+        if info.get("elapsed_seconds") is not None:
+            self._benchmark_elapsed_seconds = float(
+                info.get("elapsed_seconds") or 0)
+        elif info.get("started_at") is not None:
+            self._benchmark_elapsed_seconds = max(
+                0.0, time.monotonic() - float(info["started_at"]))
+        # Último ponto do engine: sincroniza as barras antes de limpar o info.
+        self._sync_benchmark_progress()
+        self._benchmark_info = None
+        self._render_benchmark_result(info.get("resultado"), info.get("erro"))
+
+    def _benchmark_done(self, resultado, erro):
+        """Compat: renderiza conclusão direta (chamadas antigas)."""
+        if self._destroyed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        info = self._benchmark_info or {}
+        if info.get("elapsed_seconds") is not None:
+            self._benchmark_elapsed_seconds = float(
+                info.get("elapsed_seconds") or 0)
+        elif info.get("started_at") is not None:
+            self._benchmark_elapsed_seconds = max(
+                0.0, time.monotonic() - float(info["started_at"]))
+        self._benchmark_info = None
+        self._render_benchmark_result(resultado, erro)
+
+    def _valid_result_items(self, results):
+        """Só medições bem-formadas desta categoria entram na tabela."""
+        validos = []
+        vistos = set()
+        for raw in results or []:
+            if not isinstance(raw, dict):
+                continue
+            model_id = raw.get("model_id")
+            entry = LOCAL_ASR_CATALOG.get(model_id)
+            if entry is None or entry.get("category") != self.category:
+                continue
+            try:
+                threads = int(raw.get("threads"))
+                speed = float(raw.get("speed_x") or 0)
+                rtf = float(raw.get("rtf") or 0)
+                p95 = float(raw.get("chunk_p95_ms") or 0)
+                pct = float(raw.get("pct_on_time") or 0)
+            except (TypeError, ValueError):
+                continue
+            if (threads <= 0 or not math.isfinite(speed) or speed <= 0
+                    or not math.isfinite(rtf) or rtf < 0
+                    or not math.isfinite(p95) or p95 < 0
+                    or not math.isfinite(pct) or not 0 <= pct <= 100):
+                continue
+            chave = (model_id, threads)
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            item = dict(raw)
+            item.update({"model_id": model_id, "threads": threads,
+                         "speed_x": speed, "rtf": rtf,
+                         "chunk_p95_ms": p95, "pct_on_time": pct})
+            validos.append(item)
+        return validos
+
+    def _valid_failure_items(self, failures):
+        """Normaliza failures do motor: dicts com modelo, threads e erro."""
+        validos = []
+        vistos = set()
+        for raw in failures or []:
+            if not isinstance(raw, dict):
+                continue
+            model_id = raw.get("model_id")
+            entry = LOCAL_ASR_CATALOG.get(model_id)
+            if entry is None or entry.get("category") != self.category:
+                continue
+            try:
+                threads = int(raw.get("threads"))
+            except (TypeError, ValueError):
+                continue
+            if threads <= 0:
+                continue
+            erro = str(raw.get("error") or "").strip() or "erro desconhecido"
+            chave = (model_id, threads, erro)
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            validos.append({"model_id": model_id, "threads": threads,
+                            "error": erro})
+        return validos
+
+    def _validated_recommendation(self, recommendation, valid_results):
+        """Aceita só recomendação com linha medida, modelo instalado e servidor certo."""
+        if not isinstance(recommendation, dict) or not recommendation:
+            return {}, "a recomendação não foi retornada"
+        model_id = recommendation.get("recommended_model_id")
+        server = recommendation.get("recommended_server_name")
+        raw_threads = recommendation.get("recommended_threads")
+        try:
+            threads = int(raw_threads) if raw_threads is not None else None
+        except (TypeError, ValueError):
+            threads = None
+        entry = LOCAL_ASR_CATALOG.get(model_id) if model_id else None
+        if (not model_id or entry is None
+                or entry.get("category") != self.category
+                or threads is None or threads <= 0 or not server):
+            return {}, "dados incompletos da recomendação"
+        if recommendation.get("needs_install"):
+            return {}, "o modelo recomendado ainda precisa ser instalado"
+        if (model_id, threads) not in {
+                (item.get("model_id"), item.get("threads"))
+                for item in valid_results}:
+            return {}, ("a recomendação não corresponde a uma medição "
+                       "válida concluída")
+        try:
+            instalados = set(installed_model_ids(self.root_dir) or ())
+        except Exception:
+            instalados = set()
+        if model_id not in instalados:
+            return {}, "o modelo recomendado não está instalado"
+        expected = LOCAL_ASR_SERVER_BY_MODEL_ID.get(model_id)
+        if expected and server != expected:
+            return {}, "o servidor recomendado não corresponde ao modelo"
+        rec = dict(recommendation)
+        rec.update({"recommended_model_id": model_id,
+                    "recommended_threads": threads,
+                    "recommended_server_name": str(server),
+                    "needs_install": False})
+        return rec, None
+
+    def _populate_benchmark_results(self, valid_results, failures,
+                                    recommendation):
+        tree = getattr(self, "benchmark_results", None)
+        if tree is None:
+            return
+        try:
+            for iid in tree.get_children():
+                tree.delete(iid)
+        except tk.TclError:
+            return
+        rec_model = recommendation.get("recommended_model_id")
+        rec_threads = recommendation.get("recommended_threads")
+        for indice, item in enumerate(valid_results):
+            model_id = item["model_id"]
+            valores = [
+                LOCAL_ASR_CATALOG[model_id]["display_name"],
+                item["threads"],
+                f"{item['speed_x']:.1f}×".replace(".", ","),
+                f"{item['rtf']:.3f}".replace(".", ","),
+            ]
+            if self.category == "streaming":
+                valores.extend([
+                    f"{item['chunk_p95_ms']:.0f} ms",
+                    f"{item['pct_on_time']:.0f}%",
+                ])
+            tags = (("recommended",)
+                    if (model_id == rec_model
+                        and item["threads"] == rec_threads) else ())
+            try:
+                tree.insert("", "end", iid=f"result-{indice}",
+                            values=valores, tags=tags)
+            except tk.TclError:
+                pass
+        for indice, item in enumerate(failures):
+            model_id = item["model_id"]
+            valores = [
+                LOCAL_ASR_CATALOG[model_id]["display_name"],
+                item["threads"], "falhou", item["error"],
+            ]
+            if self.category == "streaming":
+                valores.extend(["", ""])
+            try:
+                tree.insert("", "end", iid=f"failure-{indice}",
+                            values=valores, tags=("failure",))
+            except tk.TclError:
+                pass
+
+    def _render_benchmark_result(self, resultado, erro):
+        self._benchmark_running = False
+        elapsed = getattr(self, "_benchmark_elapsed_seconds", None)
+        try:
+            self.benchmark_button.configure(
+                text="Testar desempenho deste PC", state="normal")
+            self.apply_button.configure(state="disabled")
+        except tk.TclError:
+            return
+        if erro:
+            self._clear_benchmark_table()
+            try:
+                self.benchmark_var.set(f"Falha no benchmark: {erro}")
+                if elapsed is not None:
+                    self.benchmark_status_var.set(
+                        f"Decorrido {_fmt_elapsed(elapsed)} · falhou")
+            except tk.TclError:
+                pass
+            return
+        if not resultado:
+            self._clear_benchmark_table()
+            try:
+                self.benchmark_var.set("Benchmark cancelado.")
+                if elapsed is not None:
+                    self.benchmark_status_var.set(
+                        f"Decorrido {_fmt_elapsed(elapsed)} · cancelado")
+            except tk.TclError:
+                pass
+            return
+
+        valid_results = self._valid_result_items(resultado.get("results"))
+        failures = self._valid_failure_items(resultado.get("failures"))
+        self._benchmark_valid_results = valid_results
+        self._benchmark_failures = failures
+        raw_rec = resultado.get("recommendation")
+        rec, invalid_reason = self._validated_recommendation(
+            raw_rec, valid_results)
+        self._populate_benchmark_results(valid_results, failures, rec)
+
+        linhas = []
+        if rec:
+            self.recommendation = rec
+            self._recommendation_valid = True
+            nome = LOCAL_ASR_CATALOG[rec["recommended_model_id"]][
+                "display_name"]
+            linhas.append(
+                f"Recomendação: {nome} · "
+                f"{rec['recommended_threads']} thread(s)")
+        else:
+            self.recommendation = {}
+            self._recommendation_valid = False
+            linhas.append(
+                "Recomendação inválida ou indisponível: "
+                f"{invalid_reason or 'sem recomendação retornada'}.")
+        reason = rec.get("reason") if rec else (
+            raw_rec.get("reason") if isinstance(raw_rec, dict) else None)
+        if reason:
+            linhas.append(str(reason))
+        if failures:
+            linhas.append(f"Falhas: {len(failures)} medição(ões) não concluída(s).")
+        if elapsed is not None:
+            linhas.append(f"Tempo total: {_fmt_elapsed(elapsed)}")
+        try:
+            self.benchmark_var.set("\n".join(linhas))
+            if elapsed is not None:
+                self.benchmark_status_var.set(
+                    f"Decorrido {_fmt_elapsed(elapsed)} · concluído")
+        except tk.TclError:
+            return
+        if rec:
+            try:
+                self.apply_button.configure(state="normal")
+            except tk.TclError:
+                pass
+
+    def _apply_recommendation(self):
+        rec = self.recommendation or {}
+        if not rec or not getattr(self, "_recommendation_valid", False):
+            try:
+                self.apply_button.configure(state="disabled")
+            except Exception:
+                pass
+            return
+        model_id = rec.get("recommended_model_id")
+        server = rec.get("recommended_server_name")
+        try:
+            threads = int(rec.get("recommended_threads"))
+        except (TypeError, ValueError):
+            threads = 0
+        entry = LOCAL_ASR_CATALOG.get(model_id) if model_id else None
+        expected = LOCAL_ASR_SERVER_BY_MODEL_ID.get(model_id) if model_id else None
+        valid_keys = {
+            (item.get("model_id"), item.get("threads"))
+            for item in getattr(self, "_benchmark_valid_results", [])
+        }
+        try:
+            instalados = set(installed_model_ids(self.root_dir) or ())
+        except Exception:
+            instalados = set()
+        if (entry is None or entry.get("category") != self.category
+                or threads <= 0 or not server
+                or (expected and server != expected)
+                or (model_id, threads) not in valid_keys
+                or model_id not in instalados):
+            self._invalidate_benchmark_results(
+                "Recomendação inválida: ela não corresponde mais a uma "
+                "medição válida de um modelo instalado.")
+            return
+        self.on_apply_recommendation(server, threads)
+
+    def _on_close(self):
+        self._sync_jobs()
+        self._sync_benchmark()
+        benchmark_proprio = self._benchmark_running
+        ativos = bool(self._jobs) or benchmark_proprio
+        if ativos:
+            if not messagebox.askyesno(
+                "Modelos locais",
+                "Há uma operação em andamento. Deseja cancelar e fechar?",
+                parent=self,
+            ):
+                return
+            for job in self._jobs.values():
+                try:
+                    job["cancel"].set()
+                except Exception:
+                    pass
+            if benchmark_proprio:
+                self._benchmark_cancel.set()
+        # O registro global fica com o worker até o ``finally`` dele, para
+        # que um diálogo reaberto adote o job em vez de duplicar. Aqui só
+        # paramos o dreno (agendado unicamente na UI) e destruímos.
+        self._destroyed = True
+        timer, self._ui_timer = self._ui_timer, None
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except tk.TclError:
+                pass
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+def open_local_asr_dialog(parent, *, category: str, on_models_changed,
+                         on_apply_recommendation, root_dir=None):
+    """Abre o modal de modelos locais (offline ou streaming)."""
+    if category not in {"offline", "streaming"}:
+        raise ValueError("category deve ser 'offline' ou 'streaming'")
+    return LocalAsrDialog(
+        parent,
+        category=category,
+        on_models_changed=on_models_changed,
+        on_apply_recommendation=on_apply_recommendation,
+        root_dir=root_dir,
+    )

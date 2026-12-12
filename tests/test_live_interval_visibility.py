@@ -157,7 +157,7 @@ class _AppFalsa:
     """Objeto mínimo para chamar o refresh sem construir a interface."""
 
     def __init__(self, servidor: str, grok_visivel: bool = True):
-        self.settings = {"transcription_server": servidor}
+        self.settings = {"transcription_server": servidor, "transcription_streaming_server": servidor}
         self.live_state = "idle"
         self.live_interval_controls = _WidgetFalso(gerenciado=False)
         self.live_interval_entry = _WidgetFalso()
@@ -306,6 +306,7 @@ class ComportamentoDoRefreshTest(unittest.TestCase):
         app = _AppFalsa(LOCAL_GRANITE_SERVER_NAME, grok_visivel=False).aplicar()
         app.live_timestamps_var.set(True)
         app.settings["transcription_server"] = DEEPGRAM_API_NAME
+        app.settings["transcription_streaming_server"] = DEEPGRAM_API_NAME
         app.live_grok_controls.gerenciado = "pack"  # o bloco de API volta antes
         app.aplicar()
         self.assertEqual("", app.live_interval_controls.gerenciado)
@@ -363,6 +364,17 @@ class EstruturaDaTelaTest(unittest.TestCase):
         fonte = ast.get_source_segment(FONTE_SIG_APP, _funcao("_build_ui"))
         self.assertIn("LIVE_INTERVAL_VALUES_MS", fonte)
         self.assertIn("_change_live_interval", fonte)
+
+
+class SmokeSemRedeTest(unittest.TestCase):
+    def test_controles_do_smoke_nao_disparam_descoberta_nem_esperam_health(self):
+        tree = ast.parse((RAIZ / 'scripts' / 'ui_smoke.py').read_text(encoding='utf-8'))
+        funcoes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+                   and n.name.startswith('_check_live_local_server_controls')]
+        self.assertTrue(funcoes)
+        chamadas = {n.func.attr for f in funcoes for n in ast.walk(f)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+        self.assertFalse(chamadas & {'_refresh_local_granite_model', 'sleep'})
 
 
 if __name__ == "__main__":

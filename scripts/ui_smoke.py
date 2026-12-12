@@ -440,6 +440,14 @@ def _check_keywords_and_settings_tabs(app, settings_window) -> None:
     # suíte anterior deixa o `_default_root` do Tkinter apontando para outro
     # interpretador, e o nome Tcl do var não existe no root do smoke (o objeto
     # Python continua válido — é ele que o app usa).
+    # Os seletores ao vivo dependem do seletor Streaming/WebSocket: fixar um
+    # provedor de API para a visibilidade ser determinística (o settings real
+    # pode estar no servidor local, que oculta o Keywords por regra).
+    original_rest = app.settings.get("transcription_server")
+    original_streaming = app.settings.get("transcription_streaming_server")
+    app.settings["transcription_server"] = "Grok STT"
+    app.settings["transcription_streaming_server"] = "Grok STT"
+    app._refresh_live_grok_controls()
     for atributo, var_atributo, onde in (
         ("files_keywords_button", "files_keywords_label_var", "aba Transcricao"),
         ("live_keywords_button", "live_keywords_label_var", "tela de Ocorrencia"),
@@ -473,6 +481,9 @@ def _check_keywords_and_settings_tabs(app, settings_window) -> None:
             raise RuntimeError(f"marcador '?' ausente na {onde}")
         if not isinstance(marcador, tk.Label) or marcador.cget("text") != "?":
             raise RuntimeError(f"marcador '?' da {onde} nao segue o padrao do VAD (tk.Label)")
+    app.settings["transcription_server"] = original_rest
+    app.settings["transcription_streaming_server"] = original_streaming
+    app._refresh_live_grok_controls()
 
     def descendentes(widget):
         for filho in widget.winfo_children():
@@ -692,6 +703,19 @@ def _check_api_key_field_layout(app, settings_window) -> None:
 
 
 def _check_live_local_server_controls(app, root) -> None:
+    """Exercita ambos os motores sem depender de descoberta ou rede."""
+    from unittest.mock import patch
+    import sig_app
+
+    import providers
+
+    for motor in ('granite', 'nemotron'):
+        with (patch.object(sig_app, 'local_stt_engine', return_value=motor),
+              patch.object(providers, 'local_stt_engine', return_value=motor)):
+            _check_live_local_server_controls_motor(app, root)
+
+
+def _check_live_local_server_controls_motor(app, root) -> None:
     """Controles exclusivos do servidor local na tela de Ocorrencia.
 
     Vacina do pedido de 11/09. O comportamento depende do MOTOR anunciado em
@@ -713,7 +737,9 @@ def _check_live_local_server_controls(app, root) -> None:
     import sig_app
 
     def estado(servidor: str) -> dict:
+        # A linha da Ocorrência segue o seletor Streaming/WebSocket.
         app.settings["transcription_server"] = servidor
+        app.settings["transcription_streaming_server"] = servidor
         app._refresh_live_grok_controls()
         root.update()
         return {
@@ -728,6 +754,7 @@ def _check_live_local_server_controls(app, root) -> None:
         }
 
     original = app.settings.get("transcription_server")
+    original_streaming = app.settings.get("transcription_streaming_server")
     app.select_main_tab("live")
     mapeado = bool(root.winfo_ismapped())
     if not mapeado:
@@ -738,6 +765,7 @@ def _check_live_local_server_controls(app, root) -> None:
         provedores = {nome: estado(nome) for nome in SERVIDORES_DE_API}
     finally:
         app.settings["transcription_server"] = original
+        app.settings["transcription_streaming_server"] = original_streaming
         app._refresh_live_grok_controls()
         if not mapeado:
             root.withdraw()

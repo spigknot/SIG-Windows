@@ -481,6 +481,18 @@ from providers import (  # noqa: F401
     plausible_xai_api_key,
     plausible_deepseek_api_key,
     settings_for_transcription_server,
+    settings_for_streaming_transcription,
+    selected_streaming_transcription_server,
+    read_rest_transcription_servers,
+    read_streaming_transcription_servers,
+    is_local_asr_server,
+    is_local_asr_offline_server,
+    is_local_asr_streaming_server,
+    local_asr_model_id_for_server,
+    LOCAL_ASR_ALL_NAMES,
+    LOCAL_ASR_OFFLINE_NAMES,
+    LOCAL_ASR_STREAMING_NAMES,
+    LOCAL_ASR_LABELS,
     transcription_providers_for_servers,
 )
 
@@ -516,8 +528,36 @@ from app_env import (  # noqa: F401
     cpu_parallel_options,
     default_parallelism,
     physical_cpu_count,
+    logical_cpu_count,
+    default_local_asr_threads,
+    max_local_asr_threads,
+    system_memory_gb,
+    local_asr_dir,
     vad_parallel_options,
 )
+
+
+# --- ASR local (offline/streaming): implementação nos módulos das áreas C/F/A.
+from local_asr_store import (  # noqa: F401
+    LOCAL_ASR_CATALOG,
+    delete_model_files,
+    download_model,
+    ensure_benchmark_audio,
+    get_model_status,
+    install_model,
+    installed_model_ids,
+    is_model_installed,
+)
+from local_asr_engine import (  # noqa: F401
+    QualcommParakeetEngine,
+    SherpaOfflineParakeetEngine,
+    SherpaStreamingNemotronEngine,
+    WordStabilizer,
+    create_local_offline_engine,
+    run_local_asr_benchmark,
+    transcribe_local_offline_wav,
+)
+from local_asr_panel import open_local_asr_dialog  # noqa: F401
 
 
 # --- API historica: nomes reexportados dos modulos extraidos ---------------
@@ -638,9 +678,8 @@ LIVE_INTERVAL_VALUES_MS = (
     1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000,
     15000, 20000, 25000, 30000,
 )
-# Altura reservada na linha de cima de cada microfone da aba Ocorrência. O
-# slot da coluna vermelha abriga o botão de reenvio do áudio integral por
-# REST, sempre centralizado na mesma coluna do microfone vermelho.
+# Altura reservada na linha de cima de cada microfone da aba Ocorrência para
+# os três círculos (branco, pausar, vermelho) ficarem alinhados.
 LIVE_RECOVERY_SLOT_HEIGHT = 26
 # Tamanho (em pixels) do botao de icone QUADRADO da oitiva (varinha magica), so
 # como FALLBACK: o tamanho real e medido em tela a cada posicionamento (ver
@@ -1072,6 +1111,15 @@ class SigApp:
     def __init__(self, root: Tk):
         self.root = root
         self.root.title("sig")
+        # GC diferido do runtime Sherpa (DLL travada no Windows): tenta
+        # remover runtime órfão/pendente antes de qualquer transcrição
+        # local. Import local para não quebrar a coleta dos testes quando
+        # a rotina ainda não existir; a falha é tolerada no boot.
+        try:
+            import local_asr_store as _local_asr_store_boot
+            _local_asr_store_boot.cleanup_pending_runtime()
+        except Exception:
+            pass
         self._install_error_reporter()
         self._apply_window_icon()
         self.root.geometry("1260x960")
@@ -1123,9 +1171,9 @@ class SigApp:
         self.live_uses_metamuse_websocket = False
         self.live_uses_alibaba_websocket = False
         self.live_uses_gemini_websocket = False
+        self.live_uses_local_nemotron = False
+        self._local_asr_batch_lock = threading.Lock()
         self.gemini_streaming_client = None
-        self.live_grok_settings: dict | None = None
-        self.live_grok_language = "pt"
         self.live_grok_diarize = False
         self.grok_ws_app = None
         self.grok_ws_thread: threading.Thread | None = None
@@ -1164,10 +1212,12 @@ class SigApp:
         self.alibaba_ws_lost_event = threading.Event()
         self.alibaba_ws_intentional_close = False
         self.alibaba_ws_task_id = ""
-        self.live_was_grok_websocket = False
-        self.live_audio_recovery_available = False
-        self.live_recovery_thread: threading.Thread | None = None
-        self.live_recovery_cancel_event = threading.Event()
+        self.live_audio_session = object()
+        self.live_refinement_wav: Path | None = None
+        self.live_refined_text = ""
+        self.live_was_local_nemotron = False
+        self.live_refinement_available = False
+        self.live_refinement_cancel = threading.Event()
         self.live_capture_finish_waiting = False
         self.live_output_finished = False
         self.live_started_at = 0.0
@@ -1210,6 +1260,7 @@ class SigApp:
         self.live_finish_waiting = False
         self.normal_recording = False
         self.normal_record_stop_event = threading.Event()
+        self.normal_record_cancel_event = threading.Event()
         self.normal_record_thread: threading.Thread | None = None
         self.normal_record_pcm_path: Path | None = None
         self.normal_record_grok = False
@@ -1448,7 +1499,6 @@ class SigApp:
         self.clear_icon = self._make_clear_icon()
         self.gear_icon = self._make_gear_icon()
         self.recover_icon = self._make_recover_icon()
-        self.recover_audio_icon = self._make_recover_icon("#d39b00")
         # Botão de ajuste da oitiva (uma linha só, "; " padrão).
         self.magic_wand_icon = self._make_magic_wand_icon()
         # PhotoImage dos ícones PNG dos botões da aba Ocorrência (o Tk não segura
@@ -3193,10 +3243,7 @@ class SigApp:
         self.live_top_spacer = ttk.Frame(live_top)
         self.live_top_spacer.pack(side=LEFT, fill=X, expand=True)
         # Cada microfone fica numa coluna vertical com um slot superior de
-        # altura fixa, para os três círculos continuarem alinhados. O slot da
-        # coluna vermelha abriga o botão de reenvio do áudio integral por
-        # REST: ele aparece sempre na linha de cima do microfone vermelho,
-        # centralizado na mesma coluna (sem overlay nem place() flutuante).
+        # altura fixa, para os três círculos continuarem alinhados.
         self.live_normal_mic_column = ttk.Frame(live_top)
         self.live_normal_mic_column.pack(side=LEFT, padx=(0, 8))
         self.live_normal_mic_top_slot = ttk.Frame(
@@ -3220,21 +3267,11 @@ class SigApp:
         self.live_pause_canvas.bind("<Button-1>", lambda _event: self.toggle_live_mic())
         self.live_mic_column = ttk.Frame(live_top)
         self.live_mic_column.pack(side=LEFT, padx=(0, 8))
-        self.live_recover_audio_slot = ttk.Frame(
+        self.live_red_mic_top_slot = ttk.Frame(
             self.live_mic_column, width=44, height=LIVE_RECOVERY_SLOT_HEIGHT
         )
-        self.live_recover_audio_slot.pack(side=TOP)
-        self.live_recover_audio_slot.pack_propagate(False)
-        self.live_recover_audio_button = ttk.Button(
-            self.live_recover_audio_slot,
-            image=self.recover_audio_icon,
-            style="Recover.TButton",
-            command=self.recover_live_integral_audio,
-        )
-        create_tooltip(
-            self.live_recover_audio_button,
-            "Reenviar o áudio integral ao Grok por REST",
-        )
+        self.live_red_mic_top_slot.pack(side=TOP)
+        self.live_red_mic_top_slot.pack_propagate(False)
         self.live_mic_stack = ttk.Frame(self.live_mic_column, width=44, height=44)
         self.live_mic_stack.pack(side=TOP)
         self.live_mic_stack.pack_propagate(False)
@@ -3251,6 +3288,10 @@ class SigApp:
             live_top, textvariable=self.live_timer_var, style="Muted.TLabel"
         )
         self.live_timer_label.pack(side=LEFT)
+        self.live_refinement_button = ttk.Button(
+            live_top, text="★", width=3, command=self.refine_live_transcript,
+        )
+        create_tooltip(self.live_refinement_button, "Refinar transcrição com o áudio integral")
 
         self.live_transcript_area = ttk.Frame(live_frame, width=900)
         self.live_transcript_area.pack(fill=X)
@@ -8185,16 +8226,6 @@ class SigApp:
             return
         self._draw_canvas_icon(canvas, "mic_vermelho")
 
-    def _set_live_audio_recovery_visible(self, visible: bool):
-        button = getattr(self, "live_recover_audio_button", None)
-        if button is None or not button.winfo_exists():
-            return
-        button.pack_forget()
-        if visible and self.live_audio_recovery_available:
-            # O slot acima do microfone vermelho tem tamanho fixo, então o
-            # botão aparece sempre centralizado na mesma coluna do microfone.
-            button.pack(expand=True)
-
     @staticmethod
     def _sounddevice_has_input_device(sounddevice_module) -> bool:
         """Consulta novamente o inventário do PortAudio e procura entradas de áudio."""
@@ -8227,9 +8258,23 @@ class SigApp:
         except Exception:
             self.microphone_check_after_id = None
 
+    def _invalidate_local_session(self):
+        self.live_audio_session = object()
+        self.live_refinement_cancel.set()
+        self.live_refinement_available = False
+        self.live_was_local_nemotron = False
+        self.live_refined_text = ""
+        wav, self.live_refinement_wav = self.live_refinement_wav, None
+        if wav is not None:
+            try:
+                wav.unlink(missing_ok=True)
+            except OSError:
+                # Um leitor ainda aberto no Windows libera o arquivo ao sair.
+                self._set_activity_status("Não foi possível remover o áudio temporário da sessão.")
+        self._refresh_live_refinement_visibility()
+
     def _clear_live_integral_audio(self):
-        self.live_audio_recovery_available = False
-        self._set_live_audio_recovery_visible(False)
+        self._invalidate_local_session()
         path = self.live_full_pcm_path
         if path:
             try:
@@ -8399,6 +8444,8 @@ class SigApp:
         text._editor_frame = frame
         text.bind("<FocusIn>", lambda _event, widget=text: self._clear_live_placeholder(widget), add="+")
         text.bind("<FocusOut>", lambda _event, widget=text: self._restore_live_placeholder(widget), add="+")
+        if _kind == "transcript":
+            text.bind("<<Modified>>", self._on_live_transcript_edit, add="+")
         if _kind == "qualification":
             # Marca que o conteúdo atual é resultado de uma requisição de
             # organização (usada pelo botão 'Gerar documento'); é removida
@@ -8493,6 +8540,14 @@ class SigApp:
             widget.see(END)
         else:
             widget.yview_moveto(top)
+
+    def _on_live_transcript_edit(self, event):
+        # _set_live_editor zera a marca ao preencher a caixa por código.
+        if event.widget.edit_modified():
+            event.widget.edit_modified(False)
+            if (self.live_state == "idle" and self.live_refinement_available
+                    and self._live_text_value() != self.live_plain_transcript_text):
+                self._invalidate_local_session()
 
     def _on_qualification_modified(self, _event=None):
         """Edição manual do usuário não é uma organização recente: derruba a
@@ -8640,6 +8695,7 @@ class SigApp:
             return
         self._set_live_editor(kind, "")
         if kind == "transcript":
+            self._invalidate_local_session()
             self._replace_live_text("")
         elif kind == "transcript2":
             self.live_secondary_committed_text = ""
@@ -8662,6 +8718,7 @@ class SigApp:
         if pasted and (not self._live_editor_value(kind) or messagebox.askyesno("sig", "Deseja sobrescrever o texto atual?")):
             self._set_live_editor(kind, pasted)
             if kind == "transcript":
+                self._invalidate_local_session()
                 self._replace_live_text(pasted)
             elif kind == "transcript2":
                 with self.live_secondary_lock:
@@ -9236,87 +9293,95 @@ try {
             return
         if self._live_editor_value("transcript") and not messagebox.askyesno("sig", "Deseja sobrescrever o texto atual?"):
             return
+        if self.live_was_local_nemotron:
+            self.live_plain_transcript_text = self.last_live_transcript_text
         self._replace_live_text(self.last_live_transcript_text)
         self.status_var.set("Última transcrição recuperada.")
 
-    def recover_live_integral_audio(self):
-        if (
-            self.live_state != "idle"
-            or self.assistant_busy
-            or not self.live_audio_recovery_available
-            or not self.live_full_pcm_path
-            or not self.live_full_pcm_path.exists()
+    def _refresh_live_refinement_visibility(self):
+        button = getattr(self, "live_refinement_button", None)
+        if button is None:
+            return
+        if self.live_state == "idle" and self.live_refinement_available:
+            button.place(in_=self.live_timer_label, relx=0.5, rely=1, anchor="n")
+        else:
+            button.place_forget()
+
+    def refine_live_transcript(self):
+        if (self.live_state != "idle" or self.assistant_busy or self.normal_recording
+                or self.running or not self.live_refinement_available):
+            return
+        session = self.live_audio_session
+        wav = self.live_refinement_wav
+        if not wav or not wav.is_file():
+            self._invalidate_local_session()
+            self.status_var.set("Áudio integral indisponível para refinamento.")
+            return
+        name = self.settings.get("transcription_refinement_server")
+        if not name or not any(server["name"] == name for server in read_rest_transcription_servers()):
+            self.status_var.set("Modelo de refinamento indisponível. Selecione outro em Configurações → Modelos.")
+            return
+        settings = settings_for_transcription_server(self.settings, name)
+        label = transcription_server_label(selected_transcription_server(settings))
+        if not is_local_asr_offline_server(name) and not messagebox.askyesno(
+            "Modelo de refinamento", f"Enviar o áudio integral a {label} para refinar a transcrição?",
+            parent=self.root,
         ):
             return
-        confirmed = messagebox.askyesno(
-            "Reenviar áudio integral",
-            "O áudio integral gravado durante o streaming será enviado ao Grok por REST.\n\n"
-            "A transcrição atual da caixa de texto será substituída pela resposta dessa nova requisição.\n\n"
-            "Deseja continuar?",
-            parent=self.root,
-        )
-        if not confirmed:
+        if session is not self.live_audio_session or self.live_state != "idle":
             return
-        pcm_path = self.live_full_pcm_path
-        self.live_audio_recovery_available = False
-        self._set_live_audio_recovery_visible(False)
-        self._replace_live_text("")
-        self.live_recovery_cancel_event.clear()
+        cancel = self.live_refinement_cancel = threading.Event()
         self._set_live_state("finalizing")
-        self.status_var.set("Enviando áudio integral do streaming ao Grok por REST...")
-        self.live_recovery_thread = threading.Thread(
-            target=self._recover_live_integral_audio_worker,
-            args=(pcm_path,),
-            daemon=True,
-        )
-        self.live_recovery_thread.start()
+        self._set_activity_status(f"Refinamento: processando áudio integral com {label}…")
+        threading.Thread(target=self._refine_live_worker,
+                         args=(wav, settings, label, cancel), daemon=True).start()
 
-    def _recover_live_integral_audio_worker(self, pcm_path: Path):
-        temp_live = app_base_dir() / "temp" / "live"
-        raw_dir = temp_live / "raw"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        wav_path = temp_live / f"live_grok_integral_{int(time.time() * 1000)}.wav"
-        raw_path = raw_dir / f"{wav_path.stem}.json"
+    def _refine_live_worker(self, wav, settings, label, cancel):
+        text = ""
         try:
-            if not pcm_path.exists() or pcm_path.stat().st_size < 1024:
-                raise RuntimeError("o áudio integral não está disponível")
-            settings = (self.live_grok_settings or load_settings()).copy()
-            api_key = str(settings.get("grok_api_key") or "").strip()
-            if not api_key:
-                raise RuntimeError("chave API do Grok não configurada")
-            write_wav_from_pcm_file(wav_path, pcm_path)
-            fields = {
-                "language": self.live_grok_language or "pt",
-                "format": "true",
-                "filler_words": "false",
-            }
-            if self.live_grok_diarize:
-                fields["diarize"] = "true"
-            uploader = GraniteUploader(
-                self.live_recovery_cancel_event,
-                fields,
-                {"Authorization": f"Bearer {api_key}"},
-                "file",
-            )
-            status, parsed = uploader.post_file_parsed(
-                GROK_STT_URL,
-                wav_path,
-                "audio/wav",
-                raw_path,
-            )
-            if status != 200:
-                raw = raw_path.read_text(encoding="utf-8", errors="replace") if raw_path.exists() else ""
-                raise RuntimeError(f"HTTP {status}\n{raw}")
-            if not parsed.text.strip():
-                raise RuntimeError("o Grok retornou uma transcrição vazia")
-            self._queue("live_recovery_result", parsed.text, parsed.timestamped_text)
-            self._queue("status", "Transcrição do áudio integral concluída.")
-        except Cancelled:
-            self._queue("live_recovery_error", "Envio do áudio integral cancelado.")
+            from tempfile import TemporaryDirectory
+            with TemporaryDirectory(prefix="refino_", dir=wav.parent) as directory:
+                raw = Path(directory) / "resposta.json"
+                if cancel.is_set():
+                    return
+                name = settings["transcription_server"]
+                if is_local_asr_offline_server(name):
+                    text = transcribe_local_offline_wav(
+                        local_asr_model_id_for_server(name), wav,
+                        threads=int(settings.get("local_asr_offline_threads", 1)),
+                        cancel_event=cancel,
+                    )
+                elif is_metamuse_transcription(settings):
+                    text = metamuse_rest_transcribe(cancel, settings, wav, raw)
+                elif is_alibaba_transcription(settings):
+                    text = alibaba_rest_transcribe(
+                        cancel, settings, wav, raw,
+                        self._alibaba_vocabulary_for(settings, ALIBABA_REST_MODEL),
+                    )
+                elif is_assemblyai_transcription(settings) and probe_duration_ms(wav) >= 120000:
+                    text = self._assemblyai_async_transcribe(
+                        AudioJob(original_path=wav, original_name=wav.name, stem=wav.stem,
+                                 mode="ready", upload_path=wav, raw_path=raw),
+                        settings, raw_path=raw, cancel_event=cancel,
+                    )
+                else:
+                    uploader = create_transcription_uploader(cancel, settings)
+                    code, text = uploader.post_file(transcribe_url(settings), wav, "audio/wav", raw)
+                    if code != 200:
+                        raise RuntimeError(f"HTTP {code}")
+                if not (text or "").strip():
+                    raise RuntimeError("o modelo retornou uma transcrição vazia")
+            status = f"Refinamento concluído com {label}."
         except Exception as exc:
-            self._queue("live_recovery_error", f"Não foi possível transcrever o áudio integral: {exc}")
-        finally:
-            wav_path.unlink(missing_ok=True)
+            text = ""
+            status = f"Não foi possível refinar com {label}: {exc}"
+        if cancel.is_set():
+            try:
+                wav.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        self._queue("live_refinement_done", cancel, text, status)
 
     def recover_live_transcript_2(self):
         if self.live_state != "idle" or self.assistant_busy or not self.last_live_transcript_text_2:
@@ -9405,23 +9470,32 @@ try {
         show_info_popup(self.live_diarize_help, "Diarização", self._live_diarization_help_text)
 
     def _current_stt_provider(self) -> str | None:
-        if selected_transcription_server(self.settings).get("is_gemini_api"):
+        # A linha de controles da Ocorrência segue o seletor Streaming/WebSocket
+        # (microfone vermelho), não o REST/offline.
+        streaming_settings = settings_for_streaming_transcription(self.settings)
+        streaming_name = streaming_settings.get("transcription_server")
+        if is_local_asr_streaming_server(streaming_name):
+            return None
+        if selected_streaming_transcription_server(self.settings).get("is_gemini_api"):
             return "gemini"
-        if is_deepgram_transcription(self.settings):
+        if is_deepgram_transcription(streaming_settings):
             return "deepgram"
-        if is_assemblyai_transcription(self.settings):
+        if is_assemblyai_transcription(streaming_settings):
             return "assemblyai"
-        if is_elevenlabs_transcription(self.settings):
+        if is_elevenlabs_transcription(streaming_settings):
             return "elevenlabs"
-        if is_metamuse_transcription(self.settings):
+        if is_metamuse_transcription(streaming_settings):
             return "metamuse"
-        if is_alibaba_transcription(self.settings):
+        if is_alibaba_transcription(streaming_settings):
             return "alibaba"
-        if is_grok_transcription(self.settings):
+        if is_grok_transcription(streaming_settings):
             return "grok"
         # Servidor STT local: só o Nemotron tem idioma/diarização/tempos por
         # palavra; no Granite continua None (controles ocultos).
-        if is_local_nemotron_transcription_server():
+        if (
+            is_local_granite_transcription_server(streaming_name)
+            and is_local_nemotron_transcription_server()
+        ):
             return "nemotron"
         return None
 
@@ -9550,7 +9624,7 @@ try {
         # local — qualquer motor, atual ou futuro: ele não tem parâmetro de
         # reforço. Vale para Granite e Nemotron; outros modelos não mudam.
         if is_local_granite_transcription_server(
-            selected_transcription_server(self.settings).get("name")
+            selected_streaming_transcription_server(self.settings).get("name")
         ):
             self.live_keywords_button.pack_forget()
             self.live_keywords_help.pack_forget()
@@ -9572,7 +9646,7 @@ try {
         cópia: o uploader e a rota são definidos no início da sessão, como nos
         demais provedores. No Granite nada é acrescentado.
         """
-        session = self.settings.copy()
+        session = settings_for_streaming_transcription(self.settings)
         if (
             is_local_granite_transcription_server(session.get("transcription_server"))
             and local_stt_engine() == "nemotron"
@@ -9598,7 +9672,7 @@ try {
         sobra fica encostado à esquerda. Os controles dos MICROFONES ficam
         depois do `live_top_spacer` (que expande) e NUNCA se movem.
         """
-        server = selected_transcription_server(self.settings)
+        server = selected_streaming_transcription_server(self.settings)
         local = is_local_granite_transcription_server(server.get("name"))
         local_nemotron = local and local_stt_engine() == "nemotron"
         # 1) esconde o que não vale para o modelo escolhido (antes de mostrar o
@@ -9674,21 +9748,35 @@ try {
             return
         self.microphone_available = True
         self.settings = load_settings()
-        if selected_transcription_server(self.settings).get("is_gemini_api") and not self.settings.get("g_ai_studio_api_key"):
-            messagebox.showerror("sig", "Insira a chave G AI Studio nas configurações antes de gravar.")
-            return
-        if is_grok_transcription(self.settings) and not self.settings.get("grok_api_key"):
-            messagebox.showerror("sig", "Insira a chave API do Grok nas configurações antes de gravar.")
-            return
-        if is_deepgram_transcription(self.settings) and not self.settings.get("deepgram_api_key"):
-            messagebox.showerror("sig", "Insira a chave API do Deepgram nas configurações antes de gravar.")
-            return
-        if is_metamuse_transcription(self.settings) and not self.settings.get("metamuse_api_key"):
-            messagebox.showerror("sig", "Insira a chave API do Meta Muse Voice nas configurações antes de gravar.")
-            return
-        if is_alibaba_transcription(self.settings) and not self.settings.get("alibaba_api_key"):
-            messagebox.showerror("sig", "Insira a chave API do Alibaba Cloud nas configurações antes de gravar.")
-            return
+        self.normal_record_local_model_id = None
+        if is_local_asr_offline_server(self.settings.get("transcription_server")):
+            model_id = local_asr_model_id_for_server(
+                self.settings.get("transcription_server")
+            )
+            if not model_id or not is_model_installed(model_id):
+                messagebox.showerror(
+                    "sig",
+                    "O modelo local de transcrição não está instalado. "
+                    "Abra Configurações → Modelos → Transcrição e instale-o.",
+                )
+                return
+            self.normal_record_local_model_id = model_id
+        else:
+            if selected_transcription_server(self.settings).get("is_gemini_api") and not self.settings.get("g_ai_studio_api_key"):
+                messagebox.showerror("sig", "Insira a chave G AI Studio nas configurações antes de gravar.")
+                return
+            if is_grok_transcription(self.settings) and not self.settings.get("grok_api_key"):
+                messagebox.showerror("sig", "Insira a chave API do Grok nas configurações antes de gravar.")
+                return
+            if is_deepgram_transcription(self.settings) and not self.settings.get("deepgram_api_key"):
+                messagebox.showerror("sig", "Insira a chave API do Deepgram nas configurações antes de gravar.")
+                return
+            if is_metamuse_transcription(self.settings) and not self.settings.get("metamuse_api_key"):
+                messagebox.showerror("sig", "Insira a chave API do Meta Muse Voice nas configurações antes de gravar.")
+                return
+            if is_alibaba_transcription(self.settings) and not self.settings.get("alibaba_api_key"):
+                messagebox.showerror("sig", "Insira a chave API do Alibaba Cloud nas configurações antes de gravar.")
+                return
         self.normal_record_grok = is_grok_transcription(self.settings)
         self.normal_record_deepgram = is_deepgram_transcription(self.settings)
         self.normal_record_metamuse = is_metamuse_transcription(self.settings)
@@ -9702,8 +9790,10 @@ try {
             self.live_diarize_var.get()
         )
         self.normal_record_paused = False
+        self._invalidate_local_session()
         self.normal_recording = True
         self.normal_record_stop_event.clear()
+        self.normal_record_cancel_event.clear()
         self._reset_live_waveform()
         temp = app_base_dir() / "temp" / "live"; temp.mkdir(parents=True, exist_ok=True)
         self.normal_record_pcm_path = temp / f"gravacao_{int(time.time() * 1000)}.pcm"
@@ -9732,6 +9822,27 @@ try {
                 self._queue("status", "Gravação vazia."); return
             wav_path = pcm_path.with_suffix(".wav")
             write_wav_from_pcm_file(wav_path, pcm_path)
+            if getattr(self, "normal_record_local_model_id", None):
+                try:
+                    self._queue("status", "Transcrevendo localmente...")
+                    text = transcribe_local_offline_wav(
+                        self.normal_record_local_model_id,
+                        wav_path,
+                        threads=int(self.settings.get("local_asr_offline_threads", 1)),
+                        cancel_event=self.normal_record_cancel_event,
+                    )
+                    if not text.strip():
+                        self._queue(
+                            "status", "Transcrição local finalizada sem conteúdo."
+                        )
+                    else:
+                        self._queue("live_payload", text, "", False)
+                        self._queue("status", "Transcrição local concluída.")
+                except Cancelled:
+                    self._queue("status", "Transcrição local cancelada.")
+                except Exception as exc:
+                    self._queue("status", f"Erro na transcrição local: {exc}")
+                return
             cancel = threading.Event()
             if getattr(self, "normal_record_metamuse", False):
                 record_settings = self.settings.copy()
@@ -9974,9 +10085,7 @@ try {
         self.live_state = state
         self._draw_live_mic_button()
         self._draw_live_pause_button()
-        self._set_live_audio_recovery_visible(
-            state == "idle" and self.live_audio_recovery_available
-        )
+        self._refresh_live_refinement_visibility()
         locked = state != "idle"
         interval_state = "disabled" if locked else "readonly"
         for widget in (self.live_interval_entry, self.live_interval_minus, self.live_interval_plus):
@@ -10030,10 +10139,17 @@ try {
     def _available_multi_transcription_models(self) -> dict[str, str]:
         settings = load_settings()
         available = {}
-        for server in read_transcription_servers():
+        # Os modelos locais offline instalados vêm primeiro e não dependem de
+        # chave API nem do host "servidor"; os Nemotron (só streaming) já foram
+        # excluídos pelo catálogo REST.
+        for server in read_rest_transcription_servers():
             name = server["name"]
             # O lote exige uma rota REST; Muse e Scribe v2 também a possuem.
             if is_realtime_only_transcription_server(name):
+                continue
+            if is_local_asr_server(name):
+                label = transcription_server_label(server)
+                available[label] = name
                 continue
             if name in {"servidor", "taguai-speech"} and not hostname_online("servidor"):
                 continue
@@ -11624,30 +11740,50 @@ try {
         ).pack(anchor="w", pady=(8, 0))
         refresh_profile_combo()
 
+        # Dois seletores independentes: REST/offline (microfone branco e lote) e
+        # Streaming/WebSocket (microfone vermelho e controles ao vivo).
         transcription_server_row = 0
-        ttk.Label(transcription_frame, text="Modelo de transcrição 1").grid(
-            row=transcription_server_row,
-            column=0,
-            sticky="w",
-            pady=5,
-            padx=(0, 12),
+        ttk.Label(transcription_frame, text="REST / offline").grid(
+            row=transcription_server_row, column=0, sticky="w", pady=5, padx=(0, 12)
         )
-        transcription_server_combo = ttk.Combobox(
+        rest_transcription_combo = ttk.Combobox(
             transcription_frame,
             textvariable=transcription_server_var,
             state="readonly",
             width=44,
         )
-        transcription_server_combo.grid(row=transcription_server_row, column=1, sticky="ew", pady=5)
+        rest_transcription_combo.grid(
+            row=transcription_server_row, column=1, sticky="ew", pady=5
+        )
 
-        def refresh_transcription_servers(preferred_name: str | None = None):
-            nonlocal transcription_labels, refreshing_transcription_servers
-            if refreshing_transcription_servers:
-                return
-            refreshing_transcription_servers = True
-            transcription_servers = [
+        streaming_transcription_server_var = StringVar(master=self.root)
+        streaming_transcription_labels: dict[str, str] = {}
+        refreshing_streaming_servers = False
+        refinement_var = StringVar(master=self.root)
+        # Nome configurado do refinamento quando ele está indisponível agora
+        # (fora da lista REST): o combo fica em branco, mas salvar preserva o
+        # nome em vez de trocar de modelo sem escolha do usuário.
+        refinement_fallback = {
+            "name": (
+                str(self.settings.get("transcription_refinement_server") or "").strip()
+                or str(self.settings.get("transcription_server") or "").strip()
+            )
+        }
+        offline_threads_var = StringVar(
+            master=self.root,
+            value=str(self.settings.get("local_asr_offline_threads", 1)),
+        )
+        streaming_threads_var = StringVar(
+            master=self.root,
+            value=str(self.settings.get("local_asr_streaming_threads", 1)),
+        )
+        nucleos_fisicos_settings = physical_cpu_count()
+        max_threads_settings = max_local_asr_threads()
+
+        def filtrar_servidores_plausiveis(servidores):
+            return [
                 server
-                for server in read_transcription_servers()
+                for server in servidores
                 if (server["name"] != GROK_API_NAME or plausible_xai_api_key(grok_api_key_var.get()))
                 and (
                     server["name"] != DEEPGRAM_API_NAME
@@ -11674,24 +11810,259 @@ try {
                     or bool(g_ai_studio_api_key_var.get().strip())
                 )
             ]
-            transcription_labels = {
-                transcription_server_label(server): server["name"]
-                for server in transcription_servers
-            }
-            transcription_server_combo.configure(values=list(transcription_labels))
-            target_name = preferred_name or selected_transcription_server(self.settings)["name"]
-            selected_label = next(
-                (label for label, name in transcription_labels.items() if name == target_name),
-                next(iter(transcription_labels), ""),
+
+        def refresh_transcription_servers(preferred_name: str | None = None):
+            nonlocal transcription_labels, refreshing_transcription_servers
+            if refreshing_transcription_servers:
+                return
+            refreshing_transcription_servers = True
+            try:
+                previous_refinement = (
+                    transcription_labels.get(refinement_var.get())
+                    or refinement_fallback["name"]
+                )
+                servidores = filtrar_servidores_plausiveis(
+                    read_rest_transcription_servers()
+                )
+                transcription_labels = {
+                    transcription_server_label(server): server["name"]
+                    for server in servidores
+                }
+                rest_transcription_combo.configure(values=list(transcription_labels))
+                refinement_combo.configure(values=list(transcription_labels))
+                refinement_name = (previous_refinement or self.settings.get("transcription_refinement_server")
+                                   or self.settings.get("transcription_server"))
+                if refinement_name:
+                    refinement_fallback["name"] = refinement_name
+                refinement_var.set(next(
+                    (label for label, name in transcription_labels.items() if name == refinement_name),
+                    "",
+                ))
+                target_name = preferred_name or self.settings.get("transcription_server")
+                selected_label = next(
+                    (label for label, name in transcription_labels.items()
+                     if name == target_name),
+                    next(iter(transcription_labels), ""),
+                )
+                transcription_server_var.set(selected_label)
+            finally:
+                refreshing_transcription_servers = False
+
+        def refresh_streaming_transcription_servers(preferred_name: str | None = None):
+            nonlocal streaming_transcription_labels, refreshing_streaming_servers
+            if refreshing_streaming_servers:
+                return
+            refreshing_streaming_servers = True
+            try:
+                servidores = filtrar_servidores_plausiveis(
+                    read_streaming_transcription_servers()
+                )
+                streaming_transcription_labels = {
+                    transcription_server_label(server): server["name"]
+                    for server in servidores
+                }
+                streaming_transcription_combo.configure(
+                    values=list(streaming_transcription_labels)
+                )
+                target_name = (
+                    preferred_name
+                    or self.settings.get("transcription_streaming_server")
+                    or self.settings.get("transcription_server")
+                )
+                selected_label = next(
+                    (label for label, name in streaming_transcription_labels.items()
+                     if name == target_name),
+                    next(iter(streaming_transcription_labels), ""),
+                )
+                streaming_transcription_server_var.set(selected_label)
+            finally:
+                refreshing_streaming_servers = False
+
+        def abrir_modelos_locais(category: str):
+            def models_changed():
+                try:
+                    instalados = set(installed_model_ids())
+                except Exception:
+                    instalados = set()
+                for nome in list(self.multi_transcription_model_vars.keys()):
+                    if nome in LOCAL_ASR_ALL_NAMES and (
+                        local_asr_model_id_for_server(nome) or ""
+                    ) not in instalados:
+                        del self.multi_transcription_model_vars[nome]
+                atuais = list(self.settings.get("multi_transcription_models") or [])
+                self.settings["multi_transcription_models"] = [
+                    n for n in atuais
+                    if not (
+                        n in LOCAL_ASR_ALL_NAMES
+                        and (local_asr_model_id_for_server(n) or "") not in instalados
+                    )
+                ]
+                self._refresh_files_grok_limit_warning()
+                refresh_transcription_servers(
+                    transcription_labels.get(transcription_server_var.get())
+                )
+                refresh_streaming_transcription_servers(
+                    streaming_transcription_labels.get(
+                        streaming_transcription_server_var.get()
+                    )
+                )
+                refresh_thread_visibility()
+
+            def apply_recommendation(server_name, threads):
+                if server_name in LOCAL_ASR_OFFLINE_NAMES:
+                    refresh_transcription_servers(server_name)
+                    offline_threads_var.set(str(threads))
+                elif server_name in LOCAL_ASR_STREAMING_NAMES:
+                    refresh_streaming_transcription_servers(server_name)
+                    streaming_threads_var.set(str(threads))
+                refresh_thread_visibility()
+
+            dialogo_modelos = open_local_asr_dialog(
+                win,
+                category=category,
+                on_models_changed=models_changed,
+                on_apply_recommendation=apply_recommendation,
             )
-            transcription_server_var.set(selected_label)
-            refreshing_transcription_servers = False
+
+            def _atualizar_ao_fechar(event, _dialogo=dialogo_modelos):
+                # Cobre instalação concluída sem o callback models_changed
+                # (ex.: modal fechado antes do dreno da UI): ao fechar,
+                # relê os instalados e atualiza os seletores.
+                if event.widget is not _dialogo:
+                    return
+                models_changed()
+
+            try:
+                dialogo_modelos.bind("<Destroy>", _atualizar_ao_fechar, add="+")
+            except tk.TclError:
+                pass
+
+        ttk.Button(
+            transcription_frame,
+            text="Adicionar / gerenciar modelo local...",
+            command=lambda: abrir_modelos_locais("offline"),
+        ).grid(row=1, column=1, sticky="w", pady=(0, 4))
+
+        ttk.Label(transcription_frame, text="Streaming / WebSocket").grid(
+            row=3, column=0, sticky="w", pady=5, padx=(0, 12)
+        )
+        streaming_transcription_combo = ttk.Combobox(
+            transcription_frame,
+            textvariable=streaming_transcription_server_var,
+            state="readonly",
+            width=44,
+            height=16,
+        )
+        streaming_transcription_combo.grid(row=3, column=1, sticky="ew", pady=5)
+        ttk.Button(
+            transcription_frame,
+            text="Adicionar / gerenciar modelo local...",
+            command=lambda: abrir_modelos_locais("streaming"),
+        ).grid(row=4, column=1, sticky="w", pady=(0, 4))
+
+        def build_threads_row(row, variable, alerta_texto):
+            container = ttk.Frame(
+                transcription_frame, style="Settings.Inner.TFrame"
+            )
+            container.grid(row=row, column=1, sticky="w", pady=(0, 4))
+            ttk.Label(
+                container, text="Threads:", style="Settings.TLabel"
+            ).pack(side=tk.LEFT)
+            ttk.Spinbox(
+                container,
+                from_=1,
+                to=max_threads_settings,
+                width=5,
+                textvariable=variable,
+            ).pack(side=tk.LEFT, padx=(6, 8))
+            hint = ttk.Label(container, style="Muted.TLabel", text=alerta_texto)
+            hint.pack(side=tk.LEFT)
+            warn = tk.Label(
+                container,
+                text="",
+                fg="#b45309",
+                bg="#f4f7f6",
+                font=("Segoe UI", 9, "bold"),
+                wraplength=400,
+                justify="left",
+            )
+            warn.pack(side=tk.LEFT)
+            warn.pack_forget()
+            return container, hint, warn
+
+        offline_threads_frame, offline_hint, offline_warn = build_threads_row(
+            2, offline_threads_var,
+            f"Padrão recomendado: {max(1, nucleos_fisicos_settings - 1)} "
+            "(núcleos físicos − 1).",
+        )
+        streaming_threads_frame, streaming_hint, streaming_warn = build_threads_row(
+            5, streaming_threads_var,
+            f"Padrão recomendado: {max(1, nucleos_fisicos_settings - 1)} "
+            "(núcleos físicos − 1).",
+        )
+
+        refinement_label = ttk.Label(transcription_frame, text="Modelo de refinamento")
+        refinement_label.grid(row=6, column=0, sticky="w", padx=(0, 12), pady=5)
+        refinement_combo = ttk.Combobox(
+            transcription_frame, textvariable=refinement_var, state="readonly", width=44,
+        )
+        refinement_combo.grid(row=6, column=1, sticky="ew", pady=5)
+
+        def refresh_thread_warning(variable, hint, warn):
+            try:
+                valor = int(str(variable.get()).strip())
+            except (TypeError, ValueError):
+                valor = 0
+            if valor > nucleos_fisicos_settings:
+                hint.pack_forget()
+                warn.configure(
+                    text=(
+                        f"Atenção: acima de {nucleos_fisicos_settings} núcleos "
+                        "físicos pode não haver ganho significativo e até grande "
+                        "perda de desempenho."
+                    )
+                )
+                warn.pack(side=tk.LEFT)
+            else:
+                warn.pack_forget()
+                hint.pack(side=tk.LEFT)
+
+        def refresh_thread_visibility(*_args):
+            rest_name = transcription_labels.get(transcription_server_var.get(), "")
+            streaming_name = streaming_transcription_labels.get(
+                streaming_transcription_server_var.get(), ""
+            )
+            if rest_name in LOCAL_ASR_OFFLINE_NAMES:
+                offline_threads_frame.grid()
+            else:
+                offline_threads_frame.grid_remove()
+            if streaming_name in LOCAL_ASR_STREAMING_NAMES:
+                streaming_threads_frame.grid()
+                refinement_label.grid()
+                refinement_combo.grid()
+            else:
+                streaming_threads_frame.grid_remove()
+                refinement_label.grid_remove()
+                refinement_combo.grid_remove()
+            refresh_thread_warning(
+                offline_threads_var, offline_hint, offline_warn
+            )
+            refresh_thread_warning(
+                streaming_threads_var, streaming_hint, streaming_warn
+            )
+            if janela_montada["pronta"]:
+                ajustar_janela_ao_conteudo()
 
         def primary_server_changed(*_args):
-            refresh_transcription_servers(transcription_labels.get(transcription_server_var.get()))
+            refresh_transcription_servers(
+                transcription_labels.get(transcription_server_var.get())
+            )
             refresh_chunk_visibility()
 
-        chunk_size_row = transcription_server_row + 1
+        def streaming_server_changed(*_args):
+            refresh_chunk_visibility()
+
+        chunk_size_row = 6
         chunk_controls = ttk.Frame(transcription_frame, style="Settings.Inner.TFrame")
         chunk_label = ttk.Label(
             chunk_controls,
@@ -11700,7 +12071,7 @@ try {
             anchor="w",
             style="Settings.TLabel",
         )
-        chunk_label.pack(side=LEFT, padx=(0, 10))
+        chunk_label.pack(side=tk.LEFT, padx=(0, 10))
         grok_chunk_entry = ttk.Combobox(
             chunk_controls,
             textvariable=grok_chunk_ms_var,
@@ -11708,7 +12079,7 @@ try {
             state="readonly",
             width=8,
         )
-        grok_chunk_entry.pack(side=LEFT)
+        grok_chunk_entry.pack(side=tk.LEFT)
 
         chunk_help = create_info_marker(
             chunk_controls, "Chunk size do Grok",
@@ -11716,7 +12087,7 @@ try {
             "O valor recomendado pela xAI é 100 ms. Não altere esta configuração se não souber exatamente "
             "o que está fazendo.",
         )
-        chunk_help.pack(side=LEFT, padx=(5, 0))
+        chunk_help.pack(side=tk.LEFT, padx=(5, 0))
         chunk_controls.grid(row=chunk_size_row, column=1, columnspan=3, sticky="w", pady=5)
 
         rest_controls = ttk.Frame(transcription_frame, style="Settings.Inner.TFrame")
@@ -11743,10 +12114,12 @@ try {
             command=confirm_grok_rest,
             style="Settings.TCheckbutton",
         )
-        rest_check.pack(side=LEFT)
+        rest_check.pack(side=tk.LEFT)
 
         def refresh_chunk_visibility(*_args):
-            selected_name = transcription_labels.get(transcription_server_var.get(), "")
+            selected_name = streaming_transcription_labels.get(
+                streaming_transcription_server_var.get(), ""
+            )
             if selected_name == GROK_API_NAME:
                 chunk_controls.grid_configure(row=chunk_size_row, column=1)
                 rest_controls.grid_configure(row=chunk_size_row + 1, column=1, sticky="w")
@@ -11755,11 +12128,53 @@ try {
             else:
                 chunk_controls.grid_remove()
                 rest_controls.grid_remove()
+            refresh_thread_visibility()
+            if janela_montada["pronta"]:
+                ajustar_janela_ao_conteudo()
+
+        def _postcommand_rest():
+            # Ao abrir a lista, relê os instalados (N560 recém-instalado
+            # aparece mesmo sem callback) preservando a seleção atual.
+            refresh_transcription_servers(
+                transcription_labels.get(transcription_server_var.get())
+            )
+            refresh_chunk_visibility()
+
+        def _postcommand_streaming():
+            refresh_streaming_transcription_servers(
+                streaming_transcription_labels.get(
+                    streaming_transcription_server_var.get()
+                )
+            )
+            refresh_chunk_visibility()
+
+        def _postcommand_refinement():
+            refresh_transcription_servers(
+                transcription_labels.get(transcription_server_var.get())
+            )
+
+        rest_transcription_combo.configure(postcommand=_postcommand_rest)
+        streaming_transcription_combo.configure(postcommand=_postcommand_streaming)
+        refinement_combo.configure(postcommand=_postcommand_refinement)
 
         refresh_transcription_servers()
+        refresh_streaming_transcription_servers()
         transcription_server_var.trace_add("write", primary_server_changed)
+        streaming_transcription_server_var.trace_add(
+            "write", streaming_server_changed
+        )
+        offline_threads_var.trace_add(
+            "write", lambda *_: refresh_thread_warning(
+                offline_threads_var, offline_hint, offline_warn
+            )
+        )
+        streaming_threads_var.trace_add(
+            "write", lambda *_: refresh_thread_warning(
+                streaming_threads_var, streaming_hint, streaming_warn
+            )
+        )
         refresh_chunk_visibility()
-
+        refresh_thread_visibility()
         proxy_model_options = (
             GROK_NON_REASONING_TEXT_NAME,
             GROK_TEXT_NAME,
@@ -12151,7 +12566,15 @@ try {
         )
 
         def refresh_api_key_dependent_selectors(*_args):
-            refresh_transcription_servers()
+            refresh_transcription_servers(
+                transcription_labels.get(transcription_server_var.get())
+            )
+            refresh_streaming_transcription_servers(
+                streaming_transcription_labels.get(
+                    streaming_transcription_server_var.get()
+                )
+            )
+            refresh_chunk_visibility()
             history_ui["refresh"]()
             statement_ui["refresh"]()
             refresh_extraction_visibility()
@@ -12159,7 +12582,15 @@ try {
 
         def refresh_discovered_model_labels():
             if win.winfo_exists():
-                refresh_transcription_servers()
+                refresh_transcription_servers(
+                    transcription_labels.get(transcription_server_var.get())
+                )
+                refresh_streaming_transcription_servers(
+                    streaming_transcription_labels.get(
+                        streaming_transcription_server_var.get()
+                    )
+                )
+                refresh_chunk_visibility()
                 history_ui["refresh"]()
                 statement_ui["refresh"]()
                 extraction_ui["refresh"]()
@@ -12174,6 +12605,8 @@ try {
             deepgram_api_key_var,
             assemblyai_api_key_var,
             elevenlabs_api_key_var,
+            metamuse_api_key_var,
+            alibaba_api_key_var,
             g_ai_studio_api_key_var,
         ):
             api_key_variable.trace_add("write", refresh_api_key_dependent_selectors)
@@ -12297,7 +12730,29 @@ try {
                 select_police_subtab("Diárias")
                 self.diarias_profiles_panel.save_profile()
                 return
+            try:
+                _instalados_save = set(installed_model_ids())
+            except Exception:
+                _instalados_save = set()
+            for _nome in list(self.multi_transcription_model_vars.keys()):
+                if _nome in LOCAL_ASR_ALL_NAMES and (
+                    local_asr_model_id_for_server(_nome) or ""
+                ) not in _instalados_save:
+                    del self.multi_transcription_model_vars[_nome]
+            _atuais_save = list(self.settings.get("multi_transcription_models") or [])
+            _podados_save = [
+                n for n in _atuais_save
+                if not (
+                    n in LOCAL_ASR_ALL_NAMES
+                    and (local_asr_model_id_for_server(n) or "") not in _instalados_save
+                )
+            ]
+            self.settings["multi_transcription_models"] = _podados_save
+            self._refresh_files_grok_limit_warning()
             selected_transcription = transcription_labels.get(transcription_server_var.get(), "")
+            selected_streaming = streaming_transcription_labels.get(
+                streaming_transcription_server_var.get(), ""
+            )
             selected_history = history_ui["labels"].get(history_model_var.get(), "")
             selected_statement = statement_ui["labels"].get(statement_model_var.get(), "")
             api_key = grok_api_key_var.get().strip()
@@ -12317,6 +12772,18 @@ try {
                 alibaba_api_key,
                 g_ai_studio_api_key_var.get().strip(),
             )
+            selected_streaming = fallback_transcription_server_for_missing_api_key(
+                selected_streaming,
+                api_key,
+                deepgram_api_key,
+                assemblyai_api_key,
+                elevenlabs_api_key,
+                metamuse_api_key,
+                alibaba_api_key,
+                g_ai_studio_api_key_var.get().strip(),
+            )
+            if selected_streaming in LOCAL_ASR_OFFLINE_NAMES:
+                selected_streaming = DEFAULT_SETTINGS["transcription_streaming_server"]
             selected_history = fallback_text_model_for_missing_api_key(
                 selected_history,
                 api_key,
@@ -12377,6 +12844,30 @@ try {
                 return
             if not 20 <= grok_chunk_ms <= 2000:
                 messagebox.showerror("sig", "Chunk size deve ficar entre 20 e 2000 ms.", parent=win)
+                return
+            try:
+                local_offline_threads = int(str(offline_threads_var.get()).strip())
+                local_streaming_threads = int(str(streaming_threads_var.get()).strip())
+            except ValueError:
+                messagebox.showerror(
+                    "sig", "Threads dos modelos locais deve ser um número inteiro.",
+                    parent=win,
+                )
+                return
+            limite_threads_local = max_local_asr_threads()
+            if not 1 <= local_offline_threads <= limite_threads_local:
+                messagebox.showerror(
+                    "sig",
+                    f"Threads offline deve ficar entre 1 e {limite_threads_local}.",
+                    parent=win,
+                )
+                return
+            if not 1 <= local_streaming_threads <= limite_threads_local:
+                messagebox.showerror(
+                    "sig",
+                    f"Threads streaming deve ficar entre 1 e {limite_threads_local}.",
+                    parent=win,
+                )
                 return
             extraction_key = next(
                 (
@@ -12445,6 +12936,14 @@ try {
                     "grok_chunk_ms": grok_chunk_ms,
                     "grok_rest_requests": bool(grok_rest_var.get()),
                     "transcription_server": selected_transcription,
+                    "transcription_streaming_server": selected_streaming,
+                    "transcription_refinement_server": (
+                        transcription_labels.get(refinement_var.get())
+                        or refinement_fallback["name"]
+                        or selected_transcription
+                    ),
+                    "local_asr_offline_threads": local_offline_threads,
+                    "local_asr_streaming_threads": local_streaming_threads,
                     "history_model": selected_history,
                     "history_reasoning": history_reasoning_var.get(),
                     "history_proxy_model": history_proxy_model_var.get(),
@@ -12479,6 +12978,9 @@ try {
                     # save porque o normalize parte dos defaults — sem esta
                     # linha, salvar as Configurações desligaria as keywords.
                     "stt_keyword_profile": str(self.settings.get("stt_keyword_profile") or ""),
+                    "multi_transcription_models": list(
+                        self.settings.get("multi_transcription_models") or []
+                    ),
                     "imei_api_key": imei_api_key,
                     "police_name": police_name,
                     "police_role": police_role,
@@ -12844,20 +13346,24 @@ try {
             return
         self.microphone_available = True
         self.settings = load_settings()
+        streaming_settings = settings_for_streaming_transcription(self.settings)
         self._refresh_live_grok_controls()
-        multi_selected = self._selected_multi_transcription_model_names()
-        if selected_transcription_server(self.settings).get("is_gemini_api"):
+        # A seleção da aba de arquivos nunca autoriza uma segunda via de áudio local.
+        multi_selected = ([] if is_local_asr_streaming_server(streaming_settings.get("transcription_server"))
+                          else self._selected_multi_transcription_model_names())
+        if selected_streaming_transcription_server(self.settings).get("is_gemini_api"):
             try:
                 gemini_api_key(self.settings)
             except ValueError as exc:
                 messagebox.showerror("sig", str(exc))
                 return
-        primary = self.settings.get("transcription_server")
+        primary = streaming_settings.get("transcription_server")
         secondary_name = next(
-            (name for name in multi_selected if name != primary), None
+            (name for name in multi_selected
+             if name != primary and not is_local_asr_server(name)), None
         )
         secondary_settings = (
-            settings_for_transcription_server(self.settings, secondary_name)
+            settings_for_transcription_server(streaming_settings, secondary_name)
             if secondary_name
             else None
         )
@@ -12868,37 +13374,37 @@ try {
                 messagebox.showerror("sig", str(exc))
                 return
         if (
-            is_grok_transcription(self.settings)
+            is_grok_transcription(streaming_settings)
             or (secondary_settings is not None and is_grok_transcription(secondary_settings))
         ) and not self.settings.get("grok_api_key"):
             messagebox.showerror("sig", "Insira a chave API do Grok nas configurações antes de iniciar.")
             return
         if (
-            is_deepgram_transcription(self.settings)
+            is_deepgram_transcription(streaming_settings)
             or (secondary_settings is not None and is_deepgram_transcription(secondary_settings))
         ) and not self.settings.get("deepgram_api_key"):
             messagebox.showerror("sig", "Insira a chave API do Deepgram nas configurações antes de iniciar.")
             return
         if (
-            is_assemblyai_transcription(self.settings)
+            is_assemblyai_transcription(streaming_settings)
             or (secondary_settings is not None and is_assemblyai_transcription(secondary_settings))
         ) and not self.settings.get("assemblyai_api_key"):
             messagebox.showerror("sig", "Insira a chave API da AssemblyAI nas configurações antes de iniciar.")
             return
         if (
-            is_elevenlabs_transcription(self.settings)
+            is_elevenlabs_transcription(streaming_settings)
             or (secondary_settings is not None and is_elevenlabs_transcription(secondary_settings))
         ) and not self.settings.get("elevenlabs_api_key"):
             messagebox.showerror("sig", "Insira a chave API da ElevenLabs nas configurações antes de iniciar.")
             return
         if (
-            is_metamuse_transcription(self.settings)
+            is_metamuse_transcription(streaming_settings)
             or (secondary_settings is not None and is_metamuse_transcription(secondary_settings))
         ) and not self.settings.get("metamuse_api_key"):
             messagebox.showerror("sig", "Insira a chave API do Meta Muse Voice nas configurações antes de iniciar.")
             return
         if (
-            is_alibaba_transcription(self.settings)
+            is_alibaba_transcription(streaming_settings)
             or (secondary_settings is not None and is_alibaba_transcription(secondary_settings))
         ) and not self.settings.get("alibaba_api_key"):
             messagebox.showerror("sig", "Insira a chave API do Alibaba Cloud nas configurações antes de iniciar.")
@@ -12907,27 +13413,54 @@ try {
         self.live_abort_event.clear()
         self.live_ws_finalize_pending = False
         self.live_ws_finalize_started = None
-        self.live_uses_grok_websocket = is_grok_transcription(self.settings) and not self.settings.get(
-            "grok_rest_requests", False
+        self.live_uses_local_nemotron = is_local_asr_streaming_server(
+            streaming_settings.get("transcription_server")
         )
-        self.live_uses_deepgram_websocket = is_deepgram_transcription(self.settings) and not self.settings.get(
-            "grok_rest_requests", False
+        if self.live_uses_local_nemotron:
+            model_id = local_asr_model_id_for_server(
+                streaming_settings.get("transcription_server")
+            )
+            if not model_id or not is_model_installed(model_id):
+                messagebox.showerror(
+                    "sig",
+                    "O modelo local de streaming não está instalado. "
+                    "Abra Configurações → Modelos → Transcrição e instale-o.",
+                )
+                return
+        self.live_uses_grok_websocket = (
+            not self.live_uses_local_nemotron
+            and is_grok_transcription(streaming_settings)
+            and not self.settings.get("grok_rest_requests", False)
         )
-        self.live_uses_assemblyai_websocket = is_assemblyai_transcription(self.settings) and not self.settings.get(
-            "grok_rest_requests", False
+        self.live_uses_deepgram_websocket = (
+            not self.live_uses_local_nemotron
+            and is_deepgram_transcription(streaming_settings)
+            and not self.settings.get("grok_rest_requests", False)
         )
-        self.live_uses_elevenlabs_websocket = is_elevenlabs_transcription(self.settings) and not self.settings.get(
-            "grok_rest_requests", False
+        self.live_uses_assemblyai_websocket = (
+            not self.live_uses_local_nemotron
+            and is_assemblyai_transcription(streaming_settings)
+            and not self.settings.get("grok_rest_requests", False)
         )
-        self.live_uses_metamuse_websocket = is_metamuse_transcription(self.settings) and not self.settings.get(
-            "grok_rest_requests", False
+        self.live_uses_elevenlabs_websocket = (
+            not self.live_uses_local_nemotron
+            and is_elevenlabs_transcription(streaming_settings)
+            and not self.settings.get("grok_rest_requests", False)
         )
-        self.live_uses_alibaba_websocket = is_alibaba_transcription(self.settings) and not self.settings.get(
-            "grok_rest_requests", False
+        self.live_uses_metamuse_websocket = (
+            not self.live_uses_local_nemotron
+            and is_metamuse_transcription(streaming_settings)
+            and not self.settings.get("grok_rest_requests", False)
         )
-        self.live_uses_gemini_websocket = bool(selected_transcription_server(self.settings).get("is_gemini_api"))
-        self.live_grok_settings = self.settings.copy() if self.live_uses_grok_websocket else None
-        self.live_grok_language = grok_language_param(self.settings) or ""
+        self.live_uses_alibaba_websocket = (
+            not self.live_uses_local_nemotron
+            and is_alibaba_transcription(streaming_settings)
+            and not self.settings.get("grok_rest_requests", False)
+        )
+        self.live_uses_gemini_websocket = bool(
+            not self.live_uses_local_nemotron
+            and selected_streaming_transcription_server(self.settings).get("is_gemini_api")
+        )
         self.live_grok_diarize = bool(self.live_diarize_var.get())
         self.grok_ws_ready_event.clear()
         self.grok_ws_done_event.clear()
@@ -12968,15 +13501,18 @@ try {
             or self.live_uses_metamuse_websocket
             or self.live_uses_alibaba_websocket
         )
-        self.live_uploader = None if streaming_websocket else create_transcription_uploader(
-            self.live_abort_event, self._live_session_settings(), live=True
+        self.live_uploader = (
+            None
+            if streaming_websocket or self.live_uses_local_nemotron
+            else create_transcription_uploader(
+                self.live_abort_event, self._live_session_settings(), live=True
+            )
         )
         temp_live = app_base_dir() / "temp" / "live"
         temp_live.mkdir(parents=True, exist_ok=True)
         self._clear_live_integral_audio()
-        self.live_full_pcm_path = temp_live / f"live_full_{int(time.time() * 1000)}.pcm"
-        self.live_was_grok_websocket = streaming_websocket and not self.live_uses_gemini_websocket
-        self.live_recovery_cancel_event.clear()
+        self.live_full_pcm_path = temp_live / f"live_full_{time.time_ns()}.pcm"
+        self.live_was_local_nemotron = bool(self.live_uses_local_nemotron)
         self.live_capture_finish_waiting = False
         self.live_output_finished = False
         with self.live_lock:
@@ -13003,7 +13539,11 @@ try {
         self._reset_live_waveform()
         # No streaming, o relógio e a gravação só começam ao conectar: o
         # worker preenche live_started_at no primeiro connect com sucesso.
-        self.live_started_at = time.time() if not streaming_websocket else 0.0
+        self.live_started_at = (
+            time.time()
+            if self.live_uses_local_nemotron or not streaming_websocket
+            else 0.0
+        )
         self.live_paused_at = 0.0
         self.live_paused_total = 0.0
         self._set_live_text("")
@@ -13011,7 +13551,8 @@ try {
         self.live_upload_executor = (
             None
             if (
-                self.live_uses_gemini_websocket
+                self.live_uses_local_nemotron
+                or self.live_uses_gemini_websocket
                 or self.live_uses_grok_websocket
                 or self.live_uses_deepgram_websocket
                 or self.live_uses_assemblyai_websocket
@@ -13029,7 +13570,9 @@ try {
                 daemon=True,
             )
             self.live_secondary_thread.start()
-        if (
+        if self.live_uses_local_nemotron:
+            self.status_var.set("Ouvindo e transcrevendo localmente (Nemotron)...")
+        elif (
             not self.live_uses_grok_websocket
             and not self.live_uses_deepgram_websocket
             and not self.live_uses_assemblyai_websocket
@@ -13043,7 +13586,9 @@ try {
             self.status_var.set("Conectando ao Gemini 3.5 Transcribe Live...")
         elif streaming_websocket:
             self.status_var.set("Gravando. Clique no botão verde para encerrar o websocket")
-        if self.live_uses_gemini_websocket:
+        if self.live_uses_local_nemotron:
+            target = self._local_nemotron_live_capture_loop
+        elif self.live_uses_gemini_websocket:
             target = self._gemini_live_capture_loop
         elif self.live_uses_alibaba_websocket:
             target = self._alibaba_live_capture_loop
@@ -13059,7 +13604,9 @@ try {
             target = self._grok_live_capture_loop
         else:
             target = self._live_capture_loop
-        self.live_thread = threading.Thread(target=target, args=(self._live_session_settings(),), daemon=True)
+        self.live_thread = threading.Thread(
+            target=target, args=(streaming_settings,), daemon=True
+        )
         self.live_thread.start()
         self._tick_live_timer()
 
@@ -13101,6 +13648,11 @@ try {
             self.live_paused_total += time.time() - self.live_paused_at
             self.live_paused_at = 0.0
         self._set_live_state("finalizing")
+        if self.live_uses_local_nemotron:
+            # O loop local faz o flush do chunk final, publica o texto e volta
+            # para idle; não existe websocket para aguardar.
+            self.live_stop_event.set()
+            return
         if self.live_uses_gemini_websocket:
             self._begin_activity_step("live:ws_finalize", "Recebendo a transcrição final do Gemini...")
             self.live_ws_finalize_started = time.monotonic()
@@ -13271,12 +13823,12 @@ try {
         if self.gemini_streaming_client is not None:
             self.gemini_streaming_client.cancel()
         self.live_uses_gemini_websocket = False
-        self.live_recovery_cancel_event.set()
-        self.live_audio_recovery_available = False
+        self.live_uses_local_nemotron = False
+        self._invalidate_local_session()
         self.live_output_finished = True
         self.live_ws_finalize_pending = False
         self._finish_ws_finalize_step()
-        self._set_live_audio_recovery_visible(False)
+        self._refresh_live_refinement_visibility()
         self.grok_ws_intentional_close = True
         self.deepgram_ws_intentional_close = True
         self.assemblyai_ws_intentional_close = True
@@ -13352,6 +13904,184 @@ try {
         millis = int((elapsed - int(elapsed)) * 1000)
         self.live_timer_var.set(f"{minutes:02d}:{seconds:02d}.{millis:03d}")
         self.root.after(200, self._tick_live_timer)
+
+    def _local_nemotron_live_capture_loop(self, settings: dict):
+        """Microfone vermelho 100% local (Nemotron via Sherpa C API).
+
+        O callback do ``sounddevice`` só enfileira bytes; a thread de consumo
+        grava o WAV integral, alimenta a engine em chunks de 320/560/1120 ms e
+        publica (prefixo estável, cauda) na caixa de transcrição ao vivo.
+        """
+        engine = None
+        stream = None
+        wav_handle = None
+        finalizou = False
+        session = self.live_audio_session
+        wav_path = None
+        try:
+            import sounddevice as sd
+
+            self._queue("status", "Carregando modelo local (Nemotron)...")
+            model_id = local_asr_model_id_for_server(
+                settings.get("transcription_server")
+            )
+            if not model_id:
+                raise RuntimeError("modelo local de streaming inválido")
+            engine = SherpaStreamingNemotronEngine(
+                model_id,
+                threads=int(settings.get("local_asr_streaming_threads", 1)),
+            )
+            if session is not self.live_audio_session or self.live_abort_event.is_set():
+                return
+            audio_queue: queue.Queue = queue.Queue()
+
+            def callback(indata, *_args):
+                if session is not self.live_audio_session or self.live_stop_event.is_set() or self.live_abort_event.is_set():
+                    return
+                if self.live_state == "paused":
+                    return
+                try:
+                    bloco = bytes(indata)
+                except Exception:
+                    return
+                try:
+                    self._push_live_waveform_chunk(bloco)
+                except Exception:
+                    pass
+                try:
+                    audio_queue.put_nowait(bloco)
+                except Exception:
+                    pass
+
+            pcm_path = self.live_full_pcm_path
+            if pcm_path is None:
+                raise RuntimeError("caminho do áudio ao vivo não definido")
+            wav_path = pcm_path.with_suffix(".wav")
+            wav_handle = wave.open(str(wav_path), "wb")
+            wav_handle.setnchannels(1)
+            wav_handle.setsampwidth(2)
+            wav_handle.setframerate(LIVE_SAMPLE_RATE)
+            stream = sd.RawInputStream(
+                samplerate=LIVE_SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                callback=callback,
+            )
+            stream.start()
+            self.live_started_at = time.time()
+            self._queue("status", "Ouvindo e transcrevendo localmente (Nemotron)...")
+            ultimo = ("", "")
+            while (
+                session is self.live_audio_session
+                and not self.live_stop_event.is_set()
+                and not self.live_abort_event.is_set()
+            ):
+                try:
+                    bloco = audio_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                # A pausa bloqueia apenas a entrada; o bloco já foi capturado.
+                wav_handle.writeframesraw(bloco)
+                ultimo = engine.accept_pcm_bytes(bloco)
+                if session is not self.live_audio_session:
+                    return
+                with self.live_lock:
+                    self.live_committed_text = ultimo[0]
+                    self.live_draft_text = ultimo[1]
+                    display = " ".join(
+                        p for p in (ultimo[0].strip(), ultimo[1].strip()) if p
+                    )
+                if display:
+                    self._queue("live_display", display, session)
+            if session is not self.live_audio_session or self.live_abort_event.is_set():
+                return
+            # Drenar fila antes do finish(): parar/fechar o stream primeiro e
+            # então consumir todos os blocos pendentes, evitando perda das
+            # últimas palavras.
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                stream = None
+            while True:
+                try:
+                    pendente = audio_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if session is not self.live_audio_session or self.live_abort_event.is_set():
+                    return
+                wav_handle.writeframesraw(pendente)
+                ultimo = engine.accept_pcm_bytes(pendente)
+                if session is not self.live_audio_session:
+                    return
+                with self.live_lock:
+                    self.live_committed_text = ultimo[0]
+                    self.live_draft_text = ultimo[1]
+                    display = " ".join(
+                        p for p in (ultimo[0].strip(), ultimo[1].strip()) if p
+                    )
+                if display:
+                    self._queue("live_display", display, session)
+            texto_final = engine.finish()
+            try:
+                engine.close()
+            except Exception:
+                pass
+            engine = None
+            wav_handle.close()
+            wav_handle = None
+            if session is not self.live_audio_session or self.live_abort_event.is_set():
+                return
+            self.live_refinement_wav = wav_path
+            with self.live_lock:
+                self.live_committed_text = texto_final
+                self.live_draft_text = ""
+            if texto_final.strip():
+                self._queue("live_payload", texto_final, "", False, session)
+                self._queue("status", "Transcrição local concluída.")
+            else:
+                self._queue("status", "Transcrição local finalizada sem conteúdo.")
+            self.live_uses_local_nemotron = False
+            self._finish_live_output()
+            finalizou = True
+        except Exception as exc:
+            if session is self.live_audio_session:
+                self._queue("live_error", f"Erro na transcrição local: {exc}", session)
+        finally:
+            if session is self.live_audio_session:
+                self.live_uses_local_nemotron = False
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if wav_handle is not None:
+                try:
+                    wav_handle.close()
+                except Exception:
+                    pass
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+            if not finalizou:
+                if wav_path is not None:
+                    try:
+                        wav_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if session is self.live_audio_session:
+                    self._queue("live_state", "idle")
 
     def _queue_secondary_audio(self, chunk: bytes):
         audio_queue = self.live_secondary_audio_queue
@@ -15718,11 +16448,13 @@ try {
                 threading.Thread(target=self._wait_for_secondary_live_output, daemon=True).start()
             return
         self.live_finish_waiting = False
-        self.live_audio_recovery_available = bool(
-            self.live_was_grok_websocket
-            and self.live_full_pcm_path
-            and self.live_full_pcm_path.exists()
-            and self.live_full_pcm_path.stat().st_size >= 1024
+        self.live_refinement_available = bool(
+            self.live_was_local_nemotron
+            and self.live_stop_event.is_set()
+            and not self.live_abort_event.is_set()
+            and self.live_refinement_wav
+            and self.live_refinement_wav.is_file()
+            and self.live_refinement_wav.stat().st_size >= 44 + 1024
         )
         self.live_output_finished = True
         self._queue("live_state", "idle")
@@ -15814,6 +16546,34 @@ try {
             messagebox.showinfo("Transcrição", str(exc), parent=self.root)
             return
         multi_transcription = len(multi_model_names) >= 2
+        # Modelos locais offline no lote: exigem instalação em disco, WAV PCM
+        # pronto e nunca disputam a CPU em paralelo.
+        local_batch_models = [
+            name for name in multi_model_names if is_local_asr_offline_server(name)
+        ]
+        if local_batch_models:
+            indisponiveis = [
+                name for name in local_batch_models
+                if not is_model_installed(local_asr_model_id_for_server(name) or "")
+            ]
+            if indisponiveis:
+                messagebox.showerror(
+                    "sig",
+                    "O modelo local selecionado não está instalado: "
+                    + ", ".join(
+                        LOCAL_ASR_LABELS.get(name, name) for name in indisponiveis
+                    )
+                    + ".\nAbra Configurações → Modelos → Transcrição e instale-o.",
+                )
+                return
+            if self.send_zip_var.get():
+                self.send_zip_var.set(False)
+                self._refresh_zip_controls()
+                self.status_var.set(
+                    "Modelos locais recebem WAV PCM; o envio ZIP foi desativado."
+                )
+            if not self.convert_only_var.get():
+                self._set_files_send_mode("ready")
         if is_grok_transcription(workflow_settings) and not workflow_settings.get("grok_api_key"):
             messagebox.showerror("sig", "Insira a chave API do Grok nas configurações antes de transcrever.")
             return
@@ -15855,7 +16615,10 @@ try {
         # Resumo do envio (bloco final do log): zerado a cada execução — o do
         # pipeline é medido no fim, e o das demais execuções no começo do envio.
         self._batch_totals = None
-        self.uploader = create_transcription_uploader(self.cancel_event, workflow_settings)
+        if is_local_asr_offline_server(workflow_settings.get("transcription_server")):
+            self.uploader = None
+        else:
+            self.uploader = create_transcription_uploader(self.cancel_event, workflow_settings)
         self.uploaders = [self.uploader]
         self.running = True
         self.last_html_path = None
@@ -15884,10 +16647,15 @@ try {
     def cancel_current_run(self):
         self.status_var.set("Cancelando...")
         self.cancel_event.set()
+        try:
+            self.normal_record_cancel_event.set()
+        except Exception:
+            pass
         if self.uploader:
             self.uploader.cancel()
         for uploader in self.uploaders:
-            uploader.cancel()
+            if uploader:
+                uploader.cancel()
         with self.process_lock:
             processes = list(self.active_processes)
         for process in processes:
@@ -16024,6 +16792,7 @@ try {
                 and not is_grok_transcription(settings)
                 and not settings.get("_multi_transcription")
                 and not settings.get("_automatic_gemini_concat")
+                and not any(is_local_asr_offline_server(m) for m in transcription_model_names)
             ):
                 # No pipeline a transcrição começa JUNTO com a conversão: o
                 # marcador do envio sai antes das linhas vivas do lote (os
@@ -16863,11 +17632,13 @@ try {
              "ZIP" if send_zip else "Requisições individuais"),
             ("Arquivos", str(len(jobs))),
             ("Modo", mode_label_from_value(mode)),
-            ("Servidor", selected_transcription_server(settings)["name"]),
+            ("Servidor", LOCAL_ASR_LABELS.get(
+                selected_transcription_server(settings)["name"],
+                selected_transcription_server(settings)["name"])),
         ]
         if settings.get("_multi_transcription"):
             for index, name in enumerate(settings.get("_multi_transcription_models") or [], start=1):
-                stats.append((f"Modelo {index}", str(name)))
+                stats.append((f"Modelo {index}", str(LOCAL_ASR_LABELS.get(name, name))))
         if settings.get("_concatenate_audio") or settings.get("_automatic_gemini_concat"):
             stats.append(("Silêncio entre arquivos", "2 segundos"))
             if settings.get("_concat_duration_seconds") is not None:
@@ -17490,13 +18261,14 @@ try {
         transcribe_started = time.perf_counter()
         self._queue_phase_progress("Transcrevendo arquivos", done, total, "transcribe", transcribe_started)
 
-        def run_group(group: list[AudioJob], parallelism: int):
+        def run_group(group: list[AudioJob], parallelism: int, group_settings: dict | None = None):
             nonlocal done
             if not group:
                 return
+            effective_settings = group_settings if group_settings is not None else settings
             with cancellable_executor(max(1, parallelism)) as executor:
                 future_map = {
-                    executor.submit(self._transcribe_job, job, url, None, settings): job
+                    executor.submit(self._transcribe_job, job, url, None, effective_settings): job
                     for job in group
                 }
                 for future in iter_completed(future_map, cancel_event=self.cancel_event):
@@ -17515,6 +18287,24 @@ try {
                     self._queue_phase_progress("Transcrevendo arquivos", done, total, "transcribe", transcribe_started)
 
         configured_parallelism = max(1, int(settings["transcribe_parallel"]))
+        if is_local_asr_offline_server(settings.get("transcription_server")):
+            # Um único motor reutilizado e sempre 1 job por vez: as threads
+            # configuradas são do ONNX/Sherpa, não do número de arquivos.
+            model_id = local_asr_model_id_for_server(
+                settings.get("transcription_server")
+            )
+            if not model_id or not is_model_installed(model_id):
+                raise RuntimeError(
+                    "o modelo local selecionado não está mais instalado"
+                )
+            with create_local_offline_engine(
+                model_id,
+                threads=int(settings.get("local_asr_offline_threads", 1)),
+            ) as engine:
+                local_settings = dict(settings)
+                local_settings["_local_engine"] = engine
+                run_group(candidates, 1, local_settings)
+            return
         if not is_grok_transcription(settings):
             run_group(candidates, configured_parallelism)
             return
@@ -17840,8 +18630,10 @@ try {
                 for name, item in zip(model_names, model_settings)
             ]
         uploaders = [
-            create_transcription_uploader(self.cancel_event, item_settings)
-            for item_settings in model_settings
+            None
+            if is_local_asr_offline_server(name)
+            else create_transcription_uploader(self.cancel_event, item_settings)
+            for name, item_settings in zip(model_names, model_settings)
         ]
         self.uploaders = uploaders
         done = [0] * len(model_settings)
@@ -17853,7 +18645,7 @@ try {
         # outros modelos que ainda estão transcrevendo (bug relatado 13/09).
         model_end_times: list[float | None] = [None] * len(model_settings)
         model_reported = [False] * len(model_settings)
-        model_labels = list(model_names)
+        model_labels = [LOCAL_ASR_LABELS.get(name, name) for name in model_names]
 
         def update_progress(index: int, advance: bool = True):
             now = time.perf_counter()
@@ -17922,6 +18714,72 @@ try {
             # "um modelo por vez" o segundo só entra depois de o primeiro
             # terminar e não pode herdar o tempo da espera.
             model_starts[index - 1] = time.perf_counter()
+            if is_local_asr_offline_server(model_names[index - 1]):
+                # Motores locais nunca disputam CPU entre si: serialize os
+                # runners locais (Qualcomm 2,6 GB + Parakeet 1,85 GB) e rode
+                # cada lote com parallelism = 1 e engine reutilizada.
+                model_id = local_asr_model_id_for_server(model_names[index - 1])
+                if not model_id or not is_model_installed(model_id):
+                    detail = (
+                        f"ERRO transcrição modelo {index}: modelo local não instalado"
+                    )
+                    for job in candidates:
+                        audio_job_set(job, "error", index, detail)
+                        path = job_attr(job, "txt_path", index)
+                        if path:
+                            path.write_text(detail, encoding="utf-8")
+                    self._queue("batch_error", "Modelo local", model_names[index - 1])
+                    for _job in candidates:
+                        update_progress(index)
+                    return
+                with self._local_asr_batch_lock:
+                    if self.cancel_event.is_set():
+                        raise Cancelled()
+                    with create_local_offline_engine(
+                        model_id,
+                        threads=int(current_settings.get("local_asr_offline_threads", 1)),
+                    ) as engine:
+                        local_settings = dict(current_settings)
+                        local_settings["_local_engine"] = engine
+                        url = transcribe_url(current_settings)
+                        with cancellable_executor(max(1, 1)) as executor:
+                            future_map = {
+                                executor.submit(
+                                    self._transcribe_job,
+                                    job,
+                                    url,
+                                    uploader,
+                                    local_settings,
+                                    index,
+                                ): job
+                                for job in candidates
+                            }
+                            for future in iter_completed(future_map, cancel_event=self.cancel_event):
+                                job = future_map[future]
+                                try:
+                                    future.result()
+                                    with progress_lock:
+                                        completed_models[id(job)].add(index)
+                                        self._queue(
+                                            "job", job.original_path,
+                                            f"Transcrito ({len(completed_models[id(job)])}/{len(model_settings)})",
+                                        )
+                                except Cancelled:
+                                    raise
+                                except Exception as exc:
+                                    detail = f"ERRO transcrição modelo {index}: {exc}"
+                                    audio_job_set(job, "error", index, detail)
+                                    txt_path = job_attr(job, "txt_path", index)
+                                    if txt_path:
+                                        txt_path.write_text(detail, encoding="utf-8")
+                                    self._queue(
+                                        "batch_error",
+                                        transcription_label(str(exc), model_labels[index - 1]),
+                                        job.original_name,
+                                    )
+                                finally:
+                                    update_progress(index)
+                return
             if settings.get("_automatic_gemini_concat") and model_names[index - 1] == GEMINI_API_NAME:
                 try:
                     self._run_concatenated_transcriptions(candidates, current_settings,
@@ -18094,12 +18952,51 @@ try {
             mime_type = "application/octet-stream"
         uploader = uploader or self.uploader
         request_settings = request_settings or self.settings
-        if not uploader:
-            raise RuntimeError("uploader não inicializado")
         raw_path = audio_job_attr(job, "raw_path", model_index)
         txt_path = audio_job_attr(job, "txt_path", model_index)
         if raw_path is None or txt_path is None:
             raise RuntimeError(f"arquivos de saída do modelo {model_index} não definidos")
+        if is_local_asr_offline_server(request_settings.get("transcription_server")):
+            if self.cancel_event.is_set():
+                raise Cancelled()
+            model_id = local_asr_model_id_for_server(
+                request_settings.get("transcription_server")
+            )
+            if not model_id or not is_model_installed(model_id):
+                raise RuntimeError("modelo local não instalado")
+            threads = int(request_settings.get("local_asr_offline_threads", 1))
+            engine = request_settings.get("_local_engine")
+            if engine is None:
+                with create_local_offline_engine(
+                    model_id, threads=threads
+                ) as owned:
+                    return self._transcribe_job(
+                        job, url,
+                        uploader,
+                        {**request_settings, "_local_engine": owned},
+                        model_index,
+                    )
+            text = engine.transcribe_wav(
+                job.upload_path, cancel_event=self.cancel_event
+            )
+            result = text or "(sem transcrição)"
+            raw_path.write_text(
+                json.dumps(
+                    {
+                        "engine": LOCAL_ASR_CATALOG[model_id]["engine"],
+                        "model_id": model_id,
+                        "threads": threads,
+                        "text": result,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            audio_job_set(job, "transcription", model_index, result)
+            txt_path.write_text(result, encoding="utf-8")
+            return
+        if not uploader:
+            raise RuntimeError("uploader não inicializado")
         # Sync não detecta o idioma quando language_codes é omitido (usa en).
         # Na concatenação, Auto e diarização precisam do fluxo async, mesmo
         # para um WAV curto. Os demais envios mantêm a escolha existente.
@@ -18175,9 +19072,10 @@ try {
         audio_job_set(job, "transcription", model_index, result)
         txt_path.write_text(result, encoding="utf-8")
 
-    def _assemblyai_async_transcribe(self, job: AudioJob, request_settings: dict, *, raw_path: Path | None = None) -> str:
+    def _assemblyai_async_transcribe(self, job: AudioJob, request_settings: dict, *, raw_path: Path | None = None, cancel_event=None) -> str:
         """Fluxo async da AssemblyAI (espelho do Android): upload -> submit ->
         polling GET /v2/transcript/{id} a cada 3 segundos."""
+        cancel_event = cancel_event or self.cancel_event
         api_key = str(request_settings.get("assemblyai_api_key") or "").strip()
         if not api_key:
             raise RuntimeError("Insira a chave API da AssemblyAI nas configurações.")
@@ -18199,7 +19097,7 @@ try {
             params["punctuate"] = True
 
         def http_request(host: str, path: str, *, headers=None, payload=None, method="GET"):
-            if self.cancel_event.is_set():
+            if cancel_event.is_set():
                 raise Cancelled()
             conn = http.client.HTTPSConnection(host, timeout=180)
             try:
@@ -18215,7 +19113,7 @@ try {
         if request_settings.get("_request_timestamps") and raw_path is not None:
             # O WAV combinado pode ser grande: enviar em blocos e registrar o
             # socket no cancelamento, sem carregar o lote inteiro na memória.
-            upload = GraniteUploader(self.cancel_event, extra_headers={"Authorization": api_key}, raw_body=True)
+            upload = GraniteUploader(cancel_event, extra_headers={"Authorization": api_key}, raw_body=True)
             self.uploaders.append(upload)
             status, body, _headers = upload.post_file_raw(
                 "https://api.assemblyai.com/v2/upload", job.upload_path,
@@ -18252,7 +19150,7 @@ try {
 
         attempt = 0
         while True:
-            if self.cancel_event.is_set():
+            if cancel_event.is_set():
                 raise Cancelled()
             attempt += 1
             self._queue("job", job.original_path, f"AssemblyAI async ({attempt})")
@@ -18276,7 +19174,7 @@ try {
                 raise RuntimeError(f"AssemblyAI async falhou: {payload.get('error') or 'erro desconhecido'}")
             # Espera 3 segundos em fatias para respeitar o cancelamento.
             for _ in range(6):
-                if self.cancel_event.wait(0.5):
+                if cancel_event.wait(0.5):
                     raise Cancelled()
 
     def _queue(self, *items):
@@ -18381,40 +19279,38 @@ try {
                         select_id = None if panel.records_tree.selection() else message[1]
                         panel.refresh(select_id=select_id)
                 elif kind == "live_display":
+                    if len(message) > 2 and message[2] is not self.live_audio_session:
+                        continue
                     self.last_live_transcript_text = message[1]
                     self.live_plain_transcript_text = message[1]
                     self._set_live_text(message[1])
                 elif kind == "live_timestamp_data":
                     self._set_live_timestamp_data(message[1])
                 elif kind == "live_payload":
+                    if len(message) > 4 and message[4] is not self.live_audio_session:
+                        continue
+                    if len(message) <= 4 and self.live_refinement_available:
+                        self._invalidate_local_session()
                     allow_timestamps = len(message) > 3 and bool(message[3])
                     self._set_live_timestamp_payload(
                         message[1], message[2], allow_timestamps
                     )
-                elif kind == "live_recovery_result":
-                    self._set_live_timestamp_payload(message[1], message[2], True)
-                    self.live_audio_recovery_available = bool(
-                        self.live_full_pcm_path
-                        and self.live_full_pcm_path.exists()
-                        and self.live_full_pcm_path.stat().st_size >= 1024
-                    )
-                    self.live_output_finished = True
-                    self._set_live_state("idle")
-                elif kind == "live_recovery_error":
-                    self.live_audio_recovery_available = bool(
-                        self.live_full_pcm_path
-                        and self.live_full_pcm_path.exists()
-                        and self.live_full_pcm_path.stat().st_size >= 1024
-                    )
-                    self.live_output_finished = True
-                    self._set_live_state("idle")
-                    self.status_var.set(message[1])
+                elif kind == "live_refinement_done":
+                    token, text, status = message[1:]
+                    if token is self.live_refinement_cancel and not token.is_set():
+                        if text:
+                            self.live_refined_text = self.live_plain_transcript_text = text.strip()
+                            self._replace_live_text(self.live_refined_text)
+                        self._set_live_state("idle")
+                        self.status_var.set(status)
                 elif kind == "live_display_2":
                     self.last_live_transcript_text_2 = message[1]
                     self._set_live_editor("transcript2", message[1])
                 elif kind == "live_state":
                     self._set_live_state(message[1])
                 elif kind == "live_error":
+                    if len(message) > 2 and message[2] is not self.live_audio_session:
+                        continue
                     self.cancel_live_mic()
                     self.status_var.set(message[1])
                 elif kind == "local_text_model_changed":
@@ -18926,9 +19822,11 @@ try {
             messagebox.showinfo("Diárias", "Aguarde a geração ou o envio da diária terminar antes de fechar.", parent=self.root)
             return
         self._app_closing = True
-        self.live_recovery_cancel_event.set()
-        self.live_audio_recovery_available = False
-        self._set_live_audio_recovery_visible(False)
+        try:
+            self.normal_record_cancel_event.set()
+        except Exception:
+            pass
+        self._invalidate_local_session()
         path = self.live_full_pcm_path
         if path and self.live_state == "idle":
             try:

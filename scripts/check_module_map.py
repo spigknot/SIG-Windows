@@ -588,6 +588,109 @@ def check_ignore_patterns(root: Path):
     return [f"{IGNORE_NAME}: padrao sem alvo existente: {p}" for p in dead]
 
 
+def nested_ignore_files(root: Path):
+    """Arquivos `.ignore` fora da raiz (no disco, sem `.git`)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        if IGNORE_NAME in filenames:
+            rel = str((Path(dirpath) / IGNORE_NAME).relative_to(root)).replace("\\", "/")
+            if rel != IGNORE_NAME:
+                found.append(rel)
+    return sorted(found)
+
+
+def _nested_negations(root: Path):
+    """(rel do .ignore filho, [negacoes `!`]) para cada filho que tem `!`."""
+    found = []
+    for rel in nested_ignore_files(root):
+        try:
+            text = read_text(root / rel)
+        except OSError:
+            continue
+        negations = []
+        for line in text.replace("\r\n", "\n").split("\n"):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("!") and stripped != "!":
+                negations.append(stripped)
+        if negations:
+            found.append((rel, negations))
+    return found
+
+
+def _nested_guides(root: Path):
+    """Guias aninhados (AGENTS.md/CLAUDE.md fora da raiz) no disco."""
+    guides = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for name in filenames:
+            if name.lower() in ("agents.md", "claude.md"):
+                rel = str((Path(dirpath) / name).relative_to(root)).replace("\\", "/")
+                if "/" in rel:
+                    guides.append(rel)
+    return sorted(guides)
+
+
+def _rg_visible_files(root: Path):
+    """Arquivos que a busca enxerga (`rg --files` respeita `.ignore` filho).
+
+    Devolve (visiveis, problemas). Sem `rg` ou com falha, fail-closed: nada
+    garante que o guia continua oculto, entao reprova sem afirmar.
+    """
+    creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    kwargs = {"creationflags": creation} if creation else {}
+    try:
+        done = subprocess.run(
+            ["rg", "--no-config", "--files"],
+            cwd=str(root), capture_output=True, check=False, **kwargs,
+        )
+    except OSError:
+        return None, ["busca: `rg` indisponivel para conferir .ignore aninhado (fail-closed)"]
+    if done.returncode not in (0, 1):
+        detail = done.stderr.decode("utf-8", "replace").strip()
+        return None, [f"busca: `rg --files` falhou ({detail or done.returncode}) (fail-closed)"]
+    visible = {
+        line.replace("\\", "/")
+        for line in done.stdout.decode("utf-8", "replace").splitlines()
+        if line
+    }
+    return visible, []
+
+
+def check_nested_ignore_negations(root: Path):
+    """So reprova o guia EFETIVAMENTE reaberto por `!` no `.ignore` filho.
+
+    A cobertura usa so o `.ignore` da raiz (`core.excludesFile`) e nao
+    enxerga a hierarquia que a busca respeita (o filho vence o pai). Havendo
+    `!` em filho, a decisao vem de UMA chamada em lote ao `rg --files` (o
+    mesmo motor da busca): guia coberto-na-raiz mas listado pelo `rg` esta
+    reaberto e reprova citando o caminho; `!` que nao reabre nada (alvo
+    irrelevante, ou `!X` cancelado por `X` adiante no mesmo arquivo) passa.
+    """
+    if not _nested_negations(root):
+        return []
+    guides = _nested_guides(root)
+    if not guides:
+        return []
+    covered, ignore_problems = _ignore_matches(root, guides)
+    if ignore_problems:
+        return list(ignore_problems)
+    at_risk = [guide for guide in guides if guide in covered]
+    if not at_risk:
+        return []
+    visible, rg_problems = _rg_visible_files(root)
+    if rg_problems:
+        return list(rg_problems)
+    return [
+        f"{guide}: guia oculto no .ignore da raiz reaberto por `!` em "
+        f".ignore aninhado (a busca lista este arquivo)"
+        for guide in at_risk
+        if guide in visible
+    ]
+
+
 def run(root: Path, *, quiet: bool, do_sync: bool) -> int:
     problems = []
     for name in ("MODULE-MAP.md", "AGENTS.md"):
@@ -613,6 +716,7 @@ def run(root: Path, *, quiet: bool, do_sync: bool) -> int:
     if (root / IGNORE_NAME).is_file():
         problems.extend(check_large_files(root))
         problems.extend(check_ignore_patterns(root))
+        problems.extend(check_nested_ignore_negations(root))
     if problems:
         return report(problems, quiet and not do_sync, 0)
 

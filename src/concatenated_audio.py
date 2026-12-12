@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from domain_models import Cancelled
-from providers import transcription_provider_for_server
+from providers import LOCAL_ASR_LABELS, transcription_provider_for_server
 from stt_provider_rules import keywords_for_provider
 from transcription_parsing import TimedTranscriptEntry
 
@@ -62,7 +62,8 @@ def concatenation_settings(settings: dict, model_names: list[str]) -> dict:
     for name in model_names:
         provider = transcription_provider_for_server(name)
         if provider not in SUPPORTED_PROVIDERS:
-            raise ValueError(f"{name}: concatenar exige timestamps na resposta. Escolha um modelo compatível ou desmarque Concatenar áudios.")
+            rotulo = LOCAL_ASR_LABELS.get(name, name)
+            raise ValueError(f"{rotulo}: concatenar exige timestamps na resposta. Escolha um modelo compatível ou desmarque Concatenar áudios.")
         if provider == "gemini" and keywords_for_provider(settings, provider):
             raise ValueError("Gemini: desligue Keywords para concatenar; os timestamps necessários são incompatíveis com vocabulário personalizado.")
     return {**settings, "_concatenate_audio": True, "_request_timestamps": True,
