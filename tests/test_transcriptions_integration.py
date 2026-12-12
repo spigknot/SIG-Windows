@@ -116,11 +116,17 @@ class TranscriptionsIntegrationTests(unittest.TestCase):
         records = history.list_records(self.store)
         self.assertEqual(1, len(records))
         # O evento history_saved é consumido pelo poll real da UI (100 ms).
-        deadline = time.monotonic() + 2
+        # A suíte completa roda módulos pesados em paralelo antes desta
+        # verificação; 2 s expiravam por contenção de CPU, não por perda do evento.
+        deadline = time.monotonic() + 10
         while not self.app.transcriptions_panel.records_tree.exists(records[0].id):
             self.pump()
             if time.monotonic() >= deadline:
-                self.fail("O histórico não foi atualizado automaticamente após salvar")
+                activity = self.app.activity_log.get("1.0", "end-1c")[-2000:]
+                self.fail(
+                    "O histórico não foi atualizado automaticamente após salvar\n"
+                    f"Log de atividade:\n{activity}"
+                )
             time.sleep(0.02)
         return records[0]
 
@@ -193,7 +199,7 @@ class TranscriptionsIntegrationTests(unittest.TestCase):
             job = AudioJob(original_path=source, original_name=source.name, stem=source.stem,
                            mode="original", model_name="Modelo A", transcription="Novo resultado.")
             self.app._record_transcription_history([job], [])
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 10
             while len(panel._records) == len(old_ids):
                 self.pump()
                 if time.monotonic() >= deadline:

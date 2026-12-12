@@ -24,6 +24,9 @@ class ValidationOutputTests(unittest.TestCase):
             args = release.parser().parse_args([command, "--quiet"])
             self.assertTrue(args.quiet, command)
 
+    def test_console_safe_preserva_log_e_nao_quebra_no_cp1252(self):
+        self.assertEqual("histórico ?", release._console_safe("histórico �"))
+
     def test_bounded_tail_keeps_only_recent_diagnostics(self):
         source = "\n".join(f"line-{index}" for index in range(100))
         tail = release._bounded_tail(source, max_lines=3, max_chars=100)

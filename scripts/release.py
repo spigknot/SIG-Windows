@@ -561,6 +561,16 @@ def validate_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _console_safe(text: str) -> str:
+    """Evita que o diagnostico do gate quebre no encoding do console Windows.
+
+    O log completo ja foi gravado em UTF-8. Em consoles cp1252, caracteres
+    nao representaveis viram ``?`` apenas na saida exibida.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+
+
 def _bounded_tail(text: str, *, max_lines: int = 20, max_chars: int = 4000) -> str:
     lines = text.splitlines()
     tail = "\n".join(lines[-max_lines:])
@@ -735,7 +745,7 @@ def tests_command(
         )
         tail = _bounded_tail(full_text)
         if tail:
-            print(tail)
+            print(_console_safe(tail))
         return 1
     if quiet:
         if emit_summary:

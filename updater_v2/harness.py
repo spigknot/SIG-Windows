@@ -332,7 +332,10 @@ def run(updater: Path, package_zip: Path, timeout: int = 180) -> list[str]:
             (wrong_target / "personal.txt").write_text("do not replace", encoding="utf-8")
             _assert_rejected(updater, package_zip, wrong_target, workspace, "wrong-target")
 
-            holder = _start_holder(8)
+            # O updater pode demorar para iniciar sob carga. O holder precisa
+            # continuar vivo para o cenário de processo ativo ser de fato testado;
+            # ele é encerrado no finally assim que a verificação termina.
+            holder = _start_holder(60)
             try:
                 _assert_rejected(
                     updater,
