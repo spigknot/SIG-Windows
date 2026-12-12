@@ -35,6 +35,7 @@ class TranscriptionsPanel:
         *,
         temp_dir: Callable[[], Path],
         is_busy: Callable[[], bool],
+        keep_temp: Callable[[], set[Path]] | None = None,
         on_temp_cleared: Callable[[], None] | None = None,
         log: Callable[[str], None] | None = None,
         history_directory: Callable[[], Path] | None = None,
@@ -43,6 +44,7 @@ class TranscriptionsPanel:
         self.root = root
         self._temp_dir = temp_dir
         self._is_busy = is_busy
+        self._keep_temp = keep_temp or set
         self._on_temp_cleared = on_temp_cleared
         self._log = log or (lambda _msg: None)
         self._history_directory = history_directory or history.history_dir
@@ -768,7 +770,14 @@ class TranscriptionsPanel:
         except (OSError, ValueError) as exc:
             messagebox.showerror("sig", f"Não foi possível medir os temporários:\n{exc}", parent=self.root)
             return
-        if not count:
+        for active in self._keep_temp():
+            try:
+                if active.is_file() and active.resolve().is_relative_to(directory.resolve()):
+                    size -= active.stat().st_size
+                    count -= 1
+            except OSError:
+                continue
+        if count <= 0:
             self.refresh_temp_usage()
             return
         if not messagebox.askyesno(
@@ -779,8 +788,10 @@ class TranscriptionsPanel:
             parent=self.root,
         ):
             return
+        if self._is_busy():  # O diálogo de confirmação processa eventos do Tk.
+            return
         try:
-            freed, removed, failed = history.clear_directory(directory)
+            freed, removed, failed = history.clear_directory(directory, keep=self._keep_temp())
         except (OSError, ValueError) as exc:
             messagebox.showerror("sig", f"Não foi possível apagar os temporários:\n{exc}", parent=self.root)
             return

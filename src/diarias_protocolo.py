@@ -106,9 +106,6 @@ def read_protocolo_pdf_text(path: str | Path) -> str:
         documento.close()
 
 
-def extract_protocolos_pdf(path: str | Path) -> tuple[str, str]:
-    """Lê o PDF do protocolo e devolve `(mapa, requerimento)`."""
-    return extract_protocol_numbers(read_protocolo_pdf_text(path))
 
 
 def extract_data_protocolo(text: str) -> str:

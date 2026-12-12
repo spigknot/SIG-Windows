@@ -68,14 +68,10 @@ from video_encoders import (
     ENCODER_PATH_CPU,
     ENCODER_PATH_GPU,
     PATH_LABELS,
-    SHORT_JOB_SECONDS,
     EncoderOption,
-    available_keys,
-    catalog_options,
     hevc_tag_arguments,
     normalize_codec,
     options_from_tuples,
-    options_to_tuples,
     resolve_encoder,
 )
 
@@ -141,7 +137,6 @@ CUT_MODE_HELP = (
 PREVIEW_STAGE_MIN_WIDTH = 240
 PREVIEW_STAGE_MIN_HEIGHT = 135
 PREVIEW_STAGE_MAX_HEIGHT = 760
-PREVIEW_STAGE_MARGIN = 8
 # O decoder e o cache de quadros ficam limitados mesmo com fontes 4K/8K.
 # A imagem enviada ao Tk contém apenas a área visível, inclusive durante o zoom.
 PREVIEW_RENDER_MAX_PIXELS = 1600 * 900
@@ -843,6 +838,21 @@ def waveform_amplitudes(levels: tuple[float, ...], start: float, end: float, cou
     return values
 
 
+def _timeline_x_for(left, right, duration: float, seconds: float) -> float:
+    """X do instante `seconds` entre `left`/`right` (borda esquerda sem duração)."""
+    if duration <= 0:
+        return float(left)
+    return left + (right - left) * seconds / duration
+
+
+def _timeline_time_for(left, right, duration: float, x: float) -> float:
+    """Instante da coordenada `x`, preso ao intervalo da timeline."""
+    if duration <= 0:
+        return 0.0
+    fraction = (x - left) / max(1.0, right - left)
+    return max(0.0, min(duration, fraction * duration))
+
+
 class RangeTimeline(Canvas):
     """Linha do tempo simples com playhead e marcadores de início/fim arrastáveis."""
 
@@ -904,15 +914,10 @@ class RangeTimeline(Canvas):
         return max(self._left() + 1, self.winfo_width() - 18)
 
     def _x_for(self, seconds: float) -> float:
-        if self.duration <= 0:
-            return float(self._left())
-        return self._left() + (self._right() - self._left()) * seconds / self.duration
+        return _timeline_x_for(self._left(), self._right(), self.duration, seconds)
 
     def _time_for(self, x: float) -> float:
-        if self.duration <= 0:
-            return 0.0
-        fraction = (x - self._left()) / max(1, self._right() - self._left())
-        return max(0.0, min(self.duration, fraction * self.duration))
+        return _timeline_time_for(self._left(), self._right(), self.duration, x)
 
     def draw(self) -> None:
         self.delete("all")
@@ -1034,15 +1039,10 @@ class InsertAudioTimeline(Canvas):
         return max(self._left() + 1.0, float(self.winfo_width() - 16))
 
     def _x_for(self, seconds: float) -> float:
-        if self.duration <= 0:
-            return self._left()
-        return self._left() + (self._right() - self._left()) * seconds / self.duration
+        return _timeline_x_for(self._left(), self._right(), self.duration, seconds)
 
     def _time_for(self, x: float) -> float:
-        if self.duration <= 0:
-            return 0.0
-        fraction = (x - self._left()) / max(1.0, self._right() - self._left())
-        return max(0.0, min(self.duration, fraction * self.duration))
+        return _timeline_time_for(self._left(), self._right(), self.duration, x)
 
     def draw(self) -> None:
         self.delete("all")

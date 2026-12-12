@@ -156,6 +156,9 @@ class GeminiSettingsUITests(unittest.TestCase):
         self.assertEqual(sent, [b"\x01\x00" * 1600, bytes(3200)])
         self.assertIn("texto confirmado", app.live_committed_text)
         self.assertIn("último rascunho", app.live_committed_text)
+        self.assertFalse(app.live_full_pcm_path.exists())
+        self.assertTrue(app.live_refinement_available)
+        self.assertEqual(app.live_refinement_wav, app.live_full_pcm_path.with_suffix('.wav'))
         with wave.open(str(app.live_full_pcm_path.with_suffix(".wav")), "rb") as audio:
             self.assertEqual(audio.getframerate(), 16000)
             self.assertEqual(audio.readframes(audio.getnframes()), b"\x01\x00" * 1600)

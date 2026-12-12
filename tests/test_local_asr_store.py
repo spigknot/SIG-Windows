@@ -824,10 +824,117 @@ class NormalizeSettingsTest(unittest.TestCase):
             {"transcription_server": "servidor"})
         self.assertEqual(limpo["transcription_streaming_server"], "servidor")
 
-    def test_local_offline_sem_instalar_cai_para_servidor(self):
+    def test_local_offline_ausente_e_preservado_sem_fallback_rede(self):
+        # 3.1: modelo local selecionado mas desinstalado/ausente NÃO pode virar
+        # "servidor" silenciosamente — o nome fica para a UI bloquear sem rede.
         limpo = self.settings_store.normalize_settings(
             {"transcription_server": "local_qualcomm_parakeet"})
+        self.assertEqual(limpo["transcription_server"], "local_qualcomm_parakeet")
+        selecionado = self.providers.selected_transcription_server(limpo)
+        self.assertEqual(selecionado["name"], "local_qualcomm_parakeet")
+        self.assertTrue(selecionado.get("is_local_asr"))
+
+    def test_local_streaming_ausente_e_preservado(self):
+        limpo = self.settings_store.normalize_settings(
+            {"transcription_streaming_server": "local_nemotron_560ms"})
+        self.assertEqual(limpo["transcription_streaming_server"],
+                         "local_nemotron_560ms")
+        selecionado = self.providers.selected_streaming_transcription_server(limpo)
+        self.assertEqual(selecionado["name"], "local_nemotron_560ms")
+        self.assertTrue(self.providers.is_local_asr_streaming_server(
+            selecionado["name"]))
+        via_streaming = self.providers.settings_for_streaming_transcription(limpo)
+        self.assertEqual(via_streaming["transcription_server"],
+                         "local_nemotron_560ms")
+
+    def test_multi_preserva_local_offline_ausente(self):
+        limpo = self.settings_store.normalize_settings(
+            {"transcription_server": "servidor",
+             "multi_transcription_models": ["local_qualcomm_parakeet", "servidor"]})
+        self.assertIn("local_qualcomm_parakeet",
+                      limpo["multi_transcription_models"])
+
+    def test_refinamento_antigo_nao_substitui_rest(self):
+        key = 'transcription_refinement_server'
+        self.assertNotIn(key, self.providers.DEFAULT_SETTINGS)
+        limpo = self.settings_store.normalize_settings(
+            {'transcription_server': 'local_parakeet_v3', key: 'servidor'})
+        self.assertNotIn(key, limpo)
+        self.assertEqual(limpo['transcription_server'], 'local_parakeet_v3')
+
+    def test_migracao_streaming_via_arquivo_antigo(self):
+        # 3.5: arquivo antigo sem a chave de streaming deve herdar o REST no
+        # LOAD (não só no normalize direto).
+        from app_env import settings_path
+        caminho = settings_path()
+        caminho.write_text(json.dumps({
+            "transcription_server": self.providers.GROK_API_NAME,
+            "grok_api_key": "xai-" + "x" * 80}), encoding="utf-8")
+        limpo = self.settings_store.load_settings()
+        self.assertEqual(limpo["transcription_server"],
+                         self.providers.GROK_API_NAME)
+        self.assertEqual(limpo["transcription_streaming_server"],
+                         self.providers.GROK_API_NAME)
+
+    def test_load_corrompido_recupera_bak_e_avisa(self):
+        from app_env import settings_path
+        caminho = settings_path()
+        bak = caminho.with_name("settings.json.bak")
+        bak.write_text(json.dumps(
+            {"transcription_server": "local_qualcomm_parakeet",
+             "police_name": "Recuperado"}), encoding="utf-8")
+        caminho.write_text("{json truncado", encoding="utf-8")
+        limpo, aviso = self.settings_store.load_settings_with_warning()
+        self.assertIsNotNone(aviso)
+        self.assertEqual(aviso["kind"], "corrupt")
+        self.assertTrue(aviso["recovered_from_backup"])
+        self.assertEqual(limpo["police_name"], "Recuperado")
+        self.assertEqual(limpo["transcription_server"],
+                         "local_qualcomm_parakeet")
+        self.assertIs(self.settings_store.LAST_LOAD_WARNING, aviso)
+
+    def test_load_corrompido_sem_bak_usa_defaults_e_preserva_copia(self):
+        from app_env import settings_path
+        caminho = settings_path()
+        caminho.write_text("{json truncado", encoding="utf-8")
+        limpo, aviso = self.settings_store.load_settings_with_warning()
+        self.assertEqual(aviso["kind"], "corrupt")
+        self.assertFalse(aviso["recovered_from_backup"])
         self.assertEqual(limpo["transcription_server"], "servidor")
+        copia = caminho.with_name("settings.json.corrupt.bak")
+        self.assertEqual(copia.read_text(encoding="utf-8"), "{json truncado")
+        self.assertTrue(aviso["message"])
+
+    def test_load_topo_nao_dict_e_corrupcao(self):
+        from app_env import settings_path
+        caminho = settings_path()
+        caminho.write_text("[1, 2, 3]", encoding="utf-8")
+        _limpo, aviso = self.settings_store.load_settings_with_warning()
+        self.assertEqual(aviso["kind"], "invalid_shape")
+
+    def test_save_atomico_guarda_bak_do_anterior(self):
+        from app_env import settings_path
+        caminho = settings_path()
+        salvar = self.settings_store.save_settings
+        salvar({"transcription_server": "servidor", "police_name": "Antes"})
+        salvo = json.loads(caminho.read_text(encoding="utf-8"))
+        self.assertEqual(salvo["police_name"], "Antes")
+        salvar({"transcription_server": "servidor", "police_name": "Depois"})
+        bak = json.loads(caminho.with_name("settings.json.bak").read_text(
+            encoding="utf-8"))
+        self.assertEqual(bak["police_name"], "Antes")
+        restantes = [p.name for p in caminho.parent.iterdir()
+                     if p.name.endswith(".tmp")]
+        self.assertEqual(restantes, [])
+
+    def test_categorias_providers_via_helper(self):
+        resto = self.providers.read_rest_transcription_servers(
+            installed_model_ids={"qualcomm_parakeet_p"})
+        self.assertEqual(resto[0]["name"], "local_qualcomm_parakeet")
+        streaming = self.providers.read_streaming_transcription_servers(
+            installed_model_ids={"nemotron_560ms_int8", "nemotron_320ms_int8"})
+        self.assertEqual([s["name"] for s in streaming[:2]],
+                         ["local_nemotron_320ms", "local_nemotron_560ms"])
 
     def test_local_offline_instalado_e_mantido(self):
         self._fabricar_instalado(

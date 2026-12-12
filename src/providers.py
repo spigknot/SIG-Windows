@@ -461,12 +461,12 @@ def _installed_local_model_ids() -> set[str]:
         return set()
 
 
-def read_rest_transcription_servers(installed_model_ids: set[str] | None = None) -> list[dict]:
-    """Catálogo do seletor REST/offline: locais offline instalados no topo."""
+def _transcription_servers_for_category(category: str, installed_model_ids: set[str] | None = None) -> list[dict]:
+    """Locais instalados da categoria no topo + remotos (fonte única dos dois seletores)."""
     instalados = _installed_local_model_ids() if installed_model_ids is None else set(installed_model_ids)
     locais = [
         server for server in _local_asr_descriptors()
-        if server["local_asr_category"] == "offline"
+        if server["local_asr_category"] == category
         and server["local_asr_model_id"] in instalados
     ]
     remotos = [
@@ -474,21 +474,16 @@ def read_rest_transcription_servers(installed_model_ids: set[str] | None = None)
         if not server.get("is_local_asr")
     ]
     return locais + remotos
+
+
+def read_rest_transcription_servers(installed_model_ids: set[str] | None = None) -> list[dict]:
+    """Catálogo do seletor REST/offline: locais offline instalados no topo."""
+    return _transcription_servers_for_category("offline", installed_model_ids)
 
 
 def read_streaming_transcription_servers(installed_model_ids: set[str] | None = None) -> list[dict]:
     """Catálogo do seletor Streaming/WebSocket: locais streaming instalados no topo."""
-    instalados = _installed_local_model_ids() if installed_model_ids is None else set(installed_model_ids)
-    locais = [
-        server for server in _local_asr_descriptors()
-        if server["local_asr_category"] == "streaming"
-        and server["local_asr_model_id"] in instalados
-    ]
-    remotos = [
-        server for server in read_transcription_servers()
-        if not server.get("is_local_asr")
-    ]
-    return locais + remotos
+    return _transcription_servers_for_category("streaming", installed_model_ids)
 
 
 def read_transcription_servers() -> list[dict]:

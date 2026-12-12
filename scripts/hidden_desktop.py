@@ -3,6 +3,12 @@
 Toda a arvore de processos iniciada no desktop oculto herda esse desktop
 (python, Tk, sig.exe, SigUpdater.exe, ffplay), impedindo que janelas de teste
 ou gates aparecam sobre o trabalho do usuario ou roubem o foco.
+
+Falha fechada: se o desktop oculto nao puder ser criado/usado no Windows, a
+execucao e recusada em vez de cair para a area visivel. A unica forma de rodar
+visivel e deliberada: `--visible` no gate/script ou `SIG_TESTS_VISIBLE=1`.
+A presenca da variavel de ambiente, sozinha, nunca comprova o isolamento --
+so o desktop real da thread (`GetThreadDesktop`) conta.
 """
 
 from __future__ import annotations
@@ -10,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +26,9 @@ from pathlib import Path
 
 DEFAULT_DESKTOP_NAME = "SigGates"
 HIDDEN_DESKTOP_ENV = "SIG_HIDDEN_DESKTOP"
+REEXEC_ENV = "SIG_HIDDEN_DESKTOP_REEXEC"
+VISIBLE_ENV = "SIG_TESTS_VISIBLE"
+FORCE_HIDDEN_ENV = "SIG_TESTS_HIDDEN_DESKTOP"
 
 _GENERIC_ALL = 0x10000000
 _CREATE_NO_WINDOW = 0x08000000
@@ -96,12 +106,59 @@ def current_desktop_name() -> str | None:
         return None
 
 
-def is_in_hidden_desktop() -> bool:
-    """Indica se o processo atual ja executa em um desktop oculto."""
-    if os.environ.get(HIDDEN_DESKTOP_ENV) == "1":
-        return True
+def is_in_hidden_desktop(desktop_name: str | None = DEFAULT_DESKTOP_NAME) -> bool:
+    """True somente se o desktop REAL da thread e o desktop oculto esperado.
+
+    A variavel `SIG_HIDDEN_DESKTOP` e apenas um marcador diagnostico: ela pode
+    ser herdada/forjada e nao comprova isolamento. Com `desktop_name=None`,
+    qualquer desktop que nao o interativo (`Default`) conta como oculto.
+    """
+    name = current_desktop_name()
+    if not name:
+        return False
+    if desktop_name is None:
+        return name.casefold() != "default"
+    return name.casefold() == desktop_name.casefold()
+
+
+def _on_non_user_desktop() -> bool:
+    """True se a thread esta em qualquer desktop que nao o interativo padrao."""
     name = current_desktop_name()
     return bool(name and name.casefold() != "default")
+
+
+def visible_requested(explicit: bool = False, argv=None) -> bool:
+    """Visivel somente quando pedido deliberadamente (flag, argv ou ambiente)."""
+    if explicit:
+        return True
+    if os.environ.get(VISIBLE_ENV) == "1":
+        return True
+    args = list(sys.argv if argv is None else argv)
+    return "--visible" in args
+
+
+def looks_like_test_runner(main_file: str | None = None, argv0: str | None = None) -> bool:
+    """Detecta `python -m unittest`, `python -m pytest` e o console `pytest`.
+
+    Usado pelos guardas de `tests/` para nao disparar reexecucao num import
+    comum (IDE, script qualquer, outro modulo). Workers de multiprocessing
+    (spawn) nunca sao tratados como runner: eles herdam o desktop do pai.
+    """
+    if main_file is None:
+        main_file = getattr(sys.modules.get("__main__"), "__file__", "") or ""
+    if argv0 is None:
+        argv0 = sys.argv[0] if sys.argv else ""
+    text = f"{main_file} {argv0}".replace("\\", "/").lower()
+    if "multiprocessing" in text or "spawn" in text:
+        return False
+    parts = {part for part in text.replace(" ", "/").split("/") if part}
+    if "unittest/__main__" in text or "pytest/__main__" in text:
+        return True
+    return any(
+        part in {"pytest", "pytest.exe", "py.test", "py.test.exe"}
+        or part.startswith("pytest-")
+        for part in parts
+    )
 
 
 def _build_environment_block(env: Mapping[str, str]) -> ctypes.Array:
@@ -140,6 +197,11 @@ def run_in_hidden_desktop(
     cmd_list = [str(part) for part in command]
     child_env = dict(os.environ if env is None else env)
     child_env[HIDDEN_DESKTOP_ENV] = "1"
+    # O filho nasce no desktop oculto: o marcador de visibilidade deliberada do
+    # pai nao pode vazar para ele, e o marcador de reexecucao registra a
+    # tentativa para o guarda falhar fechado se o filho nao estiver isolado.
+    child_env.pop(VISIBLE_ENV, None)
+    child_env[REEXEC_ENV] = desktop_name
 
     if os.name != "nt":
         return subprocess.run(
@@ -329,32 +391,135 @@ def _read_temp_text(handle) -> str:
     return handle.read().decode("utf-8", errors="replace")
 
 
+_REPLAY_M_RE = re.compile(r"(?:^|\s)-m\s+([A-Za-z_][\w.]*)")
+
+
+def _replay_command(argv: Sequence[str]) -> list[str]:
+    """Constroi o comando do filho a partir de `sys.argv` sem confiar no argv0.
+
+    Sob `python -m unittest`/`-m pytest` lancados pelo PowerShell, o argv0
+    chega como a string literal `'python.exe -m unittest'` (nao e um caminho):
+    relancar `[exe, *sys.argv]` tentaria abrir esse arquivo. Reconstruimos a
+    forma `-m modulo`. Para runners, o `__main__.__file__` real tambem serve.
+    Scripts comuns mantem a forma `[exe, script, ...]` de sempre.
+    """
+    argv_list = [str(a) for a in argv]
+    if not argv_list:
+        return [sys.executable]
+    rest = argv_list[1:]
+    argv0 = argv_list[0]
+    match = _REPLAY_M_RE.search(argv0)
+    if match:
+        return [sys.executable, "-m", match.group(1), *rest]
+    main_file = getattr(sys.modules.get("__main__"), "__file__", "") or ""
+    if main_file and os.path.isfile(main_file) and looks_like_test_runner(main_file, argv0):
+        return [sys.executable, main_file, *rest]
+    base = argv0.replace("\\", "/").rstrip("/").split("/")[-1].lower()
+    if base in {"pytest", "pytest.exe", "py.test", "py.test.exe"}:
+        return [sys.executable, "-m", "pytest", *rest]
+    return [sys.executable, *argv_list]
+
+
+def reexec_in_hidden_desktop(
+    argv: Sequence[str] | None = None,
+    *,
+    visible: bool = False,
+    desktop_name: str = DEFAULT_DESKTOP_NAME,
+    capture_output: bool = False,
+) -> subprocess.CompletedProcess[str] | None:
+    """Relanca o processo atual no desktop oculto; devolve o CompletedProcess.
+
+    None quando a execucao deve continuar no processo atual (visivel
+    deliberado, ja isolado em `desktop_name` ou em outro desktop nao
+    interativo, ou nao-Windows).
+
+    Falha fechada no Windows: se um reexec ja foi tentado (`REEXEC_ENV`) e o
+    processo continua no desktop interativo, levanta `RuntimeError` em vez de
+    seguir visivel ou entrar em loop de relancamentos. Importar este modulo
+    nao tem efeito colateral: o relancamento so ocorre na chamada explicita.
+    """
+    argv_list = list(sys.argv if argv is None else argv)
+    if visible_requested(visible, argv_list):
+        # Propaga a escolha deliberada aos filhos (workers de teste inclusos):
+        # sem isto, um worker nascido visivel tentaria se esconder sozinho.
+        os.environ[VISIBLE_ENV] = "1"
+        return None
+    if os.name != "nt":
+        return None
+    name = current_desktop_name()
+    if name and name.casefold() == desktop_name.casefold():
+        return None
+    if name and name.casefold() != "default":
+        return None
+    if os.environ.get(REEXEC_ENV):
+        raise RuntimeError(
+            "desktop oculto recusado: o reexec ja foi tentado, mas o processo "
+            f"continua no desktop {name!r}. Recusando executar em area visivel; "
+            "verifique se outro processo ja detem o desktop SigGates."
+        )
+    command = _replay_command(argv_list)
+    return run_in_hidden_desktop(
+        command,
+        cwd=os.getcwd(),
+        desktop_name=desktop_name,
+        capture_output=capture_output,
+    )
+
+
 def maybe_reexec_in_hidden_desktop(
     argv: Sequence[str] | None = None,
     *,
     visible: bool = False,
     desktop_name: str = DEFAULT_DESKTOP_NAME,
 ) -> int | None:
-    """Relanca o script atual no desktop oculto quando aplicavel.
+    """Codigo de saida do filho relancado, ou None se nada foi relancado."""
+    completed = reexec_in_hidden_desktop(
+        argv, visible=visible, desktop_name=desktop_name, capture_output=False)
+    return completed.returncode if completed is not None else None
 
-    Retorna o codigo de saida do processo filho se relancou, ou None quando a
-    execucao deve continuar no processo atual (ja oculto, `--visible`, ou nao-Windows).
-    """
-    if visible or os.name != "nt" or is_in_hidden_desktop():
-        return None
-    command = [sys.executable, *(sys.argv if argv is None else argv)]
-    completed = run_in_hidden_desktop(
-        command,
-        cwd=os.getcwd(),
-        desktop_name=desktop_name,
-        capture_output=False,
+
+def _is_pytest_main(argv0: str | None = None) -> bool:
+    main_file = getattr(sys.modules.get("__main__"), "__file__", "") or ""
+    text = f"{main_file} {argv0 or ''}".replace("\\", "/").lower()
+    parts = {part for part in text.replace(" ", "/").split("/") if part}
+    return (
+        "pytest/__main__" in text
+        or "-m pytest" in text
+        or any(p in {"pytest", "pytest.exe", "py.test", "py.test.exe"}
+               or p.startswith("pytest-") for p in parts)
     )
-    return completed.returncode
+
+
+def ensure_hidden_desktop_for_tests(argv: Sequence[str] | None = None) -> int | None:
+    """Guarda dos pontos de entrada de teste (unittest/pytest/discovery).
+
+    So atua quando este processo e de fato um runner de testes
+    (`looks_like_test_runner`) ou quando `SIG_TESTS_HIDDEN_DESKTOP=1` forca a
+    protecao num runner customizado. Num import comum devolve None sem tocar
+    em nada -- e essa a garantia que impede reexecucao ao importar `tests/`.
+    Retorna o codigo do filho quando relanca; quem chama deve sair com ele.
+    """
+    argv_list = list(sys.argv if argv is None else argv)
+    if visible_requested(False, argv_list):
+        os.environ[VISIBLE_ENV] = "1"
+        return None
+    forced = os.environ.get(FORCE_HIDDEN_ENV) == "1"
+    if not forced and not looks_like_test_runner(argv0=argv_list[0] if argv_list else None):
+        return None
+    if not forced and _is_pytest_main(argv_list[0] if argv_list else None):
+        # Sob pytest quem relanca e o `tests/conftest.py:pytest_configure`,
+        # com captura explicita da saida do filho. Relancar aqui (na
+        # importacao do pacote, durante o carregamento dos conftest) herdaria
+        # o stdout ja capturado pelo pytest e perderia o relatorio.
+        return None
+    return maybe_reexec_in_hidden_desktop(argv_list, visible=False)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Executa comando em desktop Windows oculto.")
     parser.add_argument("--desktop", default=DEFAULT_DESKTOP_NAME)
+    parser.add_argument("--visible", action="store_true",
+                        help="deliberado: executar na area de trabalho visivel (debug)")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     cmd = list(args.command)
@@ -362,7 +527,15 @@ def main() -> int:
         cmd = cmd[1:]
     if not cmd:
         parser.error("informe o comando apos --")
-    completed = run_in_hidden_desktop(cmd, desktop_name=args.desktop, capture_output=False)
+    if args.visible:
+        env = dict(os.environ)
+        env[VISIBLE_ENV] = "1"
+        return subprocess.run(cmd, env=env, check=False).returncode
+    try:
+        completed = run_in_hidden_desktop(cmd, desktop_name=args.desktop, capture_output=False)
+    except Exception as exc:  # falha fechada: nunca roda visivel por engano
+        print(f"FAIL: desktop oculto indisponivel ({exc}); comando nao executado.", file=sys.stderr)
+        return 2
     return completed.returncode
 
 

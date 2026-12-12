@@ -18,7 +18,6 @@ from app_env import settings_path
 from domain_models import Cancelled
 from grok_stt_client import _retry_after_seconds
 
-MINUTE_LIMIT = 10
 DAILY_LIMIT = 100
 PACE_SECONDS = 7.5  # 8/minuto, inclusive retentativas; sem rajada inicial.
 MAX_ATTEMPTS = 5

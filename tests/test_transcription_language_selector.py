@@ -255,7 +255,12 @@ class LoteMultiModeloTest(unittest.TestCase):
 
     def test_provedores_do_lote_sem_repeticao(self):
         nomes = ["servidor", GROK_API_NAME, "taguai-speech", DEEPGRAM_API_NAME, GROK_API_NAME]
-        self.assertEqual(["grok", "deepgram"], transcription_providers_for_servers(nomes))
+        # O /health de outra janela pode atualizar o motor durante a suíte.
+        from unittest.mock import patch
+        for engine, expected in (("granite", ["grok", "deepgram"]),
+                                 ("nemotron", ["nemotron", "grok", "deepgram"])):
+            with self.subTest(engine=engine), patch("providers.local_stt_engine", return_value=engine):
+                self.assertEqual(expected, transcription_providers_for_servers(nomes))
 
     def test_opcao_nao_contamina_as_preferencias_da_ocorrencia(self):
         original = _settings(grok_language_mode="pt", deepgram_language_mode="pt-BR")

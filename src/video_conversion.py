@@ -1644,16 +1644,6 @@ def format_duration_ms(ms: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
 
 
-def format_clock_ms(ms: int | None) -> str:
-    if ms is None or ms < 0:
-        return "duração desconhecida"
-    total_seconds = int(ms) // 1000
-    seconds = total_seconds % 60
-    minutes = (total_seconds // 60) % 60
-    hours = total_seconds // 3600
-    if hours > 0:
-        return f"{hours}:{minutes:02d}:{seconds:02d}"
-    return f"{minutes:02d}:{seconds:02d}"
 
 
 def format_hms_ms(ms: int | None) -> str:

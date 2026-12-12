@@ -83,20 +83,3 @@ def split_balanced(items, parts: int, *, weight):
         ramos[indice].append(item)
         cargas[indice] += weight(item)
     return [ramo for ramo in ramos if ramo]
-
-
-def wait_cancellable(condition, *, cancel_event, poll: float = POLL_INTERVAL, timeout: float | None = None) -> bool:
-    """Espera uma condição (callable) checar o cancelamento a cada `poll` s.
-
-    Devolve True quando a condição ficou verdadeira e False quando o tempo
-    acabou; levanta `Cancelled` se o cancelamento chegar antes.
-    """
-    limite = None if timeout is None else time.monotonic() + timeout
-    while True:
-        if cancel_event.is_set():
-            raise Cancelled()
-        if condition():
-            return True
-        if limite is not None and time.monotonic() >= limite:
-            return False
-        time.sleep(poll)

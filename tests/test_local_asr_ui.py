@@ -233,32 +233,21 @@ class SeletoresTest(BaseTkTest):
         return [w for w in descendants(win)
                 if isinstance(w, sig_app.ttk.Combobox) and w.cget("width") == 44]
 
-    def test_refinamento_visivel_so_com_streaming_local(self):
+    def test_apenas_rest_e_streaming_sem_seletor_de_refinamento(self):
         import local_asr_store
+        self.app.settings['grok_api_key'] = 'xai-' + 'x' * 80
         with patch.object(local_asr_store, "installed_model_ids",
                           return_value={"nemotron_560ms_int8",
                                         "qualcomm_parakeet_p"}):
             win = self.open_settings()
             try:
-                combos = self._combos44(win)
-                self.assertGreaterEqual(len(combos), 3)
-                _rest, streaming, refinamento = combos[0], combos[1], combos[2]
-                rotulo = next(w for w in descendants(win)
-                              if isinstance(w, sig_app.ttk.Label)
-                              and w.cget("text") == "Modelo de refinamento")
-                # Streaming remoto (padrão): refinamento oculto.
-                self.assertEqual(rotulo.winfo_manager(), "")
-                self.assertEqual(refinamento.winfo_manager(), "")
-                streaming.set("Local (Nemotron 560ms)")
-                self.root.update_idletasks()
-                self.assertEqual(rotulo.winfo_manager(), "grid")
-                self.assertEqual(refinamento.winfo_manager(), "grid")
-                remoto = next(v for v in streaming.cget("values")
-                              if not v.startswith("Local ("))
-                streaming.set(remoto)
-                self.root.update_idletasks()
-                self.assertEqual(rotulo.winfo_manager(), "")
-                self.assertEqual(refinamento.winfo_manager(), "")
+                rest, streaming = self._combos44(win)[:2]
+                for value in ('Local (Nemotron 560ms)', next(v for v in streaming.cget('values') if 'Grok' in v)):
+                    streaming.set(value)
+                    self.root.update_idletasks()
+                    self.assertEqual([w for w in self._combos44(win) if w.master is rest.master], [rest, streaming])
+                    self.assertFalse(any(isinstance(w, sig_app.ttk.Label) and w.cget('text') == 'Modelo de refinamento'
+                                         for w in descendants(win)))
             finally:
                 self.close_settings(win)
 
@@ -269,11 +258,11 @@ class SeletoresTest(BaseTkTest):
                           return_value={"nemotron_1120ms_int8"}):
             win = self.open_settings()
             try:
-                _rest, streaming, refinamento = self._combos44(win)[:3]
+                _rest, streaming = self._combos44(win)[:2]
                 self.assertEqual(streaming.get(), "Local (Nemotron 1120ms)")
                 self.assertNotIn("Local (Nemotron 560ms)",
                                  list(streaming.cget("values")))
-                for combo in (_rest, streaming, refinamento):
+                for combo in (_rest, streaming):
                     self.assertTrue(combo.cget("postcommand"),
                                     "seletor sem postcommand de atualização")
                 with patch.object(local_asr_store, "installed_model_ids",
@@ -305,7 +294,7 @@ class SeletoresTest(BaseTkTest):
                 patch.object(sig_app, "open_local_asr_dialog", fake_dialog):
             win = self.open_settings()
             try:
-                _rest, streaming, _ref = self._combos44(win)[:3]
+                _rest, streaming = self._combos44(win)[:2]
                 self.assertNotIn("Local (Nemotron 560ms)",
                                  list(streaming.cget("values")))
                 botoes = [w for w in descendants(win)
@@ -325,17 +314,15 @@ class SeletoresTest(BaseTkTest):
             finally:
                 self.close_settings(win)
 
-    def test_salvar_preserva_refinamento_indisponivel(self):
+    def test_salvar_descarta_preferencia_antiga_de_refinamento(self):
         import local_asr_store
         self.app.settings["transcription_refinement_server"] = "local_qualcomm_parakeet"
         self.app.settings["transcription_streaming_server"] = "local_nemotron_560ms"
         with patch.object(local_asr_store, "installed_model_ids",
                           return_value={"nemotron_560ms_int8"}):
             win = self.open_settings()
-            _rest, streaming, refinamento = self._combos44(win)[:3]
+            _rest, streaming = self._combos44(win)[:2]
             self.assertEqual(streaming.get(), "Local (Nemotron 560ms)")
-            self.assertEqual(refinamento.get(), "",
-                             "refinamento indisponível não deve virar outro modelo")
             salvar = next(w for w in descendants(win)
                           if isinstance(w, sig_app.ttk.Button)
                           and w.cget("text") == "Salvar"
@@ -344,29 +331,64 @@ class SeletoresTest(BaseTkTest):
                                   for s in w.master.winfo_children()))
             salvar.invoke()
             self.root.update_idletasks()
-            self.assertEqual(
-                sig_app.load_settings()["transcription_refinement_server"],
-                "local_qualcomm_parakeet")
+            self.assertNotIn('transcription_refinement_server', sig_app.load_settings())
+            self.assertEqual(self.app.settings['transcription_server'], 'servidor')
             self.assertEqual(self.app.settings["transcription_streaming_server"],
                              "local_nemotron_560ms")
 
 
-class RefinamentoNormalizeTest(BaseTkTest):
-    def test_normalize_preserva_refinamento_ausente(self):
+    def test_salvar_preserva_rest_e_streaming_locais_ausentes(self):
+        # 3.1: combo em branco p/ local desinstalado, mas SALVAR preserva o
+        # nome configurado (sem fallback silencioso p/ servidor de rede).
         import local_asr_store
-        from settings_store import normalize_settings
+        self.app.settings["transcription_server"] = "local_qualcomm_parakeet"
+        self.app.settings["transcription_streaming_server"] = "local_nemotron_560ms"
         with patch.object(local_asr_store, "installed_model_ids",
                           return_value=set()):
-            limpo = normalize_settings({
-                "transcription_server": "servidor",
-                "transcription_refinement_server": "local_qualcomm_parakeet",
-            })
-            self.assertEqual(limpo["transcription_refinement_server"],
+            win = self.open_settings()
+            rest, streaming = self._combos44(win)[:2]
+            self.assertEqual(rest.get(), "", "REST ausente fica em branco")
+            self.assertEqual(streaming.get(), "",
+                             "streaming ausente fica em branco")
+            salvar = next(w for w in descendants(win)
+                          if isinstance(w, sig_app.ttk.Button)
+                          and w.cget("text") == "Salvar"
+                          and any(isinstance(s, sig_app.ttk.Button)
+                                  and s.cget("text") == "Cancelar"
+                                  for s in w.master.winfo_children()))
+            salvar.invoke()
+            self.root.update_idletasks()
+            salvas = sig_app.load_settings()
+            self.assertEqual(salvas["transcription_server"],
                              "local_qualcomm_parakeet")
-            padrao = normalize_settings({"transcription_server": "servidor"})
-            self.assertEqual(padrao["transcription_refinement_server"],
-                             padrao["transcription_server"])
+            self.assertEqual(salvas["transcription_streaming_server"],
+                             "local_nemotron_560ms")
 
+
+class RefinamentoNormalizeTest(BaseTkTest):
+    def test_init_avisa_settings_corrompido_no_log(self):
+        # 3.4: warning do load aparece no log de atividade uma vez no boot.
+        from app_env import settings_path
+        caminho = settings_path()
+        caminho.write_text("{json truncado", encoding="utf-8")
+        root2 = tk.Tk()
+        try:
+            root2.withdraw()
+            app2 = sig_app.SigApp(root2)
+            texto = app2.activity_log.get("1.0", "end")
+            self.assertIn("preservado em", texto)
+            self.assertIsNone(app2._settings_load_warning)
+        finally:
+            try:
+                pendentes = list(root2.tk.call("after", "info"))
+            except Exception:
+                pendentes = []
+            for callback in pendentes:
+                try:
+                    root2.after_cancel(callback)
+                except Exception:
+                    pass
+            root2.destroy()
 
 class MultiModelosTest(BaseTkTest):
     def test_offline_primeiro_e_streaming_excluido(self):
@@ -425,10 +447,15 @@ class ModalTest(BaseTkTest):
                 self.assertEqual(str(widgets["download"].cget("text")), "Instalado")
                 self.assertEqual(str(widgets["download"].cget("state")), "disabled")
                 self.assertEqual(str(widgets["delete"].cget("state")), "normal")
-            dialogo.recommendation = {
-                "recommended_server_name": "local_nemotron_560ms",
-                "recommended_threads": 6, "needs_install": False}
-            dialogo._apply_recommendation()
+            model = "nemotron_560ms_int8"
+            with patch.object(local_asr_panel, 'installed_model_ids', return_value={model}):
+                dialogo._render_benchmark_result({
+                    'results': [{'model_id': model, 'threads': 6, 'speed_x': 2.0}],
+                    'recommendation': {'recommended_server_name': 'local_nemotron_560ms',
+                                       'recommended_model_id': model, 'recommended_threads': 6,
+                                       'needs_install': False},
+                }, None)
+                dialogo.apply_button.invoke()
             aplicar.assert_called_once_with("local_nemotron_560ms", 6)
         finally:
             dialogo.destroy()
@@ -550,7 +577,7 @@ class MicVermelhoLocalTest(BaseTkTest):
         cargas = [f for f in filas if f[0] == "live_payload"]
         self.assertTrue(cargas)
         self.assertEqual(cargas[-1][1], "texto final local")
-        self.assertIn(("live_state", "idle"), filas)
+        self.assertIn(("live_state", "idle", self.app.live_audio_session), filas)
         self.assertTrue(pcm.with_suffix(".wav").exists())
         self.assertFalse(pcm.exists(), "loop local deve gravar só o WAV integral")
 
@@ -767,40 +794,31 @@ class SeletoresCodigoTest(BaseTkTest):
                     for bloco in tentativas),
                 f"{nome} deve resetar {flag} em finally")
         texto = ast.unparse(abertos[0])
-        self.assertGreaterEqual(texto.count("postcommand"), 3,
-                                "REST, streaming e refinamento com postcommand")
+        for combo in ('rest_transcription_combo', 'streaming_transcription_combo'):
+            self.assertIn(f'{combo}.configure(postcommand=', texto)
         self.assertIn("<Destroy>", ast.unparse(funcoes["abrir_modelos_locais"]),
                       "fechar o modal de modelos deve atualizar os seletores")
 
-    def test_models_changed_poda_locais_desinstalados(self):
-        import local_asr_store
-        marca = "local_qualcomm_parakeet"
-        self.app.multi_transcription_model_vars = {
-            marca: tk.BooleanVar(master=self.root, value=True)}
-        self.app.settings["multi_transcription_models"] = [marca]
-        with patch.object(local_asr_store, "installed_model_ids",
-                          return_value=set()):
-            # Simula o que models_changed/save_and_close devem fazer:
-            # podar servidores locais não mais instalados.
-            from providers import LOCAL_ASR_ALL_NAMES, local_asr_model_id_for_server
-            podados = [n for n in list(self.app.settings.get("multi_transcription_models") or [])
-                       if n in LOCAL_ASR_ALL_NAMES
-                       and (local_asr_model_id_for_server(n) or "") not in local_asr_store.installed_model_ids()]
-            self.assertIn(marca, podados,
-                          "o teste exige poda de modelo local desinstalado")
-            fonte = self._fonte()
-            arvore = ast.parse(fonte)
-            abertos = [n for n in ast.walk(arvore)
-                       if isinstance(n, ast.FunctionDef) and n.name == "open_settings"]
-            funcoes = {n.name: n for n in ast.walk(abertos[0])
-                       if isinstance(n, ast.FunctionDef)}
-            for nome in ("models_changed", "save_and_close"):
-                self.assertIn(nome, funcoes, f"{nome} deveria existir")
-                corpo = ast.unparse(funcoes[nome])
-                self.assertIn("LOCAL_ASR_ALL_NAMES", corpo,
-                              f"{nome} deve podar modelos locais desinstalados")
-                self.assertIn("_refresh_files_grok_limit_warning", corpo,
-                              f"{nome} deve atualizar o contador Modelos: N")
+    def test_models_changed_preserva_locais_desinstalados(self):
+        # Contrato 3.1: local desinstalado NÃO é podado da seleção (nem dos
+        # combos, via holders rest/streaming_fallback) — o nome fica para a
+        # operação bloquear sem rede. Podar aqui trocaria p/ remoto no Salvar.
+        fonte = self._fonte()
+        arvore = ast.parse(fonte)
+        abertos = [n for n in ast.walk(arvore)
+                   if isinstance(n, ast.FunctionDef) and n.name == "open_settings"]
+        funcoes = {n.name: n for n in ast.walk(abertos[0])
+                   if isinstance(n, ast.FunctionDef)}
+        for nome in ("models_changed", "save_and_close"):
+            self.assertIn(nome, funcoes, f"{nome} deveria existir")
+            corpo = ast.unparse(funcoes[nome])
+            self.assertNotIn("LOCAL_ASR_ALL_NAMES", corpo,
+                             f"{nome} não deve podar locais desinstalados")
+            self.assertIn("_refresh_files_grok_limit_warning", corpo,
+                          f"{nome} deve atualizar o contador Modelos: N")
+        texto = ast.unparse(abertos[0])
+        self.assertIn("rest_fallback", texto)
+        self.assertIn("streaming_fallback", texto)
 
 
 class LoteUploaderLabelsTest(BaseTkTest):

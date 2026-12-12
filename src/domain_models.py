@@ -6,7 +6,7 @@ NAO confundir com 'modelos de IA' (esses ficam em text_models/settings_store).
 Sem Tkinter, sem rede, sem I/O."""
 
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 
 class Cancelled(Exception):

@@ -135,6 +135,22 @@ class BasePainelTest(unittest.TestCase):
 
 
 class ModalidadeTest(BasePainelTest):
+    def test_vars_tk_do_painel_tem_master_explicito(self):
+        fonte = (ROOT / "src" / "local_asr_panel.py").read_text(
+            encoding="utf-8")
+        arv = ast.parse(fonte)
+        tipos = {"StringVar", "BooleanVar", "IntVar", "DoubleVar"}
+        chamadas = []
+        for no in ast.walk(arv):
+            if (isinstance(no, ast.Call) and isinstance(no.func, ast.Attribute)
+                    and no.func.attr in tipos):
+                chamadas.append(no)
+        self.assertTrue(chamadas)
+        for chamada in chamadas:
+            self.assertTrue(
+                any(kw.arg == "master" for kw in chamada.keywords),
+                f"linha {chamada.lineno}: {chamada.func.attr} sem master=")
+
     def test_dialog_e_modal_grab_set(self):
         with patch.object(LocalAsrDialog, "grab_set") as grab:
             dlg = self.abrir()
@@ -471,6 +487,21 @@ class PostUiQueueTest(BasePainelTest):
         self.assertNotEqual(resultado["ident"], worker_ident["ident"])
         self.assertNotIn(worker_ident["ident"], after_idents)
 
+    def test_dreno_reagenda_apos_excecao_e_executa_callback_seguinte(self):
+        dlg = self.abrir()
+        executou = threading.Event()
+
+        def boom():
+            raise RuntimeError("boom-fn")
+
+        dlg._ui_queue.put(boom)
+        dlg._ui_queue.put(executou.set)
+        with self.assertRaises(RuntimeError):
+            dlg._drain_ui_queue()
+        self.assertIsNotNone(dlg._ui_timer)
+        self.assertTrue(self._bombear_ate(executou),
+                        "callback seguinte ao erro não executou no próximo dreno")
+
     def test_dreno_nao_engole_excecao_de_fn(self):
         dlg = self.abrir()
 
@@ -570,6 +601,104 @@ class ReopenJobGuardTest(BasePainelTest):
             w2 = dlg_b.cards["qualcomm_parakeet_p"]
             self.assertEqual(str(w2["download"].cget("text")), "Baixar")
 
+    def test_job_adotado_limpa_sozinho_quando_worker_termina(self):
+        entrou = threading.Event()
+        libera = threading.Event()
+
+        def download_lento(model_id, *, root_dir=None, cancel_event=None,
+                           progress_cb=None):
+            entrou.set()
+            libera.wait(timeout=15)
+            return None
+
+        dlg_a = self.abrir()
+        with patch.object(panel, "download_model",
+                          side_effect=download_lento):
+            dlg_a._toggle_download("qualcomm_parakeet_p")
+            self.assertTrue(entrou.wait(timeout=10))
+            with patch.object(panel.messagebox, "askyesno",
+                              return_value=True):
+                dlg_a._on_close()
+            dlg_b = self.abrir()
+            self.root.update()
+            w = dlg_b.cards["qualcomm_parakeet_p"]
+            self.assertEqual(str(w["download"].cget("text")),
+                             "Cancelar download")
+            # Drena o refresh do manifesto da abertura antes de liberar:
+            # o que vier depois só pode vir do dreno periódico.
+            limite = time.monotonic() + 0.5
+            while time.monotonic() < limite:
+                self.root.update()
+                time.sleep(0.01)
+            self.assertEqual(
+                str(dlg_b.cards["qualcomm_parakeet_p"]["download"].cget("text")),
+                "Cancelar download")
+            libera.set()
+            limite = time.monotonic() + 15
+            while time.monotonic() < limite:
+                self.root.update()
+                w = dlg_b.cards["qualcomm_parakeet_p"]
+                if str(w["download"].cget("text")) == "Baixar":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(str(w["download"].cget("text")), "Baixar",
+                             "job adotado concluído não limpou a tela sozinho")
+            self.assertNotIn("qualcomm_parakeet_p", dlg_b._jobs)
+
+
+class ThreadStartFailureTest(BasePainelTest):
+    """Thread.start() falhando libera o registro e não trava o botão."""
+
+    def test_download_thread_start_falha_libera_job(self):
+        dlg = self.abrir()
+        with patch.object(panel, "download_model", return_value=None):
+            with patch.object(threading.Thread, "start",
+                              side_effect=RuntimeError("synthetic")):
+                with patch.object(panel.messagebox, "showerror") as erro:
+                    dlg._toggle_download("qualcomm_parakeet_p")
+        self.assertNotIn("qualcomm_parakeet_p", dlg._jobs)
+        self.assertIsNone(panel._active_job("qualcomm_parakeet_p"))
+        erro.assert_called_once()
+        w = dlg.cards["qualcomm_parakeet_p"]
+        self.assertEqual(str(w["download"].cget("text")), "Baixar")
+
+    def test_install_thread_start_falha_libera_job(self):
+        dlg = self.abrir()
+        with patch.object(panel, "install_model",
+                          return_value=self.root_dir):
+            with patch.object(threading.Thread, "start",
+                              side_effect=RuntimeError("synthetic")):
+                with patch.object(panel.messagebox, "showerror") as erro:
+                    dlg._start_install("qualcomm_parakeet_p")
+        self.assertNotIn("qualcomm_parakeet_p", dlg._jobs)
+        self.assertIsNone(panel._active_job("qualcomm_parakeet_p"))
+        erro.assert_called_once()
+
+    def test_delete_thread_start_falha_libera_job(self):
+        dlg = self.abrir(category="streaming")
+        with patch.object(panel.messagebox, "askyesno", return_value=True):
+            with patch.object(panel, "delete_model_files",
+                              return_value={"freed_bytes": 1}):
+                with patch.object(threading.Thread, "start",
+                                  side_effect=RuntimeError("synthetic")):
+                    with patch.object(panel.messagebox,
+                                      "showerror") as erro:
+                        dlg._confirm_delete("nemotron_560ms_int8")
+        self.assertNotIn("nemotron_560ms_int8", dlg._jobs)
+        self.assertIsNone(panel._active_job("nemotron_560ms_int8"))
+        erro.assert_called_once()
+
+    def test_benchmark_thread_start_falha_libera_registro(self):
+        dlg = self.abrir()
+        with patch.object(threading.Thread, "start",
+                          side_effect=RuntimeError("synthetic")):
+            dlg._start_benchmark()
+        self.assertIsNone(panel._active_benchmark(dlg._bench_key))
+        self.assertFalse(dlg._benchmark_running)
+        self.assertIsNone(dlg._benchmark_info)
+        self.assertEqual(str(dlg.benchmark_button.cget("state")), "normal")
+        self.assertIn("Falha", dlg.benchmark_var.get())
+
 
 class BenchmarkSharedTest(BasePainelTest):
     """Benchmark compartilhado por raiz: fechar/reabrir não duplica."""
@@ -646,6 +775,24 @@ class BenchmarkSharedTest(BasePainelTest):
         dlg._start_benchmark()
         self.assertIs(panel._active_benchmark("raiz-cat2"), info)
         self.assertFalse(dlg._benchmark_running)
+
+    def test_outra_categoria_ao_terminar_reabilita_botao_sozinho(self):
+        info = self._info_manual("offline")
+        self.assertTrue(panel._benchmark_claim("raiz-cat-fim", info))
+        dlg = self.abrir(category="streaming")
+        dlg._bench_key = "raiz-cat-fim"
+        dlg._sync_benchmark()
+        dlg.refresh()
+        self.assertEqual(str(dlg.benchmark_button.cget("state")),
+                         "disabled")
+        self._bombear(0.3)  # drena refresh da abertura; nada deve mudar ainda
+        self.assertEqual(str(dlg.benchmark_button.cget("state")),
+                         "disabled")
+        panel._benchmark_release("raiz-cat-fim", info)
+        info["done"].set()
+        ok = self._esperar(
+            lambda: str(dlg.benchmark_button.cget("state")) == "normal")
+        self.assertTrue(ok, "botão não reabilitou ao fim do outro benchmark")
 
     def _falsos_benchmark(self, chamadas, entrou, libera):
         def falso_audio(**kwargs):

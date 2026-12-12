@@ -619,14 +619,13 @@ def main() -> int:
         scripts_dir = str((ROOT / "scripts").resolve())
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
-        try:
-            from hidden_desktop import maybe_reexec_in_hidden_desktop
-        except ImportError:
-            maybe_reexec_in_hidden_desktop = None
-        if maybe_reexec_in_hidden_desktop is not None:
-            rc = maybe_reexec_in_hidden_desktop(visible=False)
-            if rc is not None:
-                return rc
+        # Sem fallback: se o isolamento nao puder ser importado/usado, a
+        # execucao e recusada em vez de lancar sig.exe na tela do usuario.
+        from hidden_desktop import maybe_reexec_in_hidden_desktop
+
+        rc = maybe_reexec_in_hidden_desktop(visible=False)
+        if rc is not None:
+            return rc
     try:
         for message in run(args.updater.resolve(), args.package_zip.resolve(), args.timeout):
             print(f"PASS: {message}")

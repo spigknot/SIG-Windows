@@ -902,6 +902,17 @@ def generate_diarias_requerimento_pdf(
     )
 
 
+def _next_available_docx_path(directory: Path, stem: str) -> Path:
+    """`stem.docx` na pasta, com sufixo `_2`, `_3`... no primeiro nome livre."""
+    directory = Path(directory)
+    candidate = directory / f"{stem}.docx"
+    suffix = 2
+    while candidate.exists():
+        candidate = directory / f"{stem}_{suffix}.docx"
+        suffix += 1
+    return candidate
+
+
 def next_available_diarias_requerimento_path(
     directory: Path, template_kind: str, data_ida: str
 ) -> Path:
@@ -910,13 +921,7 @@ def next_available_diarias_requerimento_path(
         raise ValueError(f"Tipo de requerimento inválido: {template_kind}")
     date_ida = datetime.strptime(str(data_ida).strip(), "%d/%m/%Y")
     stem = f"requerimento_{template_kind}_{date_ida.strftime('%d-%m-%Y')}"
-    directory = Path(directory)
-    candidate = directory / f"{stem}.docx"
-    suffix = 2
-    while candidate.exists():
-        candidate = directory / f"{stem}_{suffix}.docx"
-        suffix += 1
-    return candidate
+    return _next_available_docx_path(directory, stem)
 
 
 def prepare_declaracao_meios_proprios(
@@ -999,13 +1004,7 @@ def next_available_diarias_declaracao_path(directory: Path, data_ida: str) -> Pa
     """Monta o nome padrão e encontra o próximo sufixo livre na pasta."""
     date_ida = datetime.strptime(str(data_ida).strip(), "%d/%m/%Y")
     stem = f"declaracao_meios_proprios_{date_ida.strftime('%d-%m-%Y')}"
-    directory = Path(directory)
-    candidate = directory / f"{stem}.docx"
-    suffix = 2
-    while candidate.exists():
-        candidate = directory / f"{stem}_{suffix}.docx"
-        suffix += 1
-    return candidate
+    return _next_available_docx_path(directory, stem)
 
 
 def ensure_document_templates() -> dict[str, Path]:

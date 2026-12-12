@@ -491,18 +491,6 @@ def _model_requires_runtime(model_id: str, manifest: dict | None = None) -> bool
     return False
 
 
-def _clear_pending_runtime_gc(root_dir=None) -> None:
-    with _ops_lock(root_dir):
-        state_path = _state_path(root_dir)
-        if not state_path.is_file():
-            return
-        state = _read_state(root_dir)
-        if "pending_runtime_gc" not in state:
-            return
-        state.pop("pending_runtime_gc", None)
-        _atomic_json(state_path, state)
-
-
 def download_model(model_id, *, manifest=None, root_dir=None, cancel_event=None,
                   progress_cb=None, base_url=R2_ASR_MODELS_BASE_URL) -> Path:
     """Baixa modelo (e runtime, se exigido) para ``downloads/`` com retomada."""

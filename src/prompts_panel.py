@@ -16,14 +16,12 @@ from __future__ import annotations
 import threading
 import time
 import tkinter as tk
-from tkinter import END, BOTH, LEFT, RIGHT, X, Y, StringVar, Text, filedialog, messagebox, ttk
+from tkinter import END, BOTH, LEFT, RIGHT, X, StringVar, Text, filedialog, messagebox, ttk
 from pathlib import Path
 
-import prompt_store
 from prompt_store import (
     PROMPT_DEFAULT_ID,
     PROMPT_SLOTS,
-    ROOT_PROMPT_FILES,
     PromptEntry,
     PromptSlot,
     PromptStore,
@@ -378,23 +376,6 @@ class _PromptSection:
             + (f" {entry.slot.label} voltou a usar o Padrão." if era_ativo else "")
         )
 
-    def _importar(self) -> None:
-        entry = self._entry_atual()
-        caminho = filedialog.askopenfilename(
-            parent=self.parent.winfo_toplevel(),
-            title="Escolher prompt (.txt)",
-            filetypes=[("Prompt", "*.txt"), ("Todos", "*.*")],
-        )
-        if not caminho:
-            return
-        slot, erro = self.store.import_path(Path(caminho), entry.slot if entry else None)
-        if erro:
-            messagebox.showerror("sig", erro, parent=self.parent.winfo_toplevel())
-            self._status.set(erro.splitlines()[0])
-            return
-        self._recarregar()
-        self._avisa_consumidor()
-        self._status.set(f"Importado em {slot.label}.")
 
     def _baixar_prompts(self) -> None:
         """Baixa o padrao do R2 — so grava se o conteudo for diferente.

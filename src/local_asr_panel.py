@@ -254,7 +254,7 @@ class LocalAsrDialog(tk.Toplevel):
             perf, textvariable=self.benchmark_status_var,
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
-        self.benchmark_var = tk.StringVar(value="")
+        self.benchmark_var = tk.StringVar(master=self, value="")
         ttk.Label(
             perf, textvariable=self.benchmark_var, style="Muted.TLabel",
             wraplength=390, justify="left",
@@ -341,15 +341,15 @@ class LocalAsrDialog(tk.Toplevel):
             wraplength=440, justify="left",
         ).pack(anchor="w", pady=(2, 0))
 
-        badge_var = tk.StringVar(value="")
+        badge_var = tk.StringVar(master=self, value="")
         ttk.Label(card, textvariable=badge_var, style="Settings.TLabel").pack(
             anchor="w", pady=(6, 0)
         )
-        progress_var = tk.DoubleVar(value=0.0)
+        progress_var = tk.DoubleVar(master=self, value=0.0)
         progress = ttk.Progressbar(
             card, variable=progress_var, maximum=100.0, length=420
         )
-        progress_label = tk.StringVar(value="")
+        progress_label = tk.StringVar(master=self, value="")
         ttk.Label(
             card, textvariable=progress_label, style="Muted.TLabel",
             wraplength=440, justify="left",
@@ -406,8 +406,26 @@ class LocalAsrDialog(tk.Toplevel):
                 pass
             self._post_ui(lambda: self.refresh())
 
-        threading.Thread(
-            target=worker, daemon=True, name="asr-manifest-refresh").start()
+        try:
+            threading.Thread(
+                target=worker, daemon=True,
+                name="asr-manifest-refresh").start()
+        except Exception:
+            pass
+
+    def _start_worker(self, worker, on_failure, *, name=None):
+        """Inicia ``worker``; se o start falhar, roda ``on_failure`` na UI.
+
+        Sem isto, uma falha de ``Thread.start()`` deixava o registro global
+        do job/benchmark preso (o ``finally`` que libera fica dentro do
+        worker que nunca rodou) e o botão travava no estado anterior.
+        """
+        try:
+            threading.Thread(target=worker, daemon=True, name=name).start()
+        except Exception as exc:  # noqa: BLE001 — cleanup é obrigatório
+            on_failure(str(exc))
+            return False
+        return True
 
     def _start_ui_drain(self):
         """Agenda o dreno periódico. Chamar somente na UI thread."""
@@ -419,8 +437,52 @@ class LocalAsrDialog(tk.Toplevel):
             self._ui_timer = None
 
     def _drain_ui_queue(self):
-        """Executa na UI thread os callbacks enfileirados pelos workers."""
+        """Executa na UI thread os callbacks enfileirados pelos workers.
+
+        A exceção de um callback propaga (handler do Tk), mas o próximo
+        dreno é sempre reagendado no ``finally``: uma falha não pode matar
+        as atualizações de todos os jobs/benchmarks seguintes.
+        """
         self._ui_timer = None
+        try:
+            if self._destroyed:
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            while True:
+                try:
+                    fn = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if self._destroyed:
+                    continue
+                try:
+                    if not self.winfo_exists():
+                        continue
+                except tk.TclError:
+                    continue
+                try:
+                    fn()
+                except tk.TclError:
+                    # Corrida de fechamento: só engole se o diálogo sumiu;
+                    # qualquer outro TclError propaga para o handler do Tk.
+                    try:
+                        sumiu = self._destroyed or not self.winfo_exists()
+                    except tk.TclError:
+                        sumiu = True
+                    if not sumiu:
+                        raise
+        finally:
+            if not self._destroyed:
+                try:
+                    if self.winfo_exists():
+                        self._ui_timer = self.after(
+                            _UI_DRAIN_MS, self._drain_ui_queue)
+                except tk.TclError:
+                    self._ui_timer = None
         if self._destroyed:
             return
         try:
@@ -428,44 +490,42 @@ class LocalAsrDialog(tk.Toplevel):
                 return
         except tk.TclError:
             return
-        while True:
-            try:
-                fn = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            if self._destroyed:
-                continue
-            try:
-                if not self.winfo_exists():
-                    continue
-            except tk.TclError:
-                continue
-            try:
-                fn()
-            except tk.TclError:
-                # Corrida de fechamento: só engole se o diálogo sumiu;
-                # qualquer outro TclError propaga para o handler do Tk.
-                try:
-                    sumiu = self._destroyed or not self.winfo_exists()
-                except tk.TclError:
-                    sumiu = True
-                if not sumiu:
-                    raise
-        if self._destroyed:
-            return
-        try:
-            self._ui_timer = self.after(_UI_DRAIN_MS, self._drain_ui_queue)
-        except tk.TclError:
-            self._ui_timer = None
+        mudaram_jobs = self._sync_jobs()
+        self._sync_benchmark()
         self._sync_benchmark_progress()
         self._maybe_finish_adopted_benchmark()
+        if mudaram_jobs:
+            self.refresh()
+        else:
+            self._sync_benchmark_button()
 
-    def _other_category_benchmark(self):
-        """Benchmark ativo nesta raiz, mas iniciado pela outra categoria."""
-        info = _active_benchmark(self._bench_key)
-        if info is not None and info.get("category") != self.category:
-            return info
-        return None
+    def _sync_benchmark_button(self):
+        """Estado do botão de benchmark conforme o registro global atual.
+
+        Chamado pelo refresh e pelo dreno periódico: quando um benchmark de
+        outra categoria termina, o botão volta a ficar disponível sozinho.
+        """
+        bloqueia = any(
+            job.get("kind") in ("install", "delete")
+            for job in self._jobs.values()
+        )
+        try:
+            if self._benchmark_running:
+                if self._benchmark_cancel.is_set():
+                    self.benchmark_button.configure(
+                        text="Cancelando teste...", state="disabled")
+                else:
+                    self.benchmark_button.configure(
+                        text="Cancelar teste", state="normal")
+            elif _active_benchmark(self._bench_key) is not None:
+                self.benchmark_button.configure(
+                    text="Testar desempenho deste PC", state="disabled")
+            else:
+                self.benchmark_button.configure(
+                    text="Testar desempenho deste PC",
+                    state="disabled" if bloqueia else "normal")
+        except tk.TclError:
+            pass
 
     def _sync_benchmark(self):
         """Adota benchmark global ativo da MESMA categoria nesta raiz."""
@@ -703,13 +763,20 @@ class LocalAsrDialog(tk.Toplevel):
             pass
 
     def _sync_jobs(self):
-        """Adota jobs globais ativos e limpa locais já finalizados."""
+        """Adota jobs globais ativos e limpa locais já finalizados.
+
+        Retorna True se a tela precisa repintar (job adotado novo ou job
+        concluído removido) — é o que permite ao job adotado de um diálogo
+        anterior limpar sozinho quando o worker termina.
+        """
+        mudaram = False
         with _ACTIVE_JOBS_LOCK:
             snapshot = dict(_ACTIVE_MODEL_JOBS)
         for mid in getattr(self, "model_ids", ()):
             job = snapshot.get(mid)
-            if job is not None:
+            if job is not None and self._jobs.get(mid) is not job:
                 self._jobs[mid] = job
+                mudaram = True
         for mid in list(self._jobs):
             local = self._jobs[mid]
             done = local.get("done")
@@ -718,6 +785,8 @@ class LocalAsrDialog(tk.Toplevel):
                     atual = _ACTIVE_MODEL_JOBS.get(mid)
                 if atual is not local:
                     self._jobs.pop(mid, None)
+                    mudaram = True
+        return mudaram
 
     def refresh(self):
         self._sync_jobs()
@@ -760,27 +829,7 @@ class LocalAsrDialog(tk.Toplevel):
                 widgets["delete"].configure(
                     state="normal" if status.get("partial_bytes") else "disabled"
                 )
-        bloqueia_benchmark = any(
-            job.get("kind") in ("install", "delete")
-            for job in self._jobs.values()
-        )
-        try:
-            if self._benchmark_running:
-                if self._benchmark_cancel.is_set():
-                    self.benchmark_button.configure(
-                        text="Cancelando teste...", state="disabled")
-                else:
-                    self.benchmark_button.configure(
-                        text="Cancelar teste", state="normal")
-            elif _active_benchmark(self._bench_key) is not None:
-                self.benchmark_button.configure(
-                    text="Testar desempenho deste PC", state="disabled")
-            else:
-                self.benchmark_button.configure(
-                    text="Testar desempenho deste PC",
-                    state="disabled" if bloqueia_benchmark else "normal")
-        except tk.TclError:
-            pass
+        self._sync_benchmark_button()
 
     def _set_progress(self, model_id, done, total, filename):
         def aplicar():
@@ -842,7 +891,12 @@ class LocalAsrDialog(tk.Toplevel):
             self._post_ui(
                 lambda _m=model_id, _e=erro: self._download_done(_m, _e))
 
-        threading.Thread(target=worker, daemon=True).start()
+        def _falha_start(erro):
+            _release_job(model_id, job)
+            done.set()
+            self._download_done(model_id, erro)
+
+        self._start_worker(worker, _falha_start)
 
     def _download_done(self, model_id, erro):
         if self._destroyed:
@@ -916,7 +970,12 @@ class LocalAsrDialog(tk.Toplevel):
             self._post_ui(
                 lambda _m=model_id, _e=erro: self._install_done(_m, _e))
 
-        threading.Thread(target=worker, daemon=True).start()
+        def _falha_start(erro):
+            _release_job(model_id, job)
+            done.set()
+            self._install_done(model_id, erro)
+
+        self._start_worker(worker, _falha_start)
 
     def _install_done(self, model_id, erro):
         if self._destroyed:
@@ -997,7 +1056,12 @@ class LocalAsrDialog(tk.Toplevel):
                 lambda _m=model_id, _e=erro, _r=resultado:
                 self._delete_done(_m, _e, _r))
 
-        threading.Thread(target=worker, daemon=True).start()
+        def _falha_start(erro):
+            _release_job(model_id, job)
+            done.set()
+            self._delete_done(model_id, erro)
+
+        self._start_worker(worker, _falha_start)
 
     def _delete_done(self, model_id, erro, resultado=None):
         if self._destroyed:
@@ -1167,7 +1231,15 @@ class LocalAsrDialog(tk.Toplevel):
                 done.set()
             self._post_ui(lambda: self._finish_benchmark(info))
 
-        threading.Thread(target=worker, daemon=True).start()
+        def _falha_start(erro):
+            info["erro"] = erro
+            info["elapsed_seconds"] = max(
+                0.0, time.monotonic() - float(info["started_at"]))
+            _benchmark_release(self._bench_key, info)
+            done.set()
+            self._finish_benchmark(info)
+
+        self._start_worker(worker, _falha_start)
 
     def _safe_benchmark_msg(self, mensagem):
         if self._destroyed:
@@ -1204,25 +1276,6 @@ class LocalAsrDialog(tk.Toplevel):
         self._sync_benchmark_progress()
         self._benchmark_info = None
         self._render_benchmark_result(info.get("resultado"), info.get("erro"))
-
-    def _benchmark_done(self, resultado, erro):
-        """Compat: renderiza conclusão direta (chamadas antigas)."""
-        if self._destroyed:
-            return
-        try:
-            if not self.winfo_exists():
-                return
-        except tk.TclError:
-            return
-        info = self._benchmark_info or {}
-        if info.get("elapsed_seconds") is not None:
-            self._benchmark_elapsed_seconds = float(
-                info.get("elapsed_seconds") or 0)
-        elif info.get("started_at") is not None:
-            self._benchmark_elapsed_seconds = max(
-                0.0, time.monotonic() - float(info["started_at"]))
-        self._benchmark_info = None
-        self._render_benchmark_result(resultado, erro)
 
     def _valid_result_items(self, results):
         """Só medições bem-formadas desta categoria entram na tabela."""

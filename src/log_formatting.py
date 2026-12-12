@@ -8,7 +8,7 @@ import os
 import re
 import shlex
 import subprocess
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from urllib.parse import urlencode
 
 

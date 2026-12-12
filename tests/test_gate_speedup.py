@@ -26,7 +26,138 @@ from updater_v2 import harness  # noqa: E402
 
 class HiddenDesktopTests(unittest.TestCase):
     def test_maybe_reexec_returns_none_when_visible(self):
-        self.assertIsNone(hidden_desktop.maybe_reexec_in_hidden_desktop(visible=True))
+        # patch.dict: a propagacao deliberada do visivel nao pode vazar
+        # SIG_TESTS_VISIBLE para os testes seguintes do mesmo processo.
+        with patch.dict(os.environ):
+            self.assertIsNone(hidden_desktop.maybe_reexec_in_hidden_desktop(visible=True))
+
+    def test_env_alone_nao_comprova_desktop_oculto(self):
+        # A variavel herdada/forjada nao basta: so o desktop real conta.
+        with patch.dict(os.environ, {hidden_desktop.HIDDEN_DESKTOP_ENV: "1"}), \
+             patch.object(hidden_desktop, "current_desktop_name", return_value="Default"):
+            self.assertFalse(hidden_desktop.is_in_hidden_desktop())
+            self.assertFalse(hidden_desktop.is_in_hidden_desktop(None))
+
+    def test_maybe_reexec_none_quando_desktop_real_e_sig_gates(self):
+        with patch.dict(os.environ), \
+             patch.object(hidden_desktop, "current_desktop_name", return_value="SigGates"), \
+             patch.object(hidden_desktop, "run_in_hidden_desktop",
+                          side_effect=AssertionError("nao deveria relancar")):
+            os.environ.pop(hidden_desktop.VISIBLE_ENV, None)
+            os.environ.pop(hidden_desktop.REEXEC_ENV, None)
+            self.assertIsNone(hidden_desktop.maybe_reexec_in_hidden_desktop())
+
+    def test_maybe_reexec_falha_fechada_apos_reexec_no_default(self):
+        with patch.dict(os.environ, {hidden_desktop.REEXEC_ENV: "SigGates"}), \
+             patch.object(hidden_desktop, "current_desktop_name", return_value="Default"), \
+             patch.object(hidden_desktop, "run_in_hidden_desktop") as run:
+            os.environ.pop(hidden_desktop.VISIBLE_ENV, None)
+            with self.assertRaises(RuntimeError):
+                hidden_desktop.maybe_reexec_in_hidden_desktop()
+            run.assert_not_called()
+
+    def test_maybe_reexec_relanca_do_desktop_padrao(self):
+        fake = subprocess.CompletedProcess(args=[], returncode=7, stdout=None, stderr=None)
+        with patch.dict(os.environ), \
+             patch.object(hidden_desktop, "current_desktop_name", return_value="Default"), \
+             patch.object(hidden_desktop, "run_in_hidden_desktop", return_value=fake) as run:
+            os.environ.pop(hidden_desktop.VISIBLE_ENV, None)
+            os.environ.pop(hidden_desktop.REEXEC_ENV, None)
+            self.assertEqual(hidden_desktop.maybe_reexec_in_hidden_desktop(), 7)
+            run.assert_called_once()
+
+    def test_maybe_reexec_replay_m_unittest_argv0_sujo_do_powershell(self):
+        # Sob PowerShell, `python -m unittest` chega com argv0 literal
+        # 'python.exe -m unittest': o replay precisa reconstruir `-m unittest`.
+        fake = subprocess.CompletedProcess(args=[], returncode=0, stdout=None, stderr=None)
+        with patch.dict(os.environ), \
+             patch.object(hidden_desktop, "current_desktop_name", return_value="Default"), \
+             patch.object(hidden_desktop, "run_in_hidden_desktop", return_value=fake) as run:
+            os.environ.pop(hidden_desktop.VISIBLE_ENV, None)
+            os.environ.pop(hidden_desktop.REEXEC_ENV, None)
+            rc = hidden_desktop.maybe_reexec_in_hidden_desktop(
+                ["python.exe -m unittest", "tests.test_x", "-v"])
+            self.assertEqual(rc, 0)
+            comando = run.call_args.args[0]
+            self.assertEqual(comando, [sys.executable, "-m", "unittest", "tests.test_x", "-v"])
+
+    def test_maybe_reexec_visivel_por_ambiente(self):
+        with patch.dict(os.environ, {hidden_desktop.VISIBLE_ENV: "1"}), \
+             patch.object(hidden_desktop, "run_in_hidden_desktop",
+                          side_effect=AssertionError("nao deveria relancar")):
+            self.assertIsNone(hidden_desktop.maybe_reexec_in_hidden_desktop())
+
+    def test_looks_like_test_runner(self):
+        casos = [
+            (r"C:\Python311\Lib\unittest\__main__.py", "unittest", True),
+            (r"C:\Python311\Lib\pytest\__main__.py", "pytest", True),
+            ("app.py", r"C:\venv\Scripts\pytest.exe", True),
+            (r"C:\Python311\Lib\multiprocessing\spawn.py", "spawn", False),
+            ("meu_script.py", "meu_script.py", False),
+        ]
+        for main_file, argv0, esperado in casos:
+            with self.subTest(main_file=main_file, argv0=argv0):
+                self.assertEqual(
+                    hidden_desktop.looks_like_test_runner(main_file, argv0), esperado)
+
+    def test_ensure_tests_sem_runner_nao_relanca(self):
+        with patch.dict(os.environ), \
+             patch.object(hidden_desktop, "looks_like_test_runner", return_value=False), \
+             patch.object(hidden_desktop, "maybe_reexec_in_hidden_desktop",
+                          side_effect=AssertionError("nao deveria relancar")):
+            os.environ.pop(hidden_desktop.VISIBLE_ENV, None)
+            os.environ.pop(hidden_desktop.FORCE_HIDDEN_ENV, None)
+            self.assertIsNone(hidden_desktop.ensure_hidden_desktop_for_tests())
+
+    def test_ensure_tests_com_runner_relanca(self):
+        with patch.dict(os.environ), \
+             patch.object(hidden_desktop, "looks_like_test_runner", return_value=True), \
+             patch.object(hidden_desktop, "_is_pytest_main", return_value=False), \
+             patch.object(hidden_desktop, "maybe_reexec_in_hidden_desktop", return_value=3):
+            os.environ.pop(hidden_desktop.VISIBLE_ENV, None)
+            os.environ.pop(hidden_desktop.FORCE_HIDDEN_ENV, None)
+            self.assertEqual(hidden_desktop.ensure_hidden_desktop_for_tests(), 3)
+
+    def test_ensure_tests_pytest_adia_para_o_conftest(self):
+        # Sob pytest, quem relanca e o pytest_configure do conftest (com
+        # captura da saida); o guarda de importacao nao relanca aqui.
+        with patch.dict(os.environ), \
+             patch.object(hidden_desktop, "looks_like_test_runner", return_value=True), \
+             patch.object(hidden_desktop, "_is_pytest_main", return_value=True), \
+             patch.object(hidden_desktop, "maybe_reexec_in_hidden_desktop",
+                          side_effect=AssertionError("nao deveria relancar")):
+            os.environ.pop(hidden_desktop.VISIBLE_ENV, None)
+            os.environ.pop(hidden_desktop.FORCE_HIDDEN_ENV, None)
+            self.assertIsNone(hidden_desktop.ensure_hidden_desktop_for_tests())
+
+    def test_conftest_pytest_registra_visible_e_sai_com_codigo_do_filho(self):
+        import importlib
+        import importlib.util
+        from types import SimpleNamespace
+
+        if importlib.util.find_spec("pytest") is None:
+            self.skipTest("pytest nao instalado")
+        conftest = importlib.import_module("tests.conftest")
+        registradas = []
+
+        class _Parser:
+            def addoption(self, *args, **kwargs):
+                registradas.append(args)
+
+        conftest.pytest_addoption(_Parser())
+        self.assertTrue(any("--visible" in args for args in registradas))
+
+        fake_config = SimpleNamespace(
+            option=SimpleNamespace(visible=False),
+            pluginmanager=SimpleNamespace(getplugin=lambda _name: None),
+        )
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=5, stdout="saida-do-filho", stderr="")
+        with patch.object(hidden_desktop, "reexec_in_hidden_desktop", return_value=completed), \
+             redirect_stdout(io.StringIO()):
+            with self.assertRaises(Exception) as ctx:
+                conftest.pytest_configure(fake_config)
+        self.assertEqual(getattr(ctx.exception, "returncode", None), 5)
 
     @unittest.skipUnless(os.name == "nt", "CreateDesktopW so existe no Windows")
     def test_run_in_hidden_desktop_uses_dedicated_desktop_and_env(self):

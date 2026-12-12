@@ -30,7 +30,6 @@ PROFILE_FIELDS = (
     ("ufesp_index", "Índice UFESP", "9"),
 )
 
-PROFILE_CLASSES = ("1", "2", "3", "Especial")
 _CLASS_PADRAO = {"1": "III", "2": "II", "3": "I", "Especial": "IV"}
 _NAME_PARTICLES = frozenset(
     {"de", "da", "do", "das", "dos", "e", "em", "del", "della", "di", "du", "van", "von"}

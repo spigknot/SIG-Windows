@@ -30,7 +30,6 @@ class LocalSessionTest(BaseTkTest):
         app = self.app
         pcm = Path(self.temp.name) / 'captura.pcm'
         app.live_full_pcm_path = pcm
-        app.live_was_local_nemotron = True
         app.live_state = 'listening'
         app.live_output_finished = False
         sd = make_sounddevice()
@@ -63,15 +62,83 @@ class LocalSessionTest(BaseTkTest):
                 self.assertEqual(audio.readframes(4096), bloco)
             self.assertTrue(app.live_refinement_available)
 
+    def test_websockets_gravam_um_so_wav_para_estrela(self):
+        app = self.app
+        bloco = b'\x05\x00' * 1024
+
+        class Mic:
+            def __init__(self, **kwargs):
+                self.callback = kwargs['callback']
+
+            def __enter__(self):
+                app.live_started_at = 1
+                self.callback(bloco, 1024, None, None)
+                app.live_state = 'paused'
+                self.callback(bytes(2048), 1024, None, None)
+                app.live_state = 'listening'
+                self.callback(bloco, 1024, None, None)
+                app.live_stop_event.set()
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        for provider in ('alibaba', 'metamuse', 'elevenlabs', 'assemblyai', 'deepgram', 'grok'):
+            with self.subTest(provider=provider), patch('sounddevice.RawInputStream', Mic), \
+                    patch.object(sig_app, 'create_transcription_uploader') as upload:
+                app._clear_live_integral_audio()
+                app.live_state = 'listening'
+                app.live_output_finished = False
+                app.live_stop_event.clear()
+                app.live_full_pcm_path = pcm = Path(self.temp.name) / (provider + '.pcm')
+                getattr(app, '_' + provider + '_live_capture_loop')({provider + '_api_key': 'test'})
+                app.live_committed_text = 'original'
+                app.live_timestamped_transcript_text = '00:00 original'
+                app._consolidate_live_text_now()
+                app._poll_ui_queue()
+                self.assertTrue(app.live_refinement_available)
+                self.assertEqual(app.live_refinement_wav, pcm.with_suffix('.wav'))
+                self.assertFalse(pcm.exists())
+                with wave.open(str(app.live_refinement_wav)) as wav:
+                    self.assertEqual(wav.readframes(9999), bloco * 2)
+                app.settings['transcription_server'] = 'local_parakeet_v3'
+                with patch.object(sig_app, 'read_rest_transcription_servers', return_value=[{'name': 'local_parakeet_v3'}]), \
+                        patch.object(sig_app, 'transcribe_local_offline_wav', return_value='refino') as refine, \
+                        patch.object(threading.Thread, 'start', lambda t: t.run()):
+                    app.refine_live_transcript()
+                    app._poll_ui_queue()
+                    self.assertEqual(refine.call_args.args[1], pcm.with_suffix('.wav'))
+                    self.assertEqual(app._live_text_value(), 'refino')
+                upload.assert_not_called()
+
+    def test_limpeza_protege_gravacao_branca_e_wav_da_estrela(self):
+        app = self.app
+        app.normal_recording = True
+        self.assertTrue(app._transcriptions_temp_busy())
+        app.normal_recording = False
+        source = self._prepare()
+        wav = source.parent / 'temp_live' / 'test.wav'
+        wav.parent.mkdir()
+        write_wav_1s(wav)
+        app.live_refinement_wav = wav
+        other = wav.with_suffix('.tmp')
+        other.touch()
+        panel = app.transcriptions_panel
+        panel._temp_dir = lambda: wav.parent
+        with patch.object(sig_app.messagebox, 'askyesno', return_value=True), patch.object(sig_app.messagebox, 'showinfo'):
+            panel.clear_temp()
+        self.assertTrue(wav.exists())
+        self.assertFalse(other.exists())
+
     def _prepare(self, name='local_parakeet_v3'):
         app = self.app
         wav = Path(self.temp.name) / 'audio.wav'
         write_wav_1s(wav)
         app.live_refinement_wav = wav
-        app.live_was_local_nemotron = True
         app.live_refinement_available = True
         app._set_live_timestamp_payload('original')
-        app.settings['transcription_refinement_server'] = name
+        app.settings['transcription_refinement_server'] = 'ignorar_preferencia_antiga'
+        app.settings['transcription_server'] = name
         app._set_live_state('idle')
         return wav
 
@@ -153,6 +220,8 @@ class LocalSessionTest(BaseTkTest):
         self.assertEqual(coords(), pos)
         star = app.live_refinement_button
         self.assertTrue(star.winfo_viewable())
+        color = sig_app.ttk.Style(star).lookup(star.cget('style'), 'foreground')
+        self.assertEqual(star.winfo_rgb(color), star.winfo_rgb('#F5C400'))
         self.assertGreaterEqual(star.winfo_rootx(), pos[0][0] + app.live_mic_canvas.winfo_width())
         self.assertGreaterEqual(star.winfo_rooty(), pos[1][1] + app.live_timer_label.winfo_height())
         self.assertLessEqual(star.winfo_y() + star.winfo_height(), star.master.winfo_height())

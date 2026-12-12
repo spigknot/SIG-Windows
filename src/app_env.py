@@ -9,7 +9,7 @@ o mesmo src/ de sig_app.py)."""
 import os
 import socket
 import sys
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 
 APP_NAME = "sig"

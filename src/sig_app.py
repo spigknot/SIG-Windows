@@ -412,6 +412,7 @@ from settings_store import (  # noqa: F401
     clamp_int,
     normalize_settings,
     load_settings,
+    load_settings_with_warning,
     save_settings,
 )
 
@@ -489,7 +490,6 @@ from providers import (  # noqa: F401
     is_local_asr_offline_server,
     is_local_asr_streaming_server,
     local_asr_model_id_for_server,
-    LOCAL_ASR_ALL_NAMES,
     LOCAL_ASR_OFFLINE_NAMES,
     LOCAL_ASR_STREAMING_NAMES,
     LOCAL_ASR_LABELS,
@@ -545,7 +545,6 @@ from local_asr_store import (  # noqa: F401
     ensure_benchmark_audio,
     get_model_status,
     install_model,
-    installed_model_ids,
     is_model_installed,
 )
 from local_asr_engine import (  # noqa: F401
@@ -1126,7 +1125,8 @@ class SigApp:
         self.root.minsize(1220, 820)
         if os.name == "nt":
             self.root.state("zoomed")
-        self.settings = load_settings()
+        self.settings, _settings_warning = load_settings_with_warning()
+        self._settings_load_warning = _settings_warning
         self._reset_keywords_off_on_start()
         try:
             self.document_templates = ensure_document_templates()
@@ -1213,9 +1213,10 @@ class SigApp:
         self.alibaba_ws_intentional_close = False
         self.alibaba_ws_task_id = ""
         self.live_audio_session = object()
+        self.live_streaming_wav = False
+        self.live_wav_ready = threading.Event()
         self.live_refinement_wav: Path | None = None
         self.live_refined_text = ""
-        self.live_was_local_nemotron = False
         self.live_refinement_available = False
         self.live_refinement_cancel = threading.Event()
         self.live_capture_finish_waiting = False
@@ -1256,6 +1257,10 @@ class SigApp:
         self.live_secondary_committed_text = ""
         self.live_secondary_draft_text = ""
         self.live_secondary_generation = 0
+        # Token da sessão do modelo 2: callbacks atrasados de uma gravação
+        # cancelada/substituída são descartados sem tocar na sessão nova.
+        self.live_secondary_session = object()
+        self.live_secondary_finish_deadline: float | None = None
         self.last_live_transcript_text_2 = ""
         self.live_finish_waiting = False
         self.normal_recording = False
@@ -1509,6 +1514,10 @@ class SigApp:
         self.document_view_icon = self._make_document_action_icon("preview")
         self._build_menu()
         self._build_ui()
+        if self._settings_load_warning:
+            self._append_activity_log(
+                self._settings_load_warning["message"], "warning")
+            self._settings_load_warning = None
         # Área dos prompts do usuário (%APPDATA%\sig\Prompts). Criada antes de
         # qualquer requisição para que `ensure_layout` semeie o padrão e a aba
         # Prompts já abra com a lista completa. `_reload_prompts` vem logo
@@ -3288,8 +3297,9 @@ class SigApp:
             live_top, textvariable=self.live_timer_var, style="Muted.TLabel"
         )
         self.live_timer_label.pack(side=LEFT)
+        ttk.Style(live_top).configure("Refinement.TButton", foreground="#F5C400")
         self.live_refinement_button = ttk.Button(
-            live_top, text="★", width=3, command=self.refine_live_transcript,
+            live_top, text="★", width=3, style="Refinement.TButton", command=self.refine_live_transcript,
         )
         create_tooltip(self.live_refinement_button, "Refinar transcrição com o áudio integral")
 
@@ -4217,6 +4227,7 @@ class SigApp:
             temp_parent=self.files_temp_frame,
             temp_dir=lambda: app_base_dir() / "temp",
             is_busy=self._transcriptions_temp_busy,
+            keep_temp=lambda: {self.live_refinement_wav} if self.live_refinement_wav else set(),
             on_temp_cleared=self._on_transcriptions_temp_cleared,
             log=lambda message: self._append_activity_log(message, "activity_step_done"),
         )
@@ -4229,6 +4240,7 @@ class SigApp:
         """Apagar temporários só com o app ocioso (nada lendo/gravando em temp/)."""
         return bool(
             self.running
+            or getattr(self, "normal_recording", False)
             or getattr(self, "live_state", "idle") != "idle"
             or getattr(self, "assistant_busy", False)
             or (getattr(self, "ffmpeg_tools", None) and self.ffmpeg_tools.running)
@@ -4982,9 +4994,6 @@ class SigApp:
             for item in self.qualification_other_ids_var.get().split(",")
             if item.strip()
         ]
-
-    def _show_qualification_other_help(self) -> None:
-        show_info_popup(self.qualification_other_help_button, "Outros dados", self._qualification_other_help_text)
 
     @staticmethod
     def _qualification_other_help_text() -> str:
@@ -8260,9 +8269,9 @@ class SigApp:
 
     def _invalidate_local_session(self):
         self.live_audio_session = object()
+        self.live_wav_ready.set()
         self.live_refinement_cancel.set()
         self.live_refinement_available = False
-        self.live_was_local_nemotron = False
         self.live_refined_text = ""
         wav, self.live_refinement_wav = self.live_refinement_wav, None
         if wav is not None:
@@ -9293,8 +9302,10 @@ try {
             return
         if self._live_editor_value("transcript") and not messagebox.askyesno("sig", "Deseja sobrescrever o texto atual?"):
             return
-        if self.live_was_local_nemotron:
-            self.live_plain_transcript_text = self.last_live_transcript_text
+        if self.live_refinement_available and self.live_refined_text:
+            self.live_plain_transcript_text = self.live_original_plain_text
+            self.live_timestamps_var.set(self.live_original_show_timestamps)
+            self.live_refined_text = ""
         self._replace_live_text(self.last_live_transcript_text)
         self.status_var.set("Última transcrição recuperada.")
 
@@ -9317,14 +9328,14 @@ try {
             self._invalidate_local_session()
             self.status_var.set("Áudio integral indisponível para refinamento.")
             return
-        name = self.settings.get("transcription_refinement_server")
+        name = self.settings.get("transcription_server")
         if not name or not any(server["name"] == name for server in read_rest_transcription_servers()):
-            self.status_var.set("Modelo de refinamento indisponível. Selecione outro em Configurações → Modelos.")
+            self.status_var.set("Modelo REST / offline indisponível. Selecione outro em Configurações → Modelos.")
             return
         settings = settings_for_transcription_server(self.settings, name)
         label = transcription_server_label(selected_transcription_server(settings))
         if not is_local_asr_offline_server(name) and not messagebox.askyesno(
-            "Modelo de refinamento", f"Enviar o áudio integral a {label} para refinar a transcrição?",
+            "Refinar transcrição", f"Enviar o áudio integral a {label} para refinar a transcrição?",
             parent=self.root,
         ):
             return
@@ -9333,8 +9344,12 @@ try {
         cancel = self.live_refinement_cancel = threading.Event()
         self._set_live_state("finalizing")
         self._set_activity_status(f"Refinamento: processando áudio integral com {label}…")
-        threading.Thread(target=self._refine_live_worker,
-                         args=(wav, settings, label, cancel), daemon=True).start()
+        try:
+            threading.Thread(target=self._refine_live_worker,
+                             args=(wav, settings, label, cancel), daemon=True).start()
+        except RuntimeError as exc:
+            self._set_live_state("idle")
+            self.status_var.set(f"Não foi possível iniciar o refinamento: {exc}")
 
     def _refine_live_worker(self, wav, settings, label, cancel):
         text = ""
@@ -9454,10 +9469,6 @@ try {
     def _make_help_marker(self, parent, title, message):
         return create_info_marker(parent, title, message)
 
-    def _open_keywords_help(self, parent=None):
-        marker = parent if hasattr(parent, "winfo_rootx") else self.files_keywords_help
-        show_info_popup(marker, "Keywords", self._keywords_help_text)
-
     def _live_diarization_help_text(self):
         message = "A diarização tenta identificar interlocutores diferentes. O Grok rotula as falas como Interlocutor 1, Interlocutor 2 e assim por diante."
         if self._current_stt_provider() == "alibaba":
@@ -9465,9 +9476,6 @@ try {
         elif self._current_stt_provider() == "gemini":
             message += "\n\nGemini oferece diarização no REST. O WebSocket Live não oferece diarização."
         return message
-
-    def show_live_diarization_help(self):
-        show_info_popup(self.live_diarize_help, "Diarização", self._live_diarization_help_text)
 
     def _current_stt_provider(self) -> str | None:
         # A linha de controles da Ocorrência segue o seletor Streaming/WebSocket
@@ -9722,9 +9730,7 @@ try {
             self.normal_record_stop_event.set()
             self.status_var.set("Enviando a gravação para transcrição...")
             return
-        if self.normal_recording:
-            self.normal_record_stop_event.set()
-        if self.running or self.live_state != "idle" or self.normal_recording or self.assistant_busy:
+        if self.running or self.live_state != "idle" or self.assistant_busy:
             messagebox.showinfo("sig", "Conclua a tarefa em andamento antes de gravar.")
             return
         try:
@@ -9801,7 +9807,13 @@ try {
         self._draw_live_pause_button()
         self.status_var.set("Gravando. Clique no botão verde para encerrar gravação")
         self.normal_record_thread = threading.Thread(target=self._normal_live_record_worker, daemon=True)
-        self.normal_record_thread.start()
+        try:
+            self.normal_record_thread.start()
+        except RuntimeError as exc:
+            self.normal_recording = False
+            self._draw_normal_live_mic_button()
+            self._draw_live_pause_button()
+            self.status_var.set(f"Não foi possível iniciar a gravação: {exc}")
 
     def _normal_live_record_worker(self):
         try:
@@ -9818,6 +9830,9 @@ try {
                 with sd.RawInputStream(samplerate=LIVE_SAMPLE_RATE, channels=1, dtype="int16", callback=callback):
                     while not self.normal_record_stop_event.wait(.1):
                         pass
+            cancel = self.normal_record_cancel_event
+            if cancel.is_set():
+                return
             if not pcm_path.exists() or not pcm_path.stat().st_size:
                 self._queue("status", "Gravação vazia."); return
             wav_path = pcm_path.with_suffix(".wav")
@@ -9843,7 +9858,6 @@ try {
                 except Exception as exc:
                     self._queue("status", f"Erro na transcrição local: {exc}")
                 return
-            cancel = threading.Event()
             if getattr(self, "normal_record_metamuse", False):
                 record_settings = self.settings.copy()
                 if self.normal_record_diarize:
@@ -10078,8 +10092,7 @@ try {
         finally:
             self.normal_recording = False
             self.normal_record_paused = False
-            self.root.after(0, self._draw_normal_live_mic_button)
-            self.root.after(0, self._draw_live_pause_button)
+            self._queue("normal_record_done")
 
     def _set_live_state(self, state: str):
         self.live_state = state
@@ -10230,11 +10243,6 @@ try {
         return show_info_popup(self.files_gemini_limit_warning,
                                "Gemini — 10 por minuto / 100 por dia",
                                self._files_gemini_limit_information, refresh_ms=1000)
-
-    def _show_files_grok_limit_help(self, _event=None):
-        return show_info_popup(self.files_grok_limit_warning,
-                               "Grok STT — limite de requisições",
-                               self._files_grok_limit_help_text)
 
     def _populate_models_menu(self):
         """Popula o menu do Menubutton 'Modelos' (postcommand) com a
@@ -10563,7 +10571,8 @@ try {
             if self.live_timestamps_var.get()
             else self.live_plain_transcript_text
         )
-        self.last_live_transcript_text = displayed
+        if not self.live_refined_text:
+            self.last_live_transcript_text = displayed
         self._set_live_text(displayed)
 
     def _convert_only_changed(self):
@@ -10608,9 +10617,6 @@ try {
             "O VAD é aplicado após a conversão para WAV 16kHz mono 16-bit.\n"
             "Marque 'Apenas VAD' para converter, aplicar o filtro e não transcrever."
         )
-
-    def _show_vad_info(self):
-        show_info_popup(self._vad_tooltip_label, "Sobre VAD", self._vad_help_text)
 
     def _refresh_zip_controls(self):
         if hasattr(self, "concatenate_audio_var") and self.concatenate_audio_var.get():
@@ -11759,13 +11765,15 @@ try {
         streaming_transcription_server_var = StringVar(master=self.root)
         streaming_transcription_labels: dict[str, str] = {}
         refreshing_streaming_servers = False
-        refinement_var = StringVar(master=self.root)
-        # Nome configurado do refinamento quando ele está indisponível agora
-        # (fora da lista REST): o combo fica em branco, mas salvar preserva o
-        # nome em vez de trocar de modelo sem escolha do usuário.
-        refinement_fallback = {
+        # REST e streaming: nome local configurado ausente do
+        # catálogo (desinstalado) fica em branco no combo, mas SALVAR preserva
+        # o nome — nunca cai no primeiro item (remoto) sem escolha do usuário.
+        rest_fallback = {
+            "name": str(self.settings.get("transcription_server") or "").strip()
+        }
+        streaming_fallback = {
             "name": (
-                str(self.settings.get("transcription_refinement_server") or "").strip()
+                str(self.settings.get("transcription_streaming_server") or "").strip()
                 or str(self.settings.get("transcription_server") or "").strip()
             )
         }
@@ -11817,10 +11825,6 @@ try {
                 return
             refreshing_transcription_servers = True
             try:
-                previous_refinement = (
-                    transcription_labels.get(refinement_var.get())
-                    or refinement_fallback["name"]
-                )
                 servidores = filtrar_servidores_plausiveis(
                     read_rest_transcription_servers()
                 )
@@ -11829,20 +11833,17 @@ try {
                     for server in servidores
                 }
                 rest_transcription_combo.configure(values=list(transcription_labels))
-                refinement_combo.configure(values=list(transcription_labels))
-                refinement_name = (previous_refinement or self.settings.get("transcription_refinement_server")
-                                   or self.settings.get("transcription_server"))
-                if refinement_name:
-                    refinement_fallback["name"] = refinement_name
-                refinement_var.set(next(
-                    (label for label, name in transcription_labels.items() if name == refinement_name),
-                    "",
-                ))
-                target_name = preferred_name or self.settings.get("transcription_server")
+                previous_rest = (
+                    transcription_labels.get(transcription_server_var.get())
+                    or rest_fallback["name"]
+                )
+                target_name = preferred_name or previous_rest or self.settings.get("transcription_server")
+                if target_name:
+                    rest_fallback["name"] = target_name
                 selected_label = next(
                     (label for label, name in transcription_labels.items()
                      if name == target_name),
-                    next(iter(transcription_labels), ""),
+                    "",
                 )
                 transcription_server_var.set(selected_label)
             finally:
@@ -11864,15 +11865,23 @@ try {
                 streaming_transcription_combo.configure(
                     values=list(streaming_transcription_labels)
                 )
+                previous_streaming = (
+                    streaming_transcription_labels.get(
+                        streaming_transcription_server_var.get())
+                    or streaming_fallback["name"]
+                )
                 target_name = (
                     preferred_name
+                    or previous_streaming
                     or self.settings.get("transcription_streaming_server")
                     or self.settings.get("transcription_server")
                 )
+                if target_name:
+                    streaming_fallback["name"] = target_name
                 selected_label = next(
                     (label for label, name in streaming_transcription_labels.items()
                      if name == target_name),
-                    next(iter(streaming_transcription_labels), ""),
+                    "",
                 )
                 streaming_transcription_server_var.set(selected_label)
             finally:
@@ -11880,23 +11889,8 @@ try {
 
         def abrir_modelos_locais(category: str):
             def models_changed():
-                try:
-                    instalados = set(installed_model_ids())
-                except Exception:
-                    instalados = set()
-                for nome in list(self.multi_transcription_model_vars.keys()):
-                    if nome in LOCAL_ASR_ALL_NAMES and (
-                        local_asr_model_id_for_server(nome) or ""
-                    ) not in instalados:
-                        del self.multi_transcription_model_vars[nome]
-                atuais = list(self.settings.get("multi_transcription_models") or [])
-                self.settings["multi_transcription_models"] = [
-                    n for n in atuais
-                    if not (
-                        n in LOCAL_ASR_ALL_NAMES
-                        and (local_asr_model_id_for_server(n) or "") not in instalados
-                    )
-                ]
+                # Local desinstalado NÃO é podado da seleção: o nome fica
+                # preservado (normalize) e a operação bloqueia sem rede na UI.
                 self._refresh_files_grok_limit_warning()
                 refresh_transcription_servers(
                     transcription_labels.get(transcription_server_var.get())
@@ -12001,13 +11995,6 @@ try {
             "(núcleos físicos − 1).",
         )
 
-        refinement_label = ttk.Label(transcription_frame, text="Modelo de refinamento")
-        refinement_label.grid(row=6, column=0, sticky="w", padx=(0, 12), pady=5)
-        refinement_combo = ttk.Combobox(
-            transcription_frame, textvariable=refinement_var, state="readonly", width=44,
-        )
-        refinement_combo.grid(row=6, column=1, sticky="ew", pady=5)
-
         def refresh_thread_warning(variable, hint, warn):
             try:
                 valor = int(str(variable.get()).strip())
@@ -12028,9 +12015,14 @@ try {
                 hint.pack(side=tk.LEFT)
 
         def refresh_thread_visibility(*_args):
-            rest_name = transcription_labels.get(transcription_server_var.get(), "")
-            streaming_name = streaming_transcription_labels.get(
-                streaming_transcription_server_var.get(), ""
+            rest_name = (
+                transcription_labels.get(transcription_server_var.get(), "")
+                or rest_fallback["name"]
+            )
+            streaming_name = (
+                streaming_transcription_labels.get(
+                    streaming_transcription_server_var.get(), "")
+                or streaming_fallback["name"]
             )
             if rest_name in LOCAL_ASR_OFFLINE_NAMES:
                 offline_threads_frame.grid()
@@ -12038,12 +12030,8 @@ try {
                 offline_threads_frame.grid_remove()
             if streaming_name in LOCAL_ASR_STREAMING_NAMES:
                 streaming_threads_frame.grid()
-                refinement_label.grid()
-                refinement_combo.grid()
             else:
                 streaming_threads_frame.grid_remove()
-                refinement_label.grid_remove()
-                refinement_combo.grid_remove()
             refresh_thread_warning(
                 offline_threads_var, offline_hint, offline_warn
             )
@@ -12148,14 +12136,8 @@ try {
             )
             refresh_chunk_visibility()
 
-        def _postcommand_refinement():
-            refresh_transcription_servers(
-                transcription_labels.get(transcription_server_var.get())
-            )
-
         rest_transcription_combo.configure(postcommand=_postcommand_rest)
         streaming_transcription_combo.configure(postcommand=_postcommand_streaming)
-        refinement_combo.configure(postcommand=_postcommand_refinement)
 
         refresh_transcription_servers()
         refresh_streaming_transcription_servers()
@@ -12730,28 +12712,17 @@ try {
                 select_police_subtab("Diárias")
                 self.diarias_profiles_panel.save_profile()
                 return
-            try:
-                _instalados_save = set(installed_model_ids())
-            except Exception:
-                _instalados_save = set()
-            for _nome in list(self.multi_transcription_model_vars.keys()):
-                if _nome in LOCAL_ASR_ALL_NAMES and (
-                    local_asr_model_id_for_server(_nome) or ""
-                ) not in _instalados_save:
-                    del self.multi_transcription_model_vars[_nome]
-            _atuais_save = list(self.settings.get("multi_transcription_models") or [])
-            _podados_save = [
-                n for n in _atuais_save
-                if not (
-                    n in LOCAL_ASR_ALL_NAMES
-                    and (local_asr_model_id_for_server(n) or "") not in _instalados_save
-                )
-            ]
-            self.settings["multi_transcription_models"] = _podados_save
+            # Sem poda de local ausente: nome preservado (normalize) e bloqueio
+            # sem rede na operação; combo em branco salva pelo holder.
             self._refresh_files_grok_limit_warning()
-            selected_transcription = transcription_labels.get(transcription_server_var.get(), "")
-            selected_streaming = streaming_transcription_labels.get(
-                streaming_transcription_server_var.get(), ""
+            selected_transcription = (
+                transcription_labels.get(transcription_server_var.get(), "")
+                or rest_fallback["name"]
+            )
+            selected_streaming = (
+                streaming_transcription_labels.get(
+                    streaming_transcription_server_var.get(), "")
+                or streaming_fallback["name"]
             )
             selected_history = history_ui["labels"].get(history_model_var.get(), "")
             selected_statement = statement_ui["labels"].get(statement_model_var.get(), "")
@@ -12937,11 +12908,6 @@ try {
                     "grok_rest_requests": bool(grok_rest_var.get()),
                     "transcription_server": selected_transcription,
                     "transcription_streaming_server": selected_streaming,
-                    "transcription_refinement_server": (
-                        transcription_labels.get(refinement_var.get())
-                        or refinement_fallback["name"]
-                        or selected_transcription
-                    ),
                     "local_asr_offline_threads": local_offline_threads,
                     "local_asr_streaming_threads": local_streaming_threads,
                     "history_model": selected_history,
@@ -13409,8 +13375,8 @@ try {
         ) and not self.settings.get("alibaba_api_key"):
             messagebox.showerror("sig", "Insira a chave API do Alibaba Cloud nas configurações antes de iniciar.")
             return
-        self.live_stop_event.clear()
-        self.live_abort_event.clear()
+        self.live_stop_event = threading.Event()
+        self.live_abort_event = threading.Event()
         self.live_ws_finalize_pending = False
         self.live_ws_finalize_started = None
         self.live_uses_local_nemotron = is_local_asr_streaming_server(
@@ -13512,7 +13478,8 @@ try {
         temp_live.mkdir(parents=True, exist_ok=True)
         self._clear_live_integral_audio()
         self.live_full_pcm_path = temp_live / f"live_full_{time.time_ns()}.pcm"
-        self.live_was_local_nemotron = bool(self.live_uses_local_nemotron)
+        self.live_streaming_wav = streaming_websocket
+        self.live_wav_ready = threading.Event()
         self.live_capture_finish_waiting = False
         self.live_output_finished = False
         with self.live_lock:
@@ -13534,6 +13501,9 @@ try {
             self.live_secondary_committed_text = ""
             self.live_secondary_draft_text = ""
             self.live_secondary_generation = 0
+        # Sessão nova do modelo 2: invalida callbacks/waits da gravação anterior.
+        self.live_secondary_session = object()
+        self.live_secondary_finish_deadline = None
         self.last_live_transcript_text_2 = ""
         self.live_finish_waiting = False
         self._reset_live_waveform()
@@ -13566,7 +13536,7 @@ try {
         if secondary_settings is not None:
             self.live_secondary_thread = threading.Thread(
                 target=self._secondary_live_worker,
-                args=(secondary_settings,),
+                args=(secondary_settings, self.live_secondary_session),
                 daemon=True,
             )
             self.live_secondary_thread.start()
@@ -13820,6 +13790,7 @@ try {
             return
         self.live_stop_event.set()
         self.live_abort_event.set()
+        self.live_secondary_session = object()
         if self.gemini_streaming_client is not None:
             self.gemini_streaming_client.cancel()
         self.live_uses_gemini_websocket = False
@@ -14081,34 +14052,45 @@ try {
                     except OSError:
                         pass
                 if session is self.live_audio_session:
-                    self._queue("live_state", "idle")
+                    self._queue("live_state", "idle", session)
 
     def _queue_secondary_audio(self, chunk: bytes):
+        if self.live_abort_event.is_set():
+            return
         audio_queue = self.live_secondary_audio_queue
         if not self.live_secondary_active or audio_queue is None or self.live_state == "paused":
             return
         audio_queue.put(chunk)
 
-    def _secondary_live_worker(self, settings: dict):
+    def _secondary_live_worker(self, settings: dict, session=None):
         worker = threading.current_thread()
+        if session is None:
+            session = self.live_secondary_session
+        if session is not self.live_secondary_session:
+            return
         try:
             if selected_transcription_server(settings).get("is_gemini_api"):
-                self._secondary_gemini_live_worker(settings)
+                self._secondary_gemini_live_worker(settings, session)
             elif is_grok_transcription(settings) and not settings.get("grok_rest_requests", False):
-                self._secondary_grok_live_worker(settings)
+                self._secondary_grok_live_worker(settings, session)
             else:
-                self._secondary_http_live_worker(settings)
+                self._secondary_http_live_worker(settings, session)
         except Exception as exc:
-            if not self.live_abort_event.is_set() and self.live_secondary_thread is worker:
+            if (not self.live_abort_event.is_set()
+                    and self.live_secondary_thread is worker
+                    and session is self.live_secondary_session):
                 self._queue("status", f"Modelo de transcrição 2 falhou: {exc}")
         finally:
-            if self.live_secondary_thread is worker:
+            if (self.live_secondary_thread is worker
+                    and session is self.live_secondary_session):
                 self.live_secondary_done_event.set()
 
-    def _secondary_gemini_live_worker(self, settings: dict):
+    def _secondary_gemini_live_worker(self, settings: dict, session=None):
         audio = self.live_secondary_audio_queue
         if audio is None:
             return
+        if session is None:
+            session = self.live_secondary_session
         worker = threading.current_thread()
         abort_event, stop_event = self.live_abort_event, self.live_stop_event
         generation = self.live_secondary_generation
@@ -14117,7 +14099,8 @@ try {
         def receive(finals, draft):
             with self.live_secondary_lock:
                 if (abort_event.is_set() or generation != self.live_secondary_generation
-                        or self.live_secondary_thread is not worker):
+                        or self.live_secondary_thread is not worker
+                        or session is not self.live_secondary_session):
                     return
                 if finals:
                     self.live_secondary_committed_text = " ".join(
@@ -14126,14 +14109,15 @@ try {
                 self.live_secondary_draft_text = draft
                 display = "\n".join(part for part in (
                     self.live_secondary_committed_text.strip(), draft.strip()) if part)
-            self._queue("live_display_2", display)
+            self._queue("live_display_2", display, session)
 
         # O watchdog também fecha recv/connect quando o usuário cancela.
         finished = threading.Event()
 
         def watch_cancel():
             while not finished.wait(.1):
-                if abort_event.is_set() or self.live_secondary_thread is not worker:
+                if (abort_event.is_set() or self.live_secondary_thread is not worker
+                        or session is not self.live_secondary_session):
                     client.cancel()
                     return
 
@@ -14145,7 +14129,9 @@ try {
             finished.set()
             client.cancel()
 
-    def _secondary_grok_live_worker(self, settings: dict):
+    def _secondary_grok_live_worker(self, settings: dict, session=None):
+        if session is None:
+            session = self.live_secondary_session
         try:
             import websocket
         except Exception as exc:
@@ -14170,7 +14156,8 @@ try {
             elif event_type == "transcript.partial":
                 text = self._format_grok_diarized_transcript(event, str(event.get("text") or "").strip())
                 if text:
-                    self._update_secondary_transcript(text, bool(event.get("is_final")))
+                    self._update_secondary_transcript(
+                        text, bool(event.get("is_final")), session=session)
             elif event_type == "transcript.done":
                 text = self._format_grok_diarized_transcript(event, str(event.get("text") or "").strip())
                 final_text["value"] = text
@@ -14207,12 +14194,15 @@ try {
         ws_thread.start()
         deadline = time.monotonic() + 15
         while not ready.wait(0.1):
-            if failed.is_set() or self.live_abort_event.is_set() or time.monotonic() >= deadline:
+            if (failed.is_set() or self.live_abort_event.is_set()
+                    or session is not self.live_secondary_session
+                    or time.monotonic() >= deadline):
                 app.close()
                 raise RuntimeError("não foi possível conectar ao streaming do Grok")
 
         audio_queue = self.live_secondary_audio_queue
-        while not self.live_abort_event.is_set():
+        while (not self.live_abort_event.is_set()
+               and session is self.live_secondary_session):
             if self.live_stop_event.is_set() and (audio_queue is None or audio_queue.empty()):
                 break
             try:
@@ -14221,25 +14211,32 @@ try {
                 continue
             if chunk:
                 app.send(chunk, opcode=websocket.ABNF.OPCODE_BINARY)
-        if not self.live_abort_event.is_set():
+        if (not self.live_abort_event.is_set()
+                and session is self.live_secondary_session):
             app.send(json.dumps({"type": "audio.done"}))
             done.wait(20)
             if final_text["value"]:
-                self._set_secondary_definitive(final_text["value"])
+                self._set_secondary_definitive(final_text["value"], session=session)
         app.close()
 
-    def _secondary_http_live_worker(self, settings: dict):
+    def _secondary_http_live_worker(self, settings: dict, session=None):
         audio_queue = self.live_secondary_audio_queue
         if audio_queue is None:
             return
-        all_pcm = bytearray()
+        if session is None:
+            session = self.live_secondary_session
+        # O WebSocket primário já salva exatamente estes blocos, sem as pausas.
+        # Só o caminho legado por janelas REST precisa montar seu áudio aqui.
+        ready = self.live_wav_ready if self.live_streaming_wav else None
+        all_pcm = None if ready is not None else bytearray()
         window_pcm = bytearray()
         final_chunk_bytes = pcm_bytes_for_millis(LIVE_FINAL_CHUNK_MILLIS)
         window_index = 1
         last_sent_draft_ms = 0
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            while not self.live_abort_event.is_set():
+            while (not self.live_abort_event.is_set()
+                   and session is self.live_secondary_session):
                 if self.live_stop_event.is_set() and audio_queue.empty():
                     break
                 try:
@@ -14248,7 +14245,8 @@ try {
                     continue
                 if not chunk:
                     continue
-                all_pcm.extend(chunk)
+                if all_pcm is not None:
+                    all_pcm.extend(chunk)
                 window_pcm.extend(chunk)
                 while len(window_pcm) >= final_chunk_bytes:
                     final_pcm = bytes(window_pcm[:final_chunk_bytes])
@@ -14262,6 +14260,7 @@ try {
                         True,
                         generation,
                         window_index,
+                        session=session,
                     )
                     window_index += 1
                     last_sent_draft_ms = 0
@@ -14283,16 +14282,30 @@ try {
                         False,
                         generation,
                         window_index,
+                        session=session,
                     )
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
-        if not self.live_abort_event.is_set() and len(all_pcm) >= 1024:
-            self._transcribe_secondary_definitive(settings, bytes(all_pcm))
+        if session is not self.live_secondary_session or self.live_abort_event.is_set():
+            return
+        if ready is not None:
+            # O Stop pode chegar antes do último callback e do flush do cabeçalho.
+            if not ready.wait(45):
+                return
+            wav = self.live_refinement_wav
+            if (session is self.live_secondary_session and not self.live_abort_event.is_set()
+                    and wav and wav.is_file() and wav.stat().st_size >= 44 + 1024):
+                self._transcribe_secondary_definitive(settings, wav, session=session)
+        elif len(all_pcm) >= 1024:
+            self._transcribe_secondary_definitive(settings, bytes(all_pcm), session=session)
 
     def _send_secondary_http_snapshot(
-        self, settings: dict, pcm: bytes, is_final: bool, generation: int, window_index: int
+        self, settings: dict, pcm: bytes, is_final: bool, generation: int,
+        window_index: int, session=None,
     ):
         if len(pcm) < 1024 or self.live_abort_event.is_set():
+            return
+        if session is not None and session is not self.live_secondary_session:
             return
         with self.live_secondary_lock:
             if not is_final and generation != self.live_secondary_generation:
@@ -14321,23 +14334,31 @@ try {
                 if status != 200:
                     raise RuntimeError(f"HTTP {status}")
                 transcript = self._local_server_live_text(settings, raw_path, transcript)
-            self._update_secondary_transcript(transcript, is_final, generation)
+            self._update_secondary_transcript(
+                transcript, is_final, generation, session=session)
         except Cancelled:
             pass
         except Exception as exc:
-            if self.live_state in ("listening", "paused"):
+            if (self.live_state in ("listening", "paused")
+                    and (session is None
+                         or session is self.live_secondary_session)):
                 self._queue("status", f"Falha no modelo de transcrição 2: {exc}")
         finally:
             wav_path.unlink(missing_ok=True)
 
-    def _transcribe_secondary_definitive(self, settings: dict, pcm: bytes):
+    def _transcribe_secondary_definitive(self, settings: dict, audio: bytes | Path, session=None):
+        if session is not None and session is not self.live_secondary_session:
+            return
         temp_live = app_base_dir() / "temp" / "live"
         raw_dir = temp_live / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
-        wav_path = temp_live / f"live_secondary_definitive_{int(time.time() * 1000)}.wav"
-        raw_path = raw_dir / f"{wav_path.stem}.json"
+        own_copy = isinstance(audio, bytes)
+        stem = f"live_secondary_definitive_{time.time_ns()}"
+        wav_path = temp_live / f"{stem}.wav" if own_copy else audio
+        raw_path = raw_dir / f"{stem}.json"
         try:
-            write_wav_from_pcm_bytes(wav_path, pcm)
+            if own_copy:
+                write_wav_from_pcm_bytes(wav_path, audio)
             if is_metamuse_transcription(settings):
                 transcript = metamuse_rest_transcribe(
                     self.live_abort_event, settings, wav_path, raw_path
@@ -14362,19 +14383,24 @@ try {
                 if status != 200 or not transcript.strip():
                     raise RuntimeError(f"HTTP {status}" if status != 200 else "resposta vazia")
                 transcript = self._local_server_live_text(settings, raw_path, transcript)
-            self._set_secondary_definitive(transcript)
+            self._set_secondary_definitive(transcript, session=session)
         except Cancelled:
             pass
         except Exception as exc:
-            self._queue("status", f"Não consegui finalizar a transcrição do modelo 2: {exc}")
+            if session is None or session is self.live_secondary_session:
+                self._queue("status", f"Não consegui finalizar a transcrição do modelo 2: {exc}")
         finally:
-            wav_path.unlink(missing_ok=True)
+            if own_copy:
+                wav_path.unlink(missing_ok=True)
 
-    def _update_secondary_transcript(self, text: str, is_final: bool, generation: int | None = None):
+    def _update_secondary_transcript(self, text: str, is_final: bool,
+                                     generation: int | None = None, session=None):
         clean = (text or "").strip()
         if not clean:
             return
         with self.live_secondary_lock:
+            if session is not None and session is not self.live_secondary_session:
+                return
             if generation is not None and not is_final and generation != self.live_secondary_generation:
                 return
             if is_final:
@@ -14388,14 +14414,16 @@ try {
             committed = self.live_secondary_committed_text.strip()
             draft = self.live_secondary_draft_text.strip()
             display = f"{committed}\n{draft}" if committed and draft else committed or draft
-        self._queue("live_display_2", display)
+        self._queue("live_display_2", display, session)
 
-    def _set_secondary_definitive(self, text: str):
+    def _set_secondary_definitive(self, text: str, session=None):
         clean = (text or "").strip()
         with self.live_secondary_lock:
+            if session is not None and session is not self.live_secondary_session:
+                return
             self.live_secondary_committed_text = clean
             self.live_secondary_draft_text = ""
-        self._queue("live_display_2", clean)
+        self._queue("live_display_2", clean, session)
 
     def _consolidate_live_text_now(self):
         """Consolida o texto acumulado na hora (Parar imediato dos WS).
@@ -14413,7 +14441,7 @@ try {
             self._queue("status", "Transcrição ao vivo finalizada sem conteúdo.")
         self._queue("live_display", text)
         if timestamped:
-            self._queue("live_payload", text, timestamped, True)
+            self._queue("live_payload", text, timestamped, True, self.live_audio_session)
         self._finish_ws_finalize_step()
         self._finish_live_output()
 
@@ -14430,6 +14458,64 @@ try {
         self.live_uses_alibaba_websocket = False
         self._consolidate_live_text_now()
 
+    def _open_streaming_wav(self):
+        # Um único WAV para a estrela. O caminho .pcm é apenas a base do nome;
+        # o streaming WebSocket nunca cria uma segunda gravação integral.
+        path = self.live_full_pcm_path
+        if path is None:
+            raise RuntimeError("Caminho do áudio de streaming indisponível.")
+        path = path.with_suffix(".wav")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        writer = wave.open(str(path), "wb")
+        writer.setparams((LIVE_CHANNELS, LIVE_SAMPLE_WIDTH, LIVE_SAMPLE_RATE, 0, "NONE", "not compressed"))
+        return path, writer
+
+    def _close_streaming_wav(self, recording, session):
+        if recording is None:
+            return
+        path, writer = recording
+        try:
+            writer.close()  # completa o cabeçalho antes de publicar o caminho
+            if (session is self.live_audio_session and not self.live_abort_event.is_set()
+                    and path.stat().st_size > 44):
+                self.live_refinement_wav = path
+                return
+            path.unlink(missing_ok=True)
+        except (OSError, wave.Error) as exc:
+            self._queue("status", f"Falha ao finalizar áudio de refinamento: {exc}")
+        finally:
+            if session is self.live_audio_session:
+                self.live_wav_ready.set()
+
+    def _streaming_audio_callback(self, audio_queue, recording, session, remember=None, *, silence=False):
+        def capture(indata, *_args):
+            if (session is not self.live_audio_session or self.live_stop_event.is_set()
+                    or self.live_abort_event.is_set() or not self.live_started_at):
+                return
+            chunk = bytes(indata)
+            if self.live_state == "paused":
+                if silence:  # Alibaba e Muse: mantém o socket, mas não grava a pausa.
+                    try:
+                        audio_queue.put_nowait(bytes(len(chunk)))
+                    except queue.Full:
+                        pass
+                return
+            self._push_live_waveform_chunk(chunk)
+            self._queue_secondary_audio(chunk)
+            recording[1].writeframesraw(chunk)
+            if remember is not None:
+                remember(chunk)
+            try:
+                audio_queue.put_nowait(chunk)
+            except queue.Full:
+                try:
+                    audio_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                audio_queue.put_nowait(chunk)
+                self._queue("status", "Parte do áudio ao vivo foi descartada por atraso local.")
+        return capture
+
     def _gemini_live_capture_loop(self, settings: dict):
         """Capture PCM local; o protocolo WebSocket pertence a gemini_stt_client."""
         import sounddevice as sd
@@ -14441,9 +14527,9 @@ try {
 
         audio_queue = queue.Queue(maxsize=100)
         overflow = threading.Event()
-        pcm_lock = threading.Lock()
+        session = self.live_audio_session
         client = None
-        pcm_file = None
+        recording = None
         failed = ""
         # A geração protege callbacks tardios depois de cancelar/reiniciar.
         generation = self.live_draft_generation
@@ -14469,8 +14555,7 @@ try {
             else:
                 self._push_live_waveform_chunk(chunk)
                 self._queue_secondary_audio(chunk)
-                with pcm_lock:
-                    pcm_file.write(chunk)
+                recording[1].writeframesraw(chunk)
             try:
                 audio_queue.put_nowait(chunk)
             except queue.Full:
@@ -14486,10 +14571,7 @@ try {
                         format_raw_websocket_frame(setup))
             if stop_event.is_set() or abort_event.is_set() or self.live_thread is not worker_thread:
                 return
-            pcm_path = self.live_full_pcm_path
-            if not pcm_path:
-                raise RuntimeError("Não foi possível criar o arquivo de áudio do streaming.")
-            pcm_file = pcm_path.open("wb")
+            recording = self._open_streaming_wav()
             self.live_started_at = time.time()
             self._queue("status", "Ouvindo e transcrevendo com Gemini 3.5 Transcribe Live...")
             with sd.RawInputStream(samplerate=LIVE_SAMPLE_RATE, channels=1, dtype="int16",
@@ -14508,8 +14590,7 @@ try {
                 stop_event.set()
             if client is not None:
                 client.cancel()
-            if pcm_file is not None:
-                pcm_file.close()
+            self._close_streaming_wav(recording, session)
             if self.gemini_streaming_client is client:
                 self.gemini_streaming_client = None
             if not abort_event.is_set() and generation == self.live_draft_generation and self.live_thread is worker_thread:
@@ -14520,15 +14601,8 @@ try {
                     self.live_committed_text = text
                     self.live_draft_text = ""
                 self._queue("live_display", text)
-                if self.live_full_pcm_path and self.live_full_pcm_path.exists():
-                    pcm_path = self.live_full_pcm_path
-                    if pcm_path.stat().st_size:
-                        try:
-                            wav_path = pcm_path.with_suffix(".wav")
-                            write_wav_from_pcm_file(wav_path, pcm_path)
-                            self._queue("activity", f"Áudio Gemini salvo em: {wav_path}")
-                        except Exception:
-                            self._queue("status", "Não foi possível converter a gravação; o áudio PCM foi preservado.")
+                if self.live_refinement_wav:
+                    self._queue("activity", f"Áudio Gemini salvo em: {self.live_refinement_wav}")
                 self._finish_ws_finalize_step()
                 self._finish_live_output()
                 if failed:
@@ -14560,8 +14634,8 @@ try {
                 "activity_step_done",
             )
         audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=100)
-        full_pcm_lock = threading.Lock()
-        full_pcm = None
+        session = self.live_audio_session
+        recording = None
 
         def send_pcm(app, chunk: bytes) -> bool:
             try:
@@ -14728,41 +14802,11 @@ try {
             self._queue("status", "Reconectou ao Alibaba; o áudio do intervalo foi descartado.")
             return True
 
-        def audio_callback(indata, _frames, _time_info, _status):
-            if self.live_stop_event.is_set() or self.live_abort_event.is_set():
-                return
-            chunk = bytes(indata)
-            if not self.live_started_at:
-                # Ainda conectando: nada é gravado antes da conexão.
-                return
-            if self.live_state == "paused":
-                # Pausado: só silêncio para segurar a sessão; nada é registrado.
-                try:
-                    audio_queue.put_nowait(bytes(len(chunk)))
-                except queue.Full:
-                    pass
-                return
-            self._push_live_waveform_chunk(chunk)
-            self._queue_secondary_audio(chunk)
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.write(chunk)
-            try:
-                audio_queue.put_nowait(chunk)
-            except queue.Full:
-                try:
-                    audio_queue.get_nowait()
-                    audio_queue.put_nowait(chunk)
-                    self._queue("status", "Parte do áudio ao vivo foi descartada por atraso local.")
-                except queue.Empty:
-                    pass
-
         try:
-            pcm_path = self.live_full_pcm_path
-            if not pcm_path:
-                raise RuntimeError("não foi possível criar o áudio integral do streaming")
-            pcm_path.parent.mkdir(parents=True, exist_ok=True)
-            full_pcm = pcm_path.open("wb")
+            recording = self._open_streaming_wav()
+            audio_callback = self._streaming_audio_callback(
+                audio_queue, recording, session, silence=True
+            )
             with sd.RawInputStream(
                 samplerate=LIVE_SAMPLE_RATE,
                 channels=LIVE_CHANNELS,
@@ -14810,10 +14854,8 @@ try {
             if not self.live_stop_event.is_set() and not self.live_abort_event.is_set():
                 self._queue("live_error", f"Falhou: erro no microfone ao vivo: {exc}")
         finally:
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.close()
-                    full_pcm = None
+            # RawInputStream já encerrou os callbacks ao sair do contexto.
+            self._close_streaming_wav(recording, session)
 
     def _metamuse_live_capture_loop(self, settings: dict):
         try:
@@ -14833,8 +14875,8 @@ try {
         buffered_bytes = 0
         buffer_limit = pcm_bytes_for_millis(GROK_RECONNECT_BUFFER_MILLIS)
         buffer_lock = threading.Lock()
-        full_pcm_lock = threading.Lock()
-        full_pcm = None
+        session = self.live_audio_session
+        recording = None
         speaker_order: dict[str, int] = {}
         current_speaker: dict[str, str] = {"label": ""}
 
@@ -15030,44 +15072,11 @@ try {
             self._queue("status", "Reconectou ao Muse; o áudio do intervalo foi descartado.")
             return True
 
-        def audio_callback(indata, _frames, _time_info, _status):
-            if self.live_stop_event.is_set() or self.live_abort_event.is_set():
-                return
-            chunk = bytes(indata)
-            if not self.live_started_at:
-                # Ainda conectando: nada é gravado antes da conexão.
-                return
-            if self.live_state == "paused":
-                # Pausado: alimenta o socket só com silêncio para a sessão não
-                # cair por falta de ingresso; nada vai para a forma de onda,
-                # o áudio secundário ou o integral.
-                try:
-                    audio_queue.put_nowait(bytes(len(chunk)))
-                except queue.Full:
-                    pass
-                return
-            self._push_live_waveform_chunk(chunk)
-            self._queue_secondary_audio(chunk)
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.write(chunk)
-            remember(chunk)
-            try:
-                audio_queue.put_nowait(chunk)
-            except queue.Full:
-                try:
-                    audio_queue.get_nowait()
-                    audio_queue.put_nowait(chunk)
-                    self._queue("status", "Parte do áudio ao vivo foi descartada por atraso local.")
-                except queue.Empty:
-                    pass
-
         try:
-            pcm_path = self.live_full_pcm_path
-            if not pcm_path:
-                raise RuntimeError("não foi possível criar o áudio integral do streaming")
-            pcm_path.parent.mkdir(parents=True, exist_ok=True)
-            full_pcm = pcm_path.open("wb")
+            recording = self._open_streaming_wav()
+            audio_callback = self._streaming_audio_callback(
+                audio_queue, recording, session, remember, silence=True
+            )
             bytes_per_second = LIVE_SAMPLE_RATE * LIVE_SAMPLE_WIDTH * LIVE_CHANNELS
             pace_started = time.monotonic()
             paced_bytes = 0
@@ -15129,10 +15138,8 @@ try {
             if not self.live_stop_event.is_set() and not self.live_abort_event.is_set():
                 self._queue("live_error", f"Falhou: erro no microfone ao vivo: {exc}")
         finally:
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.close()
-                    full_pcm = None
+            # RawInputStream já encerrou os callbacks ao sair do contexto.
+            self._close_streaming_wav(recording, session)
 
     def _elevenlabs_live_capture_loop(self, settings: dict):
         try:
@@ -15152,8 +15159,8 @@ try {
         buffered_bytes = 0
         buffer_limit = pcm_bytes_for_millis(GROK_RECONNECT_BUFFER_MILLIS)
         buffer_lock = threading.Lock()
-        full_pcm_lock = threading.Lock()
-        full_pcm = None
+        session = self.live_audio_session
+        recording = None
 
         def remember(chunk: bytes) -> None:
             nonlocal buffered_bytes
@@ -15273,7 +15280,7 @@ try {
                 self._queue("status", "Transcrição ao vivo finalizada sem conteúdo.")
             self._queue("live_display", text)
             if timestamped:
-                self._queue("live_payload", text, timestamped, True)
+                self._queue("live_payload", text, timestamped, True, self.live_audio_session)
             self._finish_ws_finalize_step()
             self._finish_live_output()
 
@@ -15369,35 +15376,11 @@ try {
                 self._queue("status", "Reconectou, mas não foi possível reenviar parte do buffer de áudio.")
             return True
 
-        def audio_callback(indata, _frames, _time_info, _status):
-            if self.live_stop_event.is_set() or self.live_abort_event.is_set() or self.live_state == "paused":
-                return
-            if not self.live_started_at:
-                # Ainda conectando: nada é gravado antes da conexão.
-                return
-            chunk = bytes(indata)
-            self._push_live_waveform_chunk(chunk)
-            self._queue_secondary_audio(chunk)
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.write(chunk)
-            remember(chunk)
-            try:
-                audio_queue.put_nowait(chunk)
-            except queue.Full:
-                try:
-                    audio_queue.get_nowait()
-                    audio_queue.put_nowait(chunk)
-                    self._queue("status", "Parte do áudio ao vivo foi descartada por atraso local.")
-                except queue.Empty:
-                    pass
-
         try:
-            pcm_path = self.live_full_pcm_path
-            if not pcm_path:
-                raise RuntimeError("não foi possível criar o áudio integral do streaming")
-            pcm_path.parent.mkdir(parents=True, exist_ok=True)
-            full_pcm = pcm_path.open("wb")
+            recording = self._open_streaming_wav()
+            audio_callback = self._streaming_audio_callback(
+                audio_queue, recording, session, remember
+            )
             with sd.RawInputStream(
                 samplerate=LIVE_SAMPLE_RATE,
                 channels=LIVE_CHANNELS,
@@ -15439,10 +15422,8 @@ try {
             if not self.live_stop_event.is_set() and not self.live_abort_event.is_set():
                 self._queue("live_error", f"Falhou: erro no microfone ao vivo: {exc}")
         finally:
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.close()
-                    full_pcm = None
+            # RawInputStream já encerrou os callbacks ao sair do contexto.
+            self._close_streaming_wav(recording, session)
 
     def _assemblyai_live_capture_loop(self, settings: dict):
         try:
@@ -15462,8 +15443,8 @@ try {
         buffered_bytes = 0
         buffer_limit = pcm_bytes_for_millis(GROK_RECONNECT_BUFFER_MILLIS)
         buffer_lock = threading.Lock()
-        full_pcm_lock = threading.Lock()
-        full_pcm = None
+        session = self.live_audio_session
+        recording = None
         speaker_labels: dict[str, int] = {}
 
         def speaker_prefix(label) -> str:
@@ -15655,35 +15636,11 @@ try {
                 self._queue("status", "Reconectou, mas não foi possível reenviar parte do buffer de áudio.")
             return True
 
-        def audio_callback(indata, _frames, _time_info, _status):
-            if self.live_stop_event.is_set() or self.live_abort_event.is_set() or self.live_state == "paused":
-                return
-            if not self.live_started_at:
-                # Ainda conectando: nada é gravado antes da conexão.
-                return
-            chunk = bytes(indata)
-            self._push_live_waveform_chunk(chunk)
-            self._queue_secondary_audio(chunk)
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.write(chunk)
-            remember(chunk)
-            try:
-                audio_queue.put_nowait(chunk)
-            except queue.Full:
-                try:
-                    audio_queue.get_nowait()
-                    audio_queue.put_nowait(chunk)
-                    self._queue("status", "Parte do áudio ao vivo foi descartada por atraso local.")
-                except queue.Empty:
-                    pass
-
         try:
-            pcm_path = self.live_full_pcm_path
-            if not pcm_path:
-                raise RuntimeError("não foi possível criar o áudio integral do streaming")
-            pcm_path.parent.mkdir(parents=True, exist_ok=True)
-            full_pcm = pcm_path.open("wb")
+            recording = self._open_streaming_wav()
+            audio_callback = self._streaming_audio_callback(
+                audio_queue, recording, session, remember
+            )
             with sd.RawInputStream(
                 samplerate=LIVE_SAMPLE_RATE,
                 channels=LIVE_CHANNELS,
@@ -15724,10 +15681,8 @@ try {
             if not self.live_stop_event.is_set() and not self.live_abort_event.is_set():
                 self._queue("live_error", f"Falhou: erro no microfone ao vivo: {exc}")
         finally:
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.close()
-                    full_pcm = None
+            # RawInputStream já encerrou os callbacks ao sair do contexto.
+            self._close_streaming_wav(recording, session)
 
     def _deepgram_live_capture_loop(self, settings: dict):
         try:
@@ -15747,8 +15702,8 @@ try {
         buffered_bytes = 0
         buffer_limit = pcm_bytes_for_millis(GROK_RECONNECT_BUFFER_MILLIS)
         buffer_lock = threading.Lock()
-        full_pcm_lock = threading.Lock()
-        full_pcm = None
+        session = self.live_audio_session
+        recording = None
 
         def remember(chunk: bytes) -> None:
             nonlocal buffered_bytes
@@ -15842,7 +15797,7 @@ try {
                     self._queue("status", "Transcrição ao vivo finalizada sem conteúdo.")
                 self._queue("live_display", text)
                 if timestamped:
-                    self._queue("live_payload", text, timestamped, True)
+                    self._queue("live_payload", text, timestamped, True, self.live_audio_session)
                 self._finish_ws_finalize_step()
                 self._finish_live_output()
                 return
@@ -15919,35 +15874,11 @@ try {
                 self._queue("status", "Reconectou, mas não foi possível reenviar parte do buffer de áudio.")
             return True
 
-        def audio_callback(indata, _frames, _time_info, _status):
-            if self.live_stop_event.is_set() or self.live_abort_event.is_set() or self.live_state == "paused":
-                return
-            if not self.live_started_at:
-                # Ainda conectando: nada é gravado antes da conexão.
-                return
-            chunk = bytes(indata)
-            self._push_live_waveform_chunk(chunk)
-            self._queue_secondary_audio(chunk)
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.write(chunk)
-            remember(chunk)
-            try:
-                audio_queue.put_nowait(chunk)
-            except queue.Full:
-                try:
-                    audio_queue.get_nowait()
-                    audio_queue.put_nowait(chunk)
-                    self._queue("status", "Parte do áudio ao vivo foi descartada por atraso local.")
-                except queue.Empty:
-                    pass
-
         try:
-            pcm_path = self.live_full_pcm_path
-            if not pcm_path:
-                raise RuntimeError("não foi possível criar o áudio integral do streaming")
-            pcm_path.parent.mkdir(parents=True, exist_ok=True)
-            full_pcm = pcm_path.open("wb")
+            recording = self._open_streaming_wav()
+            audio_callback = self._streaming_audio_callback(
+                audio_queue, recording, session, remember
+            )
             with sd.RawInputStream(
                 samplerate=LIVE_SAMPLE_RATE,
                 channels=LIVE_CHANNELS,
@@ -15988,10 +15919,8 @@ try {
             if not self.live_stop_event.is_set() and not self.live_abort_event.is_set():
                 self._queue("live_error", f"Falhou: erro no microfone ao vivo: {exc}")
         finally:
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.close()
-                    full_pcm = None
+            # RawInputStream já encerrou os callbacks ao sair do contexto.
+            self._close_streaming_wav(recording, session)
 
     def _grok_live_capture_loop(self, settings: dict):
         try:
@@ -16011,8 +15940,8 @@ try {
         buffered_bytes = 0
         buffer_limit = pcm_bytes_for_millis(GROK_RECONNECT_BUFFER_MILLIS)
         buffer_lock = threading.Lock()
-        full_pcm_lock = threading.Lock()
-        full_pcm = None
+        session = self.live_audio_session
+        recording = None
 
         def remember(chunk: bytes) -> None:
             nonlocal buffered_bytes
@@ -16062,7 +15991,7 @@ try {
                 self.live_uses_grok_websocket = False
                 self._queue("live_display", text)
                 if timestamped:
-                    self._queue("live_payload", text, timestamped, True)
+                    self._queue("live_payload", text, timestamped, True, self.live_audio_session)
                 self._finish_ws_finalize_step()
                 self._finish_live_output()
             elif event_type == "error":
@@ -16144,35 +16073,11 @@ try {
                 self._queue("status", "Reconectou, mas não foi possível reenviar parte do buffer de áudio.")
             return True
 
-        def audio_callback(indata, _frames, _time_info, _status):
-            if self.live_stop_event.is_set() or self.live_abort_event.is_set() or self.live_state == "paused":
-                return
-            if not self.live_started_at:
-                # Ainda conectando: nada é gravado antes da conexão.
-                return
-            chunk = bytes(indata)
-            self._push_live_waveform_chunk(chunk)
-            self._queue_secondary_audio(chunk)
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.write(chunk)
-            remember(chunk)
-            try:
-                audio_queue.put_nowait(chunk)
-            except queue.Full:
-                try:
-                    audio_queue.get_nowait()
-                    audio_queue.put_nowait(chunk)
-                    self._queue("status", "Parte do áudio ao vivo foi descartada por atraso local.")
-                except queue.Empty:
-                    pass
-
         try:
-            pcm_path = self.live_full_pcm_path
-            if not pcm_path:
-                raise RuntimeError("não foi possível criar o áudio integral do streaming")
-            pcm_path.parent.mkdir(parents=True, exist_ok=True)
-            full_pcm = pcm_path.open("wb")
+            recording = self._open_streaming_wav()
+            audio_callback = self._streaming_audio_callback(
+                audio_queue, recording, session, remember
+            )
             with sd.RawInputStream(
                 samplerate=LIVE_SAMPLE_RATE,
                 channels=LIVE_CHANNELS,
@@ -16213,10 +16118,8 @@ try {
             if not self.live_stop_event.is_set() and not self.live_abort_event.is_set():
                 self._queue("live_error", f"Falhou: erro no microfone ao vivo: {exc}")
         finally:
-            with full_pcm_lock:
-                if full_pcm is not None:
-                    full_pcm.close()
-                    full_pcm = None
+            # RawInputStream já encerrou os callbacks ao sair do contexto.
+            self._close_streaming_wav(recording, session)
 
     def _live_capture_loop(self, settings: dict):
         try:
@@ -16228,7 +16131,8 @@ try {
         audio_queue: queue.Queue[bytes] = queue.Queue()
 
         def audio_callback(indata, frames, time_info, status):
-            if self.live_stop_event.is_set() or self.live_abort_event.is_set():
+            if (self.live_stop_event.is_set() or self.live_abort_event.is_set()
+                    or self.live_state == "paused"):
                 return
             chunk = bytes(indata)
             self._push_live_waveform_chunk(chunk)
@@ -16416,7 +16320,7 @@ try {
                 self._queue("status", "Transcrição ao vivo finalizada sem conteúdo.")
             self._queue("live_display", text)
             if timestamped:
-                self._queue("live_payload", text, timestamped, True)
+                self._queue("live_payload", text, timestamped, True, self.live_audio_session)
             self._finish_ws_finalize_step()
             self._finish_live_output()
         finally:
@@ -16435,48 +16339,78 @@ try {
     def _finish_live_output(self):
         if self.live_output_finished:
             return
+        # transcript.done espontâneo também deve liberar a captura antes do join.
+        if self.live_streaming_wav:
+            self.live_stop_event.set()
         live_thread = self.live_thread
         if live_thread and live_thread is not threading.current_thread() and live_thread.is_alive():
             if not self.live_capture_finish_waiting:
                 self.live_capture_finish_waiting = True
-                threading.Thread(target=self._wait_for_live_capture, daemon=True).start()
+                threading.Thread(target=self._wait_for_live_capture, args=(live_thread, self.live_audio_session), daemon=True).start()
             return
         self.live_capture_finish_waiting = False
         if self.live_secondary_active and not self.live_secondary_done_event.is_set():
-            if not self.live_finish_waiting:
-                self.live_finish_waiting = True
-                threading.Thread(target=self._wait_for_secondary_live_output, daemon=True).start()
-            return
+            deadline = getattr(self, "live_secondary_finish_deadline", None)
+            timed_out = deadline is not None and time.monotonic() >= deadline
+            if not self.live_abort_event.is_set() and not timed_out:
+                if not self.live_finish_waiting:
+                    self.live_finish_waiting = True
+                    if deadline is None:
+                        self.live_secondary_finish_deadline = time.monotonic() + 45
+                    threading.Thread(
+                        target=self._wait_for_secondary_live_output,
+                        args=(getattr(self, "live_secondary_session", None),),
+                        daemon=True,
+                    ).start()
+                return
         self.live_finish_waiting = False
         self.live_refinement_available = bool(
-            self.live_was_local_nemotron
-            and self.live_stop_event.is_set()
+            self.live_stop_event.is_set()
             and not self.live_abort_event.is_set()
             and self.live_refinement_wav
             and self.live_refinement_wav.is_file()
             and self.live_refinement_wav.stat().st_size >= 44 + 1024
         )
         self.live_output_finished = True
-        self._queue("live_state", "idle")
+        self._queue("live_state", "idle", self.live_audio_session)
         if not self.live_ws_finalize_pending:
             # Encerramento fora do fluxo do botão Parar (ex.: transcript.done
             # espontâneo do servidor): registra o tempo do ciclo ao vivo.
             elapsed = max(0.0, time.time() - (getattr(self, "live_started_at", 0.0) or time.time()))
             self._queue("status", f"Transcrição ao vivo finalizada ({elapsed:.1f}s)")
 
-    def _wait_for_live_capture(self):
-        live_thread = self.live_thread
-        if live_thread and live_thread is not threading.current_thread():
-            live_thread.join()
+    def _wait_for_live_capture(self, live_thread, session):
+        live_thread.join()
+        if session is not self.live_audio_session:
+            return
         self.live_capture_finish_waiting = False
         if not self.live_abort_event.is_set():
             self._finish_live_output()
 
-    def _wait_for_secondary_live_output(self):
-        self.live_secondary_done_event.wait(45)
+    def _wait_for_secondary_live_output(self, session=None):
+        # Timeout ÚNICO de 45 s por finalização: o prazo fica guardado na
+        # sessão e o _finish_live_output não reagenda a espera ao expirar.
+        if session is not None and session is not getattr(
+                self, "live_secondary_session", None):
+            return
+        deadline = getattr(self, "live_secondary_finish_deadline", None)
+        timeout = 45.0 if deadline is None else max(0.0, deadline - time.monotonic())
+        self.live_secondary_done_event.wait(timeout)
+        if session is not None and session is not getattr(
+                self, "live_secondary_session", None):
+            return
+        if self.live_abort_event.is_set():
+            # Sessão cancelada: o cancelamento já finalizou a saída; não
+            # reagendar nada nem emitir aviso atrasado (texto fica como está).
+            self.live_finish_waiting = False
+            return
         self.live_finish_waiting = False
+        completed = self.live_secondary_done_event.is_set()
+        if not completed:
+            self.live_secondary_session = object()
+            self.live_secondary_active = False
         self._finish_live_output()
-        if not self.live_secondary_done_event.is_set():
+        if not completed:
             self._queue("status", "O modelo 2 não concluiu dentro do tempo esperado; o texto recebido foi mantido.")
 
     def save_html_report(self):
@@ -16502,7 +16436,7 @@ try {
         if getattr(self, "ffmpeg_tools", None) and self.ffmpeg_tools.running:
             messagebox.showinfo("sig", "Aguarde o processamento FFmpeg terminar antes de transcrever arquivos.")
             return
-        if self.live_state != "idle":
+        if self.live_state != "idle" or getattr(self, "normal_recording", False):
             messagebox.showinfo("sig", "Pare a transcrição ao vivo antes de transcrever arquivos.")
             return
         if self.assistant_busy:
@@ -16647,10 +16581,8 @@ try {
     def cancel_current_run(self):
         self.status_var.set("Cancelando...")
         self.cancel_event.set()
-        try:
-            self.normal_record_cancel_event.set()
-        except Exception:
-            pass
+        self.normal_record_cancel_event.set()
+        self.normal_record_stop_event.set()
         if self.uploader:
             self.uploader.cancel()
         for uploader in self.uploaders:
@@ -19278,6 +19210,9 @@ try {
                         # nem desfazer os registros selecionados para junção.
                         select_id = None if panel.records_tree.selection() else message[1]
                         panel.refresh(select_id=select_id)
+                elif kind == "normal_record_done":
+                    self._draw_normal_live_mic_button()
+                    self._draw_live_pause_button()
                 elif kind == "live_display":
                     if len(message) > 2 and message[2] is not self.live_audio_session:
                         continue
@@ -19299,14 +19234,24 @@ try {
                     token, text, status = message[1:]
                     if token is self.live_refinement_cancel and not token.is_set():
                         if text:
+                            if not self.live_refined_text:
+                                self.live_original_plain_text = self.live_plain_transcript_text
+                                self.live_original_show_timestamps = self.live_timestamps_var.get()
+                            self.live_timestamps_var.set(False)
                             self.live_refined_text = self.live_plain_transcript_text = text.strip()
                             self._replace_live_text(self.live_refined_text)
                         self._set_live_state("idle")
                         self.status_var.set(status)
                 elif kind == "live_display_2":
+                    if (len(message) > 2 and message[2] is not None
+                            and message[2] is not getattr(
+                                self, "live_secondary_session", None)):
+                        continue
                     self.last_live_transcript_text_2 = message[1]
                     self._set_live_editor("transcript2", message[1])
                 elif kind == "live_state":
+                    if len(message) > 2 and message[2] is not self.live_audio_session:
+                        continue
                     self._set_live_state(message[1])
                 elif kind == "live_error":
                     if len(message) > 2 and message[2] is not self.live_audio_session:
@@ -19822,10 +19767,8 @@ try {
             messagebox.showinfo("Diárias", "Aguarde a geração ou o envio da diária terminar antes de fechar.", parent=self.root)
             return
         self._app_closing = True
-        try:
-            self.normal_record_cancel_event.set()
-        except Exception:
-            pass
+        self.normal_record_cancel_event.set()
+        self.normal_record_stop_event.set()
         self._invalidate_local_session()
         path = self.live_full_pcm_path
         if path and self.live_state == "idle":
@@ -19835,7 +19778,7 @@ try {
                 pass
         if getattr(self, "ffmpeg_tools", None):
             self.ffmpeg_tools.shutdown()
-        if self.running or self.live_state != "idle" or self.assistant_busy:
+        if self.running or self.live_state != "idle" or self.normal_recording or self.assistant_busy:
             self.cancel_current_run()
             self.cancel_live_mic()
             self.cancel_assistant_request()

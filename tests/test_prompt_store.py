@@ -558,6 +558,14 @@ class EscolhaUsadaNaRequisicaoTest(StoreTestCase):
        ao padrao, porque ninguem recarregava o `ativo.json` no startup.
     """
 
+    def setUp(self):
+        super().setUp()
+        # O reload e o app alteram as constantes globais usadas por outras suítes.
+        import assistant_prompts
+        import sig_app
+        for name in sig_app._PROMPT_CONSTANTE_POR_SLOT.values():
+            self.addCleanup(setattr, assistant_prompts, name, getattr(assistant_prompts, name))
+
     def _app(self):
         """SigApp com apenas o que este teste usa (sem Tk nem janela)."""
         import sig_app

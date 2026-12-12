@@ -4,13 +4,15 @@ Chaves persistidas sao COMPATIVEIS: nomes e defaults vem de providers.DEFAULT_SE
 e nunca devem ser renomeados sem migracao."""
 
 import json
+import os
+import shutil
+import tempfile
 from app_env import max_local_asr_threads, settings_path
 from providers import (
     DEEPSEEK_API_NAMES,
     DEEPSEEK_LEGACY_NAMES,
     DEEPSEEK_TEXT_NAME,
     DEFAULT_SETTINGS,
-    ELEVENLABS_API_NAME,
     GROK_API_NAME,
     GROK_NON_REASONING_LEGACY_NAME,
     GROK_NON_REASONING_TEXT_NAME,
@@ -24,7 +26,6 @@ from providers import (
     TEXT_TASK_KEYS,
     fallback_transcription_server_for_missing_api_key,
     is_realtime_only_transcription_server,
-    local_asr_model_id_for_server,
     migrate_text_model_name,
     plausible_deepseek_api_key,
     plausible_xai_api_key,
@@ -35,7 +36,6 @@ from providers import (
 )
 from stt_clients import alibaba_vocabulary_records
 from stt_provider_rules import (
-    DEFAULT_KEYWORD_PROFILE_NAME,
     DEFAULT_TRANSCRIPTION_LANGUAGE,
     KEY_TRANSCRIPTION_LANGUAGE,
     KEY_TRANSCRIPTION_LANGUAGE_CUSTOM,
@@ -44,22 +44,95 @@ from stt_provider_rules import (
     TRANSCRIPTION_LANGUAGE_OPTIONS,
 )
 
-def load_settings() -> dict:
-    data = DEFAULT_SETTINGS.copy()
+# Último aviso de leitura (corrupção/recuperação); None quando o load foi limpo.
+# A UI lê este atributo (ou o retorno de load_settings_with_warning) p/ avisar.
+LAST_LOAD_WARNING: dict | None = None
+
+
+def backup_settings_path():
+    """Cópia da última gravação válida (settings.json.bak, ao lado do settings)."""
+    return settings_path().with_name("settings.json.bak")
+
+
+def corrupt_settings_path():
+    """Cópia preservada do settings.json corrompido (settings.json.corrupt.bak)."""
+    return settings_path().with_name("settings.json.corrupt.bak")
+
+
+def _parse_settings_file(path) -> dict | None:
+    """dict do JSON ou None (ilegível/não-dict). Não levanta."""
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def load_settings_with_warning() -> tuple[dict, dict | None]:
+    """Carrega e normaliza; devolve (settings, warning|None).
+
+    Só as chaves PRESENTES no arquivo vão ao normalize — pré-preencher com
+    DEFAULT_SETTINGS esconderia chaves ausentes e quebraria migrações (ex.:
+    streaming herdando o REST em settings antigos). Arquivo inválido (JSON
+    truncado ou topo não-dict) nunca some em silêncio: tenta o .bak válido e,
+    sem ele, preserva a cópia corrompida antes de cair para os defaults.
+    """
+    global LAST_LOAD_WARNING
     path = settings_path()
+    warning = None
+    loaded: dict = {}
     if path.exists():
+        kind = None
+        error = ""
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data.update({key: loaded[key] for key in data.keys() & loaded.keys()})
-            # O refinamento ainda não está em DEFAULT_SETTINGS (providers):
-            # sem isto, o nome configurado seria descartado a cada load.
-            if "transcription_refinement_server" in loaded:
-                data["transcription_refinement_server"] = loaded[
-                    "transcription_refinement_server"]
-        except Exception:
-            pass
-    return normalize_settings(data)
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            kind, error, parsed = "corrupt", str(exc), None
+        if kind is None:
+            if isinstance(parsed, dict):
+                loaded = parsed
+            else:
+                kind = "invalid_shape"
+                error = f"topo do JSON é {type(parsed).__name__}, não um objeto"
+        if kind is not None:
+            backup_path = None
+            recovered = False
+            restaurado = _parse_settings_file(backup_settings_path())
+            if restaurado is not None:
+                loaded = restaurado
+                recovered = True
+                backup_path = str(backup_settings_path())
+            else:
+                try:
+                    shutil.copyfile(path, corrupt_settings_path())
+                    backup_path = str(corrupt_settings_path())
+                except OSError:
+                    backup_path = None
+            if recovered:
+                message = ("As configurações estavam inválidas e a última cópia "
+                           "válida (settings.json.bak) foi restaurada.")
+            elif backup_path:
+                message = ("Não foi possível ler as configurações; o arquivo "
+                           f"original foi preservado em {backup_path} e os "
+                           "padrões foram carregados.")
+            else:
+                message = ("Não foi possível ler as configurações; os padrões "
+                           "foram carregados.")
+            warning = {
+                "kind": kind,
+                "path": str(path),
+                "backup_path": backup_path,
+                "recovered_from_backup": recovered,
+                "error": error,
+                "message": message,
+            }
+    LAST_LOAD_WARNING = warning
+    return normalize_settings(loaded), warning
+
+
+def load_settings() -> dict:
+    settings, _warning = load_settings_with_warning()
+    return settings
 
 
 def normalize_settings(data: dict) -> dict:
@@ -135,18 +208,9 @@ def normalize_settings(data: dict) -> dict:
     metamuse_api_key = str(data.get("metamuse_api_key") or "").strip()
     alibaba_api_key = str(data.get("alibaba_api_key") or "").strip()
     deepseek_api_key = str(data.get("deepseek_api_key") or "").strip()
-    # Modelos locais instalados: leitura rápida (sem rede/SHA) para os seletores
-    # e para o fallback quando o usuário desinstala um modelo ainda selecionado.
-    try:
-        from local_asr_store import installed_model_ids
-        installed_local_models = set(installed_model_ids())
-    except Exception:
-        installed_local_models = set()
-
-    def _local_installed(name: str) -> bool:
-        model_id = local_asr_model_id_for_server(name)
-        return bool(model_id) and model_id in installed_local_models
-
+    # Modelo local selecionado MAS ausente/desinstalado é PRESERVADO pelo nome
+    # (nunca trocado pelo "servidor" de rede): selected_* devolve o descritor
+    # local e quem inicia a operação bloqueia sem rede. Ver contrato no load.
     def _legacy_server_name(value) -> str:
         return {
             "Taguai-speech": "servidor",
@@ -165,15 +229,18 @@ def normalize_settings(data: dict) -> dict:
             str(data.get("g_ai_studio_api_key") or "").strip(),
         )
 
+    def _server_name_for(value) -> str:
+        """Fonte única REST/streaming/multi: migração de nome legado + API sem chave."""
+        return _fallback_api(_legacy_server_name(value))
+
+    # read_transcription_servers inclui TODOS os descritores locais (instalados
+    # ou não), então o nome local ausente-preservado passa neste teste e fica.
     server_names = {server["name"] for server in read_transcription_servers()}
-    transcription_server = _legacy_server_name(
+    transcription_server = _server_name_for(
         data.get("transcription_server") or DEFAULT_SETTINGS["transcription_server"]
     )
-    transcription_server = _fallback_api(transcription_server)
     if transcription_server in LOCAL_ASR_STREAMING_NAMES:
         # Modelo de streaming não serve ao seletor REST/offline.
-        transcription_server = DEFAULT_SETTINGS["transcription_server"]
-    elif transcription_server in LOCAL_ASR_OFFLINE_NAMES and not _local_installed(transcription_server):
         transcription_server = DEFAULT_SETTINGS["transcription_server"]
     clean["transcription_server"] = (
         transcription_server
@@ -191,10 +258,8 @@ def normalize_settings(data: dict) -> dict:
             else DEFAULT_SETTINGS["transcription_streaming_server"]
         )
     else:
-        streaming_server = _fallback_api(_legacy_server_name(streaming_raw))
+        streaming_server = _server_name_for(streaming_raw)
         if streaming_server in LOCAL_ASR_OFFLINE_NAMES:
-            streaming_server = DEFAULT_SETTINGS["transcription_streaming_server"]
-        elif streaming_server in LOCAL_ASR_STREAMING_NAMES and not _local_installed(streaming_server):
             streaming_server = DEFAULT_SETTINGS["transcription_streaming_server"]
     clean["transcription_streaming_server"] = (
         streaming_server
@@ -202,26 +267,16 @@ def normalize_settings(data: dict) -> dict:
         else DEFAULT_SETTINGS["transcription_streaming_server"]
     )
 
-    # Refinamento: preserva o nome configurado mesmo indisponível agora
-    # (ex.: modelo local desinstalado). Quem usa valida na estrela contra a
-    # lista REST e recusa sem trocar de modelo silenciosamente.
-    refinement_raw = str(data.get("transcription_refinement_server") or "").strip()
-    clean["transcription_refinement_server"] = (
-        _legacy_server_name(refinement_raw)
-        if refinement_raw
-        else clean["transcription_server"]
-    )
-
     multi_models = data.get("multi_transcription_models")
     if not isinstance(multi_models, (list, tuple)):
         multi_models = []
     normalized_multi_models = []
     for name in multi_models:
-        candidate = _fallback_api(str(name).strip())
+        candidate = _server_name_for(name)
         if candidate in LOCAL_ASR_STREAMING_NAMES:
             continue
-        if candidate in LOCAL_ASR_OFFLINE_NAMES and not _local_installed(candidate):
-            continue
+        # Local offline ausente-preservado entra/não entra: o nome FICA (nada de
+        # troca silenciosa por remoto); o lote bloqueia na UI sem o modelo.
         if candidate in server_names and not is_realtime_only_transcription_server(candidate):
             normalized_multi_models.append(candidate)
     clean["multi_transcription_models"] = list(dict.fromkeys(normalized_multi_models))[:3]
@@ -368,8 +423,31 @@ def normalize_settings(data: dict) -> dict:
 
 
 def save_settings(data: dict) -> dict:
+    """Grava atômico: temp no mesmo diretório → fsync → .bak do anterior válido → replace.
+
+    Se qualquer etapa falhar, o settings.json atual fica intacto e o temp é
+    removido (a exceção propaga como no write_text anterior).
+    """
     clean = normalize_settings(data)
-    settings_path().write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(clean, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.is_file() and _parse_settings_file(path) is not None:
+            shutil.copyfile(path, backup_settings_path())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return clean
 
 

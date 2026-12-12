@@ -78,12 +78,13 @@ class AssistantPromptTests(unittest.TestCase):
             ),
             DEEPSEEK_TEXT_NAME,
         )
-        self.assertEqual(
-            assistant_request_model_label(
-                {"request_model": local_text_model_id(), "provider": "servidor"}
-            ),
-            "servidor (local)",
-        )
+        for model, expected in (("", "servidor (local)"), ("modelo-teste", "servidor (modelo-teste)")):
+            with self.subTest(model=model), patch("providers._local_text_model_id", model):
+                self.assertEqual(
+                    assistant_request_model_label(
+                        {"request_model": local_text_model_id(), "provider": "servidor"}
+                    ), expected,
+                )
 
     def test_request_log_label_for_ia_proxy_includes_final_model(self):
         self.assertEqual(

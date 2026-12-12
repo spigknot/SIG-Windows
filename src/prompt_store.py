@@ -62,9 +62,6 @@ STATEMENT_HISTORY_LEGACY_MARKER = (
 
 #: Marcadores do prompt de usuario da qualificacao.
 QUALIFICATION_RAW_MARKER = "{{{TEXTO_DA_CAIXA_AQUI}}}"
-QUALIFICATION_EXTRA_MARKER = (
-    "{{{INSERIR_AQUI_OUTROS_DADOS_FORNECIDOS_PELO_USUARIO_SEPARANDO_POR_VIRGULA+ESPAÇO}}}"
-)
 
 
 class PromptSlot:
@@ -94,9 +91,6 @@ class PromptSlot:
         # Marcadores que valem a pena inferir na importacao de um `.txt`.
         self.user_markers = user_markers
 
-    @property
-    def is_user(self) -> bool:
-        return bool(self.required_markers)
 
     def __repr__(self) -> str:  # pragma: no cover - ajuda em asserts
         return f"PromptSlot({self.key!r})"
@@ -212,6 +206,35 @@ def _write_atomic(path: Path, text: str) -> None:
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _read_json_str_dict(path: Path, *, drop_blank: bool) -> dict[str, str]:
+    """Lê um dict JSON str->str; `{}` em qualquer formato inesperado.
+
+    `drop_blank` descarta valores vazios/só espaços (actives); sem ele, o
+    valor é só normalizado pelo chamador (hashes em minúsculas).
+    """
+    data = _read_text(path)
+    if not data:
+        return {}
+    try:
+        loaded = json.loads(data)
+    except ValueError:
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return {
+        str(key): str(value)
+        for key, value in loaded.items()
+        if isinstance(value, str) and not (drop_blank and not value.strip())
+    }
+
+
+def _write_json_str_dict(path: Path, values: dict[str, str]) -> None:
+    _write_atomic(
+        path,
+        json.dumps(values, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
 
 
 def sha256_text(text: str) -> str:
@@ -420,22 +443,13 @@ class PromptStore:
 
     def _read_version_seeds(self) -> dict[str, str]:
         """Hash do `padrao/` na ultima vez que o app foi aplicado."""
-        data = _read_text(self._seed_file)
-        if not data:
-            return {}
-        try:
-            loaded = json.loads(data)
-        except ValueError:
-            return {}
-        if not isinstance(loaded, dict):
-            return {}
-        return {str(k): str(v).lower() for k, v in loaded.items() if isinstance(v, str)}
+        return {
+            key: value.lower()
+            for key, value in _read_json_str_dict(self._seed_file, drop_blank=False).items()
+        }
 
     def _write_version_seeds(self, seeds: dict[str, str]) -> None:
-        _write_atomic(
-            self._seed_file,
-            json.dumps(seeds, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        )
+        _write_json_str_dict(self._seed_file, seeds)
 
     def _read_seed(self, file: str) -> str | None:
         if self._seed_reader is not None:
@@ -448,45 +462,20 @@ class PromptStore:
     # ── leitura ───────────────────────────────────────────────────────
 
     def _read_actives(self) -> dict[str, str]:
-        data = _read_text(self._active_file)
-        if not data:
-            return {}
-        try:
-            loaded = json.loads(data)
-        except ValueError:
-            return {}
-        if not isinstance(loaded, dict):
-            return {}
-        return {
-            str(key): str(value)
-            for key, value in loaded.items()
-            if isinstance(value, str) and value.strip()
-        }
+        return _read_json_str_dict(self._active_file, drop_blank=True)
 
     def _write_actives(self, actives: dict[str, str]) -> None:
-        _write_atomic(
-            self._active_file,
-            json.dumps(actives, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        )
+        _write_json_str_dict(self._active_file, actives)
 
     def read_origins(self) -> dict[str, str]:
         """Hashes do ultimo `padrao/` baixado do R2 (vazio se nunca baixou)."""
-        data = _read_text(self._origin_file)
-        if not data:
-            return {}
-        try:
-            loaded = json.loads(data)
-        except ValueError:
-            return {}
-        if not isinstance(loaded, dict):
-            return {}
-        return {str(k): str(v).lower() for k, v in loaded.items() if isinstance(v, str)}
+        return {
+            key: value.lower()
+            for key, value in _read_json_str_dict(self._origin_file, drop_blank=False).items()
+        }
 
     def _write_origins(self, origins: dict[str, str]) -> None:
-        _write_atomic(
-            self._origin_file,
-            json.dumps(origins, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        )
+        _write_json_str_dict(self._origin_file, origins)
 
     def active_id(self, slot: PromptSlot) -> str:
         """Id em uso no slot (`Padrao` quando nada foi escolhido)."""
@@ -756,23 +745,8 @@ class PromptStore:
                 return False
         return True
 
-    def is_same_content(self, remote: dict[str, str]) -> bool:
-        """`True` quando cada prompt de `padrao/` ja e igual ao que veio do R2.
-
-        Esta e a comparacao de verdade: nao depende de nenhum registro em
-        disco, entao responde certo tambem na primeira execucao do app. Os
-        arquivos de `partes` entram no conjunto mesmo nao tendo slot na tela,
-        porque o app novo os traz junto no `padrao/`.
-        """
-        for name in ROOT_PROMPT_FILES:
-            if self.read_padrao_file(name) != remote.get(name):
-                return False
-        return True
 
 
-def changed_names(local: Iterable[str], remote: Iterable[str]) -> list[str]:
-    """Nomes que diferem entre dois conjuntos — mensagem curta para a tela."""
-    return sorted(set(remote) - set(local))
 
 
 # ── API consumida por sig_app.py ───────────────────────────────────────

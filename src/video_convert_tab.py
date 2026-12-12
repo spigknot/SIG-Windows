@@ -2397,9 +2397,6 @@ class VideoConvertTab:
                 summary.extend(self._format_thread_profile(*row) for row in active[1])
         self.parallel_summary_var.set("\n".join(summary))
 
-    def predicted_output_path(self) -> Path:
-        name = self.input_path.name if self.input_path else "video.mp4"
-        return self.panel._safe_output(self.panel.output_dir, vc.build_output_stem(name), ".mp4")
 
     def _clear_result(self) -> None:
         self.last_output_path = None

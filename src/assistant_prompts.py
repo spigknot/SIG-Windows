@@ -44,7 +44,6 @@ def _fill_prompt_markers(template: str, value: str, *names: str) -> str:
     return rendered.strip()
 
 
-DEFAULT_PARTS_PROMPT = _read_prompt("partes_system.txt")
 DEFAULT_PARTS_USER_HISTORY_TEMPLATE = _read_prompt("partes_user_botao_historico.txt")
 DEFAULT_PARTS_USER_DETECT_TEMPLATE = _read_prompt("partes_user_botao_detectar.txt")
 DEFAULT_QUALIFICATION_SYSTEM_PROMPT = _read_prompt("qualificacao_system.txt")
