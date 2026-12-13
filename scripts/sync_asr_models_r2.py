@@ -7,7 +7,7 @@ Escopo FECHADO: este script só escreve sob ``asr-models/``. Nunca toca
 
 Fluxo:
 1. gera/valida o WAV de benchmark canônico (16 kHz, mono, 16-bit, 160.000 frames);
-2. confere tamanho e SHA-256 de TODOS os 22 ativos antes de subir 1 byte;
+2. confere tamanho e SHA-256 de TODOS os ativos locais antes de subir 1 byte;
 3. upload idempotente com multipart (o ``encoder.data`` tem 2,37 GB — ETag/MD5
    não serve para comparar) e metadata ``sha256`` por objeto;
 4. grava ``asr-models/manifest.json`` por último;
@@ -87,6 +87,19 @@ MODELS = [
          "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98"),
         ("tokens.txt", "E:/SIG2/BENCH-PC/t01/models/parakeet-v3-int8/tokens.txt", 93939,
          "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
+    ]),
+    _asset("parakeet_ptbr_30s_int8", "offline", "ort_nemo_tdt",
+           "Local (Parakeet PT-BR 30s)", "Parakeet PT-BR 30s", None, None, [
+        ("encoder-model.int8.onnx", "E:/SIG2/BENCH-PC/t01/models/parakeet-tdt-v3-ptBR-30s-int8/encoder-model.int8.onnx", 654315598,
+         "2c5ebaa2c0a67ef05cc20e794a0d61006d4733054d1f469b42c2a9aad0e40710"),
+        ("decoder_joint-model.int8.onnx", "E:/SIG2/BENCH-PC/t01/models/parakeet-tdt-v3-ptBR-30s-int8/decoder_joint-model.int8.onnx", 18309430,
+         "c6ff05fd0e7babc0fce036421d3cc7f979cb2e64e3a7afcab95b29b39bc03c5d"),
+        ("nemo128.onnx", "E:/SIG2/BENCH-PC/t01/models/parakeet-tdt-v3-ptBR-30s-int8/nemo128.onnx", 139764,
+         "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
+        ("vocab.txt", "E:/SIG2/BENCH-PC/t01/models/parakeet-tdt-v3-ptBR-30s-int8/vocab.txt", 93939,
+         "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
+        ("config.json", "E:/SIG2/BENCH-PC/t01/models/parakeet-tdt-v3-ptBR-30s-int8/config.json", 91,
+         "6a2577a06b9de8dc201d08722d2fe8b27c5ba13cd5386ed3cf1edaa8807e7102"),
     ]),
     _asset("nemotron_560ms_int8", "streaming", "sherpa_streaming", "Local (Nemotron 560ms)",
            "Nemotron 560ms", 560, "sherpa_win_x64", [

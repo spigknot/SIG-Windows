@@ -172,7 +172,7 @@ repositório.
 | `src/gemini_stt_quota.py` | 234 | Cota Gemini REST: pacing 8/min, teto local 100/dia, SQLite por chave anonimizada, backoff. |
 | `src/app_env.py` | 220 | Identidade do app, caminhos (`app_base_dir`, `settings_path`), núcleos físicos e opções de paralelismo. |
 | `src/qrcode_history.py` | 47 | Histórico local de QR Codes em `%APPDATA%\sig\qrcode_history.jsonl` (sem UI). |
-| `src/local_asr_store.py` | 927 | Catálogo (5 modelos), download retomável (HTTP Range + SHA-256), instalação em 2 etapas, estado e GC do runtime Sherpa em `%APPDATA%\sig\asr_local` (sem UI). |
+| `src/local_asr_store.py` | 953 | Catálogo (6 modelos), download retomável (HTTP Range + SHA-256), instalação em 2 etapas, estado e GC do runtime Sherpa em `%APPDATA%\sig\asr_local` (sem UI). |
 
 ## G. Sistema, build, updater e scripts (informativa — fora do verificador)
 
@@ -185,7 +185,7 @@ repositório.
 | `scripts/ui_smoke.py` | Smoke Tk sem rede (~2,5k linhas, ~30 `_check_*` nas 7 abas). |
 | `scripts/sync_r2.py` | Publica `release/generated/<v>/package` no R2 (`sync_manifest.json` schema 2 assinado). |
 | `scripts/sync_prompts_r2.py` | Publica `prompts/` no bucket `prompts` (upload tudo, download só os 9 `.txt`). |
-| `scripts/sync_asr_models_r2.py` | Publica os 5 modelos ASR (incluindo Nemotron 320 ms) + runtime Sherpa + WAV de benchmark em `asr-models/` no bucket `sig` (nunca toca `sync_manifest.json`). |
+| `scripts/sync_asr_models_r2.py` | Publica os 6 modelos ASR (incluindo Parakeet PT-BR 30s e Nemotron 320 ms) + runtime Sherpa + WAV de benchmark em `asr-models/` no bucket `sig` (nunca toca `sync_manifest.json`). |
 | `scripts/check_qualification_prompt.py` | Vacina: prompt REAL contra o modelo REAL; reprova regra de qualificação violada (fora do pytest — rede/GPU). |
 | `scripts/check_oitiva_prompt.py` | Idem para a oitiva (quebra de linha, abertura, dado probatório). |
 | `scripts/check_prompt_context.py` | Valida o contrato prefixo estático × documentos condicionais (roda no preflight). |

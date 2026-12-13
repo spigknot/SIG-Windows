@@ -40,6 +40,11 @@ MODEL_SPECS = {
         "requires_runtime": "sherpa_win_x64",
         "files": ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
     },
+    "parakeet_ptbr_30s_int8": {
+        "category": "offline", "engine": "ort_nemo_tdt", "requires_runtime": None,
+        "files": ("encoder-model.int8.onnx", "decoder_joint-model.int8.onnx",
+                  "nemo128.onnx", "vocab.txt", "config.json"),
+    },
     "nemotron_560ms_int8": {
         "category": "streaming", "engine": "sherpa_streaming",
         "requires_runtime": "sherpa_win_x64",
@@ -126,7 +131,9 @@ def _montar_arquivos(tamanho_grande: int = 2048) -> tuple[dict[str, bytes], dict
     for model_id, spec in MODEL_SPECS.items():
         entradas = []
         for nome in spec["files"]:
-            tamanho = tamanho_grande if nome == "encoder.int8.onnx" else 2048
+            tamanho = (tamanho_grande if nome in {
+                "encoder.int8.onnx", "encoder-model.int8.onnx"
+            } else 2048)
             dados = _content(model_id, nome, size=tamanho)
             caminho = f"arquivos/{model_id}/{nome}"
             arquivos[caminho] = dados
@@ -197,16 +204,18 @@ class LocalAsrStoreTest(unittest.TestCase):
         self.servidor = ServidorLocal(arquivos)
         self.addCleanup(self.servidor.fechar)
 
-    def test_catalogo_tem_os_5_modelos_com_labels_e_pros_contras(self):
+    def test_catalogo_tem_os_6_modelos_com_labels_e_pros_contras(self):
         self.assertEqual(
             set(store.LOCAL_ASR_CATALOG),
             {"qualcomm_parakeet_p", "parakeet_v3_int8",
-             "nemotron_560ms_int8", "nemotron_1120ms_int8",
-             "nemotron_320ms_int8"},
+             "parakeet_ptbr_30s_int8", "nemotron_560ms_int8",
+             "nemotron_1120ms_int8", "nemotron_320ms_int8"},
         )
         esperados = {
             "qualcomm_parakeet_p": ("offline", "Local (Qualcomm Parakeet)"),
             "parakeet_v3_int8": ("offline", "Local (Parakeet v3)"),
+            "parakeet_ptbr_30s_int8": (
+                "offline", "Local (Parakeet PT-BR 30s)"),
             "nemotron_560ms_int8": ("streaming", "Local (Nemotron 560ms)"),
             "nemotron_1120ms_int8": ("streaming", "Local (Nemotron 1120ms)"),
             "nemotron_320ms_int8": ("streaming", "Local (Nemotron 320ms)"),
@@ -218,6 +227,24 @@ class LocalAsrStoreTest(unittest.TestCase):
                 self.assertEqual(entrada["selector_label"], rotulo)
                 self.assertTrue(entrada["pros"].strip())
                 self.assertTrue(entrada["cons"].strip())
+        nova = store.LOCAL_ASR_CATALOG["parakeet_ptbr_30s_int8"]
+        self.assertEqual(nova["engine"], "ort_nemo_tdt")
+        self.assertIsNone(nova["requires_runtime"])
+        self.assertEqual(nova["total_bytes"], 672858822)
+        self.assertEqual(
+            nova["files"],
+            ("encoder-model.int8.onnx", "decoder_joint-model.int8.onnx",
+             "nemo128.onnx", "vocab.txt", "config.json"),
+        )
+        offline = [
+            mid for mid, entrada in store.LOCAL_ASR_CATALOG.items()
+            if entrada["category"] == "offline"
+        ]
+        self.assertEqual(
+            offline,
+            ["qualcomm_parakeet_p", "parakeet_v3_int8",
+             "parakeet_ptbr_30s_int8"],
+        )
         self.assertEqual(
             store.LOCAL_ASR_CATALOG["nemotron_320ms_int8"]["chunk_ms"], 320)
         # Ordem dos cartões/seletor streaming: 320 ms, 560 ms, 1120 ms.
@@ -460,6 +487,46 @@ class LocalAsrStoreTest(unittest.TestCase):
             store.get_model_status("parakeet_v3_int8", self.root)["state"],
             "installed",
         )
+
+    def test_parakeet_ptbr_30s_instala_sem_runtime_sherpa(self):
+        base = self.servidor.base_url
+        store.download_model(
+            "parakeet_ptbr_30s_int8", manifest=self.manifesto,
+            root_dir=self.root, base_url=base)
+        destino = store.install_model(
+            "parakeet_ptbr_30s_int8", manifest=self.manifesto,
+            root_dir=self.root, validate_runtime_cb=lambda _mid, _alvo: None)
+        self.assertTrue(destino.is_dir())
+        for nome in store.LOCAL_ASR_CATALOG["parakeet_ptbr_30s_int8"]["files"]:
+            self.assertTrue((destino / nome).is_file(), nome)
+        self.assertFalse((self.root / "runtime").exists())
+        self.assertEqual(
+            store.get_model_status(
+                "parakeet_ptbr_30s_int8", self.root)["state"],
+            "installed",
+        )
+
+    def test_parakeet_ptbr_30s_rollback_devolve_os_cinco_arquivos(self):
+        import tempfile as _tf
+        raiz = Path(_tf.mkdtemp())
+        self.addCleanup(
+            lambda: __import__("shutil").rmtree(raiz, ignore_errors=True))
+        store.download_model(
+            "parakeet_ptbr_30s_int8", manifest=self.manifesto,
+            root_dir=raiz, base_url=self.servidor.base_url)
+
+        def _falha(_mid, _target):
+            raise RuntimeError("ONNX corrompido (simulado)")
+
+        with self.assertRaises(RuntimeError):
+            store.install_model(
+                "parakeet_ptbr_30s_int8", manifest=self.manifesto,
+                root_dir=raiz, validate_runtime_cb=_falha)
+        fonte = raiz / "downloads" / "parakeet_ptbr_30s_int8"
+        for nome in store.LOCAL_ASR_CATALOG["parakeet_ptbr_30s_int8"]["files"]:
+            self.assertTrue((fonte / nome).is_file(), nome)
+        self.assertFalse((raiz / "installed" / "parakeet_ptbr_30s_int8").exists())
+        self.assertFalse((raiz / "runtime").exists())
 
     def test_install_model_rollback_remove_runtime_criado_e_devolve(self):
         # 1.3: falha no validate_runtime_cb devolve tudo e limpa runtime criado aqui.
@@ -943,6 +1010,45 @@ class NormalizeSettingsTest(unittest.TestCase):
             {"transcription_server": "local_qualcomm_parakeet"})
         self.assertEqual(
             limpo["transcription_server"], "local_qualcomm_parakeet")
+
+    def test_parakeet_ptbr_30s_provider_e_settings_round_trip(self):
+        arquivos = list(
+            store.LOCAL_ASR_CATALOG["parakeet_ptbr_30s_int8"]["files"])
+        self._fabricar_instalado(
+            "parakeet_ptbr_30s_int8", arquivos, tamanho=16)
+        limpo = self.settings_store.normalize_settings({
+            "transcription_server": "local_parakeet_ptbr_30s",
+            "multi_transcription_models": [
+                "local_parakeet_ptbr_30s", "servidor"],
+        })
+        self.assertEqual(
+            limpo["transcription_server"], "local_parakeet_ptbr_30s")
+        self.assertIn(
+            "local_parakeet_ptbr_30s",
+            limpo["multi_transcription_models"],
+        )
+        selecionado = self.providers.selected_transcription_server(limpo)
+        self.assertEqual(selecionado["name"], "local_parakeet_ptbr_30s")
+        self.assertTrue(selecionado.get("is_local_asr"))
+        self.assertEqual(
+            self.providers.local_asr_model_id_for_server(
+                "local_parakeet_ptbr_30s"),
+            "parakeet_ptbr_30s_int8",
+        )
+        self.assertEqual(
+            self.providers.transcription_server_label(
+                {"name": "local_parakeet_ptbr_30s"}),
+            "Local (Parakeet PT-BR 30s)",
+        )
+
+    def test_catalogo_e_providers_tem_os_mesmos_rotulos_offline(self):
+        for servidor in self.providers.LOCAL_ASR_OFFLINE_NAMES:
+            model_id = self.providers.LOCAL_ASR_MODEL_ID_BY_SERVER[servidor]
+            with self.subTest(servidor=servidor):
+                self.assertEqual(
+                    self.providers.LOCAL_ASR_LABELS[servidor],
+                    store.LOCAL_ASR_CATALOG[model_id]["selector_label"],
+                )
 
     def test_streaming_nunca_entra_no_rest_e_multi_bloqueia_streaming(self):
         limpo = self.settings_store.normalize_settings(

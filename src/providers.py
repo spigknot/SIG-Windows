@@ -390,11 +390,16 @@ def is_local_nemotron_transcription_server() -> bool:
 # ---------------------------------------------------------------------------
 LOCAL_ASR_QUALCOMM_NAME = "local_qualcomm_parakeet"
 LOCAL_ASR_PARAKEET_V3_NAME = "local_parakeet_v3"
+LOCAL_ASR_PARAKEET_PTBR_30S_NAME = "local_parakeet_ptbr_30s"
 LOCAL_ASR_NEMOTRON_560_NAME = "local_nemotron_560ms"
 LOCAL_ASR_NEMOTRON_1120_NAME = "local_nemotron_1120ms"
 LOCAL_ASR_NEMOTRON_320_NAME = "local_nemotron_320ms"
 
-LOCAL_ASR_OFFLINE_NAMES = (LOCAL_ASR_QUALCOMM_NAME, LOCAL_ASR_PARAKEET_V3_NAME)
+LOCAL_ASR_OFFLINE_NAMES = (
+    LOCAL_ASR_QUALCOMM_NAME,
+    LOCAL_ASR_PARAKEET_V3_NAME,
+    LOCAL_ASR_PARAKEET_PTBR_30S_NAME,
+)
 LOCAL_ASR_STREAMING_NAMES = (
     LOCAL_ASR_NEMOTRON_320_NAME,
     LOCAL_ASR_NEMOTRON_560_NAME,
@@ -405,6 +410,7 @@ LOCAL_ASR_ALL_NAMES = LOCAL_ASR_OFFLINE_NAMES + LOCAL_ASR_STREAMING_NAMES
 LOCAL_ASR_MODEL_ID_BY_SERVER = {
     LOCAL_ASR_QUALCOMM_NAME: "qualcomm_parakeet_p",
     LOCAL_ASR_PARAKEET_V3_NAME: "parakeet_v3_int8",
+    LOCAL_ASR_PARAKEET_PTBR_30S_NAME: "parakeet_ptbr_30s_int8",
     LOCAL_ASR_NEMOTRON_560_NAME: "nemotron_560ms_int8",
     LOCAL_ASR_NEMOTRON_1120_NAME: "nemotron_1120ms_int8",
     LOCAL_ASR_NEMOTRON_320_NAME: "nemotron_320ms_int8",
@@ -412,6 +418,7 @@ LOCAL_ASR_MODEL_ID_BY_SERVER = {
 LOCAL_ASR_LABELS = {
     LOCAL_ASR_QUALCOMM_NAME: "Local (Qualcomm Parakeet)",
     LOCAL_ASR_PARAKEET_V3_NAME: "Local (Parakeet v3)",
+    LOCAL_ASR_PARAKEET_PTBR_30S_NAME: "Local (Parakeet PT-BR 30s)",
     LOCAL_ASR_NEMOTRON_560_NAME: "Local (Nemotron 560ms)",
     LOCAL_ASR_NEMOTRON_1120_NAME: "Local (Nemotron 1120ms)",
     LOCAL_ASR_NEMOTRON_320_NAME: "Local (Nemotron 320ms)",

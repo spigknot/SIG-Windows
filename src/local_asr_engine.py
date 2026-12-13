@@ -972,6 +972,385 @@ def read_wav_pcm16(wav_path):
 
 
 # ---------------------------------------------------------------------------
+# Motor 2: Parakeet TDT v3 PT-BR 30 s (onnx-asr / ORT + NumPy)
+# ---------------------------------------------------------------------------
+NEMO_TDT_MAX_SAMPLES = 30 * SR
+NEMO_TDT_SILENCE_SEARCH_SAMPLES = 2 * SR
+NEMO_TDT_ENERGY_FRAME = 320
+NEMO_TDT_MAX_TOKENS_PER_FRAME = 10
+
+
+def ler_vocab_nemo_tdt(caminho) -> tuple[str, ...]:
+    """Lê o ``vocab.txt`` do onnx-asr (``token id`` por linha)."""
+    path = Path(caminho)
+    try:
+        linhas = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        raise RuntimeError(f"vocab.txt ausente em {path}")
+    except OSError as exc:
+        raise RuntimeError(f"vocab.txt ilegível em {path}: {exc}")
+    vocab: list[str] = []
+    for numero, linha in enumerate(linhas, start=1):
+        if not linha.strip():
+            continue
+        token, sep, bruto_id = linha.rpartition(" ")
+        if not sep:
+            raise RuntimeError(f"vocab.txt inválido na linha {numero}: id ausente")
+        try:
+            indice = int(bruto_id)
+        except ValueError:
+            raise RuntimeError(
+                f"vocab.txt inválido na linha {numero}: id {bruto_id!r}"
+            )
+        if indice < 0:
+            raise RuntimeError(f"vocab.txt inválido na linha {numero}: id negativo")
+        if indice >= len(vocab):
+            vocab.extend([""] * (indice + 1 - len(vocab)))
+        vocab[indice] = token
+    if not vocab or not any(vocab):
+        raise RuntimeError(f"vocab.txt vazio em {path}")
+    return tuple(vocab)
+
+
+def ler_config_nemo_tdt(caminho) -> dict:
+    """Valida o contrato mínimo do export ``nemo-conformer-tdt``."""
+    path = Path(caminho)
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise RuntimeError(f"config.json ausente em {path}")
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"config.json inválido em {path}: {exc}")
+    if not isinstance(config, dict):
+        raise RuntimeError(f"config.json inválido em {path}: raiz não é objeto")
+    if config.get("model_type") != "nemo-conformer-tdt":
+        raise RuntimeError(
+            f"config.json com model_type inesperado: {config.get('model_type')!r}"
+        )
+    if int(config.get("features_size") or 0) != 128:
+        raise RuntimeError("config.json exige features_size=128 para o nemo128.onnx")
+    if int(config.get("subsampling_factor") or 0) <= 0:
+        raise RuntimeError("config.json com subsampling_factor inválido")
+    return config
+
+
+def _ponto_corte_baixa_energia(pcm, inicio: int, fim: int) -> int:
+    """Escolhe o quadro de 20 ms com menor energia em ``[inicio, fim)``."""
+    np_ = _numpy()
+    limite = min(int(fim), len(pcm))
+    primeiro = max(0, int(inicio))
+    melhor_pos = None
+    menor_energia = None
+    for pos in range(primeiro, max(primeiro, limite - NEMO_TDT_ENERGY_FRAME + 1),
+                     NEMO_TDT_ENERGY_FRAME):
+        trecho = np_.asarray(
+            pcm[pos:pos + NEMO_TDT_ENERGY_FRAME], dtype=np_.float32
+        )
+        if trecho.size == 0:
+            continue
+        energia = float(np_.mean(trecho * trecho))
+        if menor_energia is None or energia < menor_energia:
+            menor_energia = energia
+            melhor_pos = pos
+    return int(melhor_pos if melhor_pos is not None else limite)
+
+
+def planeja_janelas_nemo_tdt(n_amostras, pcm=None, *, max_samples=NEMO_TDT_MAX_SAMPLES,
+                             search_samples=NEMO_TDT_SILENCE_SEARCH_SAMPLES):
+    """Núcleos contíguos de até 30 s, sem contexto sobreposto nem duplicação.
+
+    Quando o corte de 30 s cai dentro de fala, a fronteira é movida para o
+    quadro de menor energia dos últimos 2 s. Cada amostra pertence a exatamente
+    um núcleo; a decodificação limpa por núcleo evita repetir tokens na borda.
+    """
+    total = max(0, int(n_amostras))
+    limite_bloco = max(1, int(max_samples))
+    busca = max(0, min(int(search_samples), limite_bloco - 1))
+    if total == 0:
+        return []
+    janelas = []
+    inicio = 0
+    while inicio < total:
+        if total - inicio <= limite_bloco:
+            janelas.append((inicio, total))
+            break
+        limite = inicio + limite_bloco
+        corte = limite
+        if pcm is not None and busca:
+            corte = _ponto_corte_baixa_energia(
+                pcm, limite - busca, limite
+            )
+        if corte <= inicio or corte > limite:
+            corte = limite
+        janelas.append((inicio, int(corte)))
+        inicio = int(corte)
+    return janelas
+
+
+class OrtNemoTdtParakeetEngine:
+    """Parakeet TDT v3 PT-BR via ONNX Runtime puro (formato onnx-asr).
+
+    Usa o extrator ``nemo128.onnx`` distribuído com o modelo, o encoder
+    FastConformer e o ``decoder_joint`` fundido. Não importa ``onnx-asr`` nem
+    depende de DLL do Sherpa: apenas NumPy + ORT de ``vad_deps``.
+    """
+
+    def __init__(self, model_id="parakeet_ptbr_30s_int8", *, model_dir=None,
+                 threads=8, root_dir=None):
+        self.model_id = model_id
+        self.threads = max(1, int(threads))
+        self.model_dir = (
+            Path(model_dir) if model_dir else model_install_dir(model_id, root_dir)
+        )
+        if not self.model_dir.is_dir():
+            raise RuntimeError(
+                f"modelo {model_id} não instalado em {self.model_dir}"
+            )
+        self._np = _numpy()
+        self.config = ler_config_nemo_tdt(self.model_dir / "config.json")
+        self.vocab = ler_vocab_nemo_tdt(self.model_dir / "vocab.txt")
+        self.vocab_size = len(self.vocab)
+        self.blank_id = next(
+            (i for i in range(len(self.vocab) - 1, -1, -1)
+             if self.vocab[i] == "<blk>"),
+            len(self.vocab) - 1,
+        )
+        self.max_tokens_per_frame = max(
+            1, int(self.config.get("max_tokens_per_step")
+                     or NEMO_TDT_MAX_TOKENS_PER_FRAME)
+        )
+        self.last_steps: list[dict] = []
+        self.last_windows: list[tuple[int, int]] = []
+        ort = _ensure_ort_dependencies()
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = self.threads
+        options.inter_op_num_threads = 1
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self._sessions = []
+        self.preprocessor = None
+        self.encoder = None
+        self.decoder_joint = None
+        try:
+            self.preprocessor = ort.InferenceSession(
+                str(self.model_dir / "nemo128.onnx"), options,
+                providers=["CPUExecutionProvider"],
+            )
+            self.encoder = ort.InferenceSession(
+                str(self.model_dir / "encoder-model.int8.onnx"), options,
+                providers=["CPUExecutionProvider"],
+            )
+            self.decoder_joint = ort.InferenceSession(
+                str(self.model_dir / "decoder_joint-model.int8.onnx"), options,
+                providers=["CPUExecutionProvider"],
+            )
+            self._sessions = [
+                self.preprocessor, self.encoder, self.decoder_joint,
+            ]
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        """Libera as sessões; chamadas repetidas são inofensivas."""
+        for session in getattr(self, "_sessions", []):
+            try:
+                session.close()
+            except Exception:
+                pass
+        self._sessions = []
+        self.preprocessor = None
+        self.encoder = None
+        self.decoder_joint = None
+        gc.collect()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _estado_inicial(self):
+        np_ = self._np
+        shapes = {
+            item.name: item.shape for item in self.decoder_joint.get_inputs()
+        }
+
+        def _estado(nome, padrao):
+            shape = list(shapes.get(nome) or padrao)
+            if len(shape) != 3:
+                shape = list(padrao)
+            valores = []
+            for indice, fallback in enumerate(padrao):
+                valor = shape[indice] if indice < len(shape) else fallback
+                valores.append(
+                    int(valor) if isinstance(valor, int) and valor > 0 else fallback
+                )
+            return np_.zeros(tuple(valores), dtype=np_.float32)
+
+        return (
+            _estado("input_states_1", (2, 1, 640)),
+            _estado("input_states_2", (2, 1, 640)),
+        )
+
+    def _passo_decoder(self, encoder_frame, token, estado):
+        np_ = self._np
+        outputs, state1, state2 = self.decoder_joint.run(
+            ["outputs", "output_states_1", "output_states_2"],
+            {
+                "encoder_outputs": np_.ascontiguousarray(
+                    encoder_frame.reshape(1, -1, 1), dtype=np_.float32
+                ),
+                "targets": np_.asarray([[int(token)]], dtype=np_.int32),
+                "target_length": np_.asarray([1], dtype=np_.int32),
+                "input_states_1": estado[0],
+                "input_states_2": estado[1],
+            },
+        )
+        return np_.asarray(outputs, dtype=np_.float32).reshape(-1), (
+            state1, state2,
+        )
+
+    def _decode_tdt(self, encoder_frames, encoded_len, cancel_event=None):
+        """Greedy TDT com guarda de duração zero e teto de segurança."""
+        np_ = self._np
+        frames = np_.asarray(encoder_frames, dtype=np_.float32)
+        if frames.ndim == 3:
+            frames = frames[0]
+        if frames.ndim != 2:
+            raise RuntimeError(f"saída do encoder com shape inesperado: {frames.shape}")
+        limite = max(0, min(int(encoded_len), int(frames.shape[0])))
+        estado = self._estado_inicial()
+        ids: list[int] = []
+        steps: list[dict] = []
+        token_anterior = self.blank_id
+        t = 0
+        emitidos_no_frame = 0
+        teto = limite * (self.max_tokens_per_frame + 2) * 2 + 100
+        n_steps = 0
+        teto_atingido = False
+        while t < limite:
+            if cancel_event is not None and cancel_event.is_set():
+                raise Cancelled()
+            if n_steps >= teto:
+                teto_atingido = True
+                break
+            frame_atual = t
+            logits, novo_estado = self._passo_decoder(
+                frames[t], token_anterior, estado
+            )
+            n_steps += 1
+            if logits.size <= self.vocab_size:
+                raise RuntimeError(
+                    "decoder_joint sem logits de duração TDT: "
+                    f"{logits.size} saídas para vocab {self.vocab_size}"
+                )
+            token = int(np_.argmax(logits[:self.vocab_size]))
+            duracao = int(np_.argmax(logits[self.vocab_size:]))
+            blank = token == self.blank_id
+            forcado = False
+            if not blank:
+                estado = novo_estado
+                token_anterior = token
+                ids.append(token)
+                emitidos_no_frame += 1
+            if duracao > 0:
+                t += duracao
+                emitidos_no_frame = 0
+            elif blank:
+                t += 1
+                emitidos_no_frame = 0
+            elif emitidos_no_frame >= self.max_tokens_per_frame:
+                # Duração zero repetida não pode prender o decoder no frame.
+                t += 1
+                emitidos_no_frame = 0
+                forcado = True
+            steps.append({
+                "frame": int(frame_atual),
+                "token": token,
+                "dur": duracao,
+                "blank": bool(blank),
+                "avancou_forcado": bool(forcado),
+            })
+        return {
+            "ids": ids,
+            "steps": steps,
+            "n_steps": n_steps,
+            "teto_global": bool(teto_atingido),
+            "encoded_len": limite,
+        }
+
+    def _texto_ids(self, ids) -> str:
+        partes = []
+        for indice in ids:
+            if int(indice) == self.blank_id:
+                continue
+            if 0 <= int(indice) < len(self.vocab):
+                partes.append(self.vocab[int(indice)].replace(MARCA, " "))
+        return " ".join("".join(partes).lstrip(" ").split())
+
+    def _transcrever_nucleo(self, pcm, cancel_event=None):
+        np_ = self._np
+        samples = np_.ascontiguousarray(pcm, dtype=np_.float32).reshape(-1)
+        if samples.size == 0:
+            return {"texto": "", "steps": [], "encoded_len": 0}
+        if cancel_event is not None and cancel_event.is_set():
+            raise Cancelled()
+        features, features_lens = self.preprocessor.run(
+            ["features", "features_lens"],
+            {
+                "waveforms": samples[None, :],
+                "waveforms_lens": np_.asarray([samples.size], dtype=np_.int64),
+            },
+        )
+        features = np_.ascontiguousarray(features, dtype=np_.float32)
+        features_lens = np_.asarray(features_lens, dtype=np_.int64).reshape(-1)
+        outputs, encoded_lengths = self.encoder.run(
+            ["outputs", "encoded_lengths"],
+            {"audio_signal": features, "length": features_lens},
+        )
+        encoded = np_.asarray(outputs, dtype=np_.float32)
+        if encoded.ndim != 3:
+            raise RuntimeError(
+                f"saída do encoder com shape inesperado: {encoded.shape}"
+            )
+        # onnx-asr: (batch, canais, tempo) -> (batch, tempo, canais).
+        encoded = encoded.transpose(0, 2, 1)
+        encoded_len = int(np_.asarray(encoded_lengths).reshape(-1)[0])
+        resultado = self._decode_tdt(encoded, encoded_len, cancel_event)
+        resultado["texto"] = self._texto_ids(resultado["ids"])
+        return resultado
+
+    def transcribe_pcm(self, pcm, cancel_event=None) -> str:
+        np_ = self._np
+        samples = np_.asarray(pcm, dtype=np_.float32).reshape(-1)
+        if samples.size == 0:
+            return ""
+        janelas = planeja_janelas_nemo_tdt(samples.size, samples)
+        self.last_windows = list(janelas)
+        self.last_steps = []
+        partes = []
+        for numero, (inicio, fim) in enumerate(janelas):
+            if cancel_event is not None and cancel_event.is_set():
+                raise Cancelled()
+            resultado = self._transcrever_nucleo(
+                samples[inicio:fim], cancel_event=cancel_event
+            )
+            for step in resultado.get("steps") or []:
+                self.last_steps.append({
+                    **step, "nucleo": numero, "amostra_inicio": inicio,
+                })
+            texto = str(resultado.get("texto") or "").strip()
+            if texto:
+                partes.append(texto)
+        return " ".join(" ".join(partes).split())
+
+    def transcribe_wav(self, wav_path, cancel_event=None) -> str:
+        return self.transcribe_pcm(
+            read_wav_pcm16(wav_path), cancel_event=cancel_event
+        )
+
+
+# ---------------------------------------------------------------------------
 # ctypes: Sherpa-ONNX offline (v2.0.4) — layout conferido em c-api.h
 # ---------------------------------------------------------------------------
 class SherpaOnnxFeatureConfig(ctypes.Structure):
@@ -1491,6 +1870,7 @@ class SherpaStreamingNemotronEngine:
 LOCAL_ASR_SERVER_BY_MODEL_ID = {
     "qualcomm_parakeet_p": "local_qualcomm_parakeet",
     "parakeet_v3_int8": "local_parakeet_v3",
+    "parakeet_ptbr_30s_int8": "local_parakeet_ptbr_30s",
     "nemotron_560ms_int8": "local_nemotron_560ms",
     "nemotron_1120ms_int8": "local_nemotron_1120ms",
     "nemotron_320ms_int8": "local_nemotron_320ms",
@@ -1501,9 +1881,18 @@ def create_local_offline_engine(model_id, *, threads=8, root_dir=None):
     entry = catalog_entry(model_id)
     if entry["category"] != "offline":
         raise RuntimeError(f"{model_id} não é um modelo offline")
-    if entry["engine"] == "qualcomm_ort":
+    motor = entry.get("engine")
+    if motor == "qualcomm_ort":
         return QualcommParakeetEngine(model_id, threads=threads, root_dir=root_dir)
-    return SherpaOfflineParakeetEngine(model_id, threads=threads, root_dir=root_dir)
+    if motor == "sherpa_offline":
+        return SherpaOfflineParakeetEngine(
+            model_id, threads=threads, root_dir=root_dir
+        )
+    if motor == "ort_nemo_tdt":
+        return OrtNemoTdtParakeetEngine(
+            model_id, threads=threads, root_dir=root_dir
+        )
+    raise RuntimeError(f"motor offline desconhecido para {model_id}: {motor!r}")
 
 
 def transcribe_local_offline_wav(model_id, wav_path, *, threads=8,
@@ -1543,6 +1932,14 @@ def recommend_from_benchmark_results(category, hardware, results, failures=None)
     Só pontos com medição bem-sucedida contam: modelo sem nenhum resultado
     válido (todas as medições em ``failures``) nunca é recomendado como
     instalado, e nenhum valor de threads é inventado nesse caso.
+
+    No offline, RAM baixa (``total < 12`` ou ``disponível < 4``) restringe a
+    escolha aos modelos leves (``total_bytes < 1 GB``) quando houver. Fora
+    disso, vence o maior ``speed_x``; diferenças de até 5% são empate técnico
+    resolvido por ``recommendation_rank`` do catálogo (0 Qualcomm, 1 PT-BR 30s,
+    2 Parakeet v3, 50 default) e, por fim, pelo id. O motivo lista todos os
+    modelos efetivamente medidos. Threads saem de ``_melhor_threads`` com
+    folga de 10% para preferir menos threads.
     """
     hardware = dict(hardware or {})
     total_ram = float(hardware.get("total_ram_gb") or 0.0)
@@ -1604,6 +2001,26 @@ def recommend_from_benchmark_results(category, hardware, results, failures=None)
         return max(float(r.get("speed_x") or 0.0) for r in pts)
 
     if category == "offline":
+        def _rank(model_id):
+            entry = LOCAL_ASR_CATALOG.get(model_id) or {}
+            try:
+                prioridade = int(entry.get("recommendation_rank", 50))
+            except (TypeError, ValueError):
+                prioridade = 50
+            return prioridade, str(model_id)
+
+        def _leve(model_id):
+            entry = LOCAL_ASR_CATALOG.get(model_id) or {}
+            try:
+                tamanho = int(entry.get("total_bytes") or 0)
+            except (TypeError, ValueError):
+                tamanho = 0
+            return 0 < tamanho < 1_000_000_000
+
+        def _nome(model_id):
+            entry = LOCAL_ASR_CATALOG.get(model_id) or {}
+            return str(entry.get("display_name") or model_id)
+
         if not instalados and falhas:
             recomendado = None
             threads = None
@@ -1625,28 +2042,50 @@ def recommend_from_benchmark_results(category, hardware, results, failures=None)
                 f"({total_ram:.0f} GB RAM, {fisicos} núcleos físicos)."
             )
         else:
-            if "qualcomm_parakeet_p" in instalados and "parakeet_v3_int8" in instalados:
-                if total_ram >= 12 and avail_ram >= 4:
-                    q_speed = _melhor_speed("qualcomm_parakeet_p")
-                    v_speed = _melhor_speed("parakeet_v3_int8")
-                    maior = max(q_speed, v_speed)
-                    if maior > 0 and abs(q_speed - v_speed) / maior <= 0.05:
-                        recomendado = "qualcomm_parakeet_p"
-                    elif q_speed >= v_speed:
-                        recomendado = "qualcomm_parakeet_p"
-                    else:
-                        recomendado = "parakeet_v3_int8"
-                    motivo = (
-                        f"Comparativo medido neste PC: "
-                        f"Qualcomm {q_speed:.2f}× vs Parakeet v3 {v_speed:.2f}×; "
-                        f"escolhido {recomendado}."
-                    )
-                else:
-                    recomendado = "parakeet_v3_int8"
-                    motivo = "Parakeet v3 consome menos RAM para este PC."
+            medidos = sorted(instalados, key=_rank)
+            ram_baixa = total_ram < 12 or avail_ram < 4
+            leves = [model_id for model_id in medidos if _leve(model_id)]
+            candidatos = leves if ram_baixa and leves else medidos
+            velocidades_medidos = {
+                model_id: _melhor_speed(model_id) for model_id in medidos
+            }
+            velocidades = {
+                model_id: velocidades_medidos[model_id]
+                for model_id in candidatos
+            }
+            por_velocidade = sorted(
+                candidatos,
+                key=lambda model_id: (-velocidades[model_id], *_rank(model_id)),
+            )
+            melhor_speed = velocidades[por_velocidade[0]]
+            empatados = []
+            if melhor_speed > 0:
+                empatados = [
+                    model_id for model_id in candidatos
+                    if (melhor_speed - velocidades[model_id]) / melhor_speed <= 0.05
+                ]
+            recomendado = (
+                sorted(empatados, key=_rank)[0]
+                if empatados else por_velocidade[0]
+            )
+            resumo = "; ".join(
+                f"{_nome(model_id)} {velocidades_medidos[model_id]:.2f}×"
+                for model_id in medidos
+            )
+            motivo = f"Comparativo medido neste PC: {resumo}."
+            if ram_baixa and leves:
+                motivo += (
+                    f" RAM baixa ({total_ram:.0f} GB totais, "
+                    f"{avail_ram:.0f} GB disponíveis): priorizados os modelos "
+                    "leves medidos."
+                )
+            if len(empatados) > 1:
+                motivo += (
+                    " Empate técnico de 5% resolvido pela prioridade do "
+                    f"catálogo; escolhido {_nome(recomendado)}."
+                )
             else:
-                recomendado = next(iter(instalados))
-                motivo = "Único modelo offline instalado."
+                motivo += f" Escolhido {_nome(recomendado)}."
             escolhido = _melhor_threads(recomendado)
             if escolhido:
                 threads = escolhido
@@ -1936,6 +2375,40 @@ def validate_installed_model_runtime(model_id: str, target_dir: Path,
                     f"modelo {model_id} incompleto: falta {nome} em {alvo}"
                 )
         MetaspaceTokenizer(alvo / "tokenizer.json")
+        return
+    if motor == "ort_nemo_tdt":
+        ort = _ensure_ort_dependencies()
+        for nome in entry.get("files") or ():
+            if not (alvo / nome).is_file():
+                raise RuntimeError(
+                    f"modelo {model_id} incompleto: falta {nome} em {alvo}"
+                )
+        ler_config_nemo_tdt(alvo / "config.json")
+        vocab = ler_vocab_nemo_tdt(alvo / "vocab.txt")
+        if "<blk>" not in vocab:
+            raise RuntimeError(
+                f"modelo {model_id} com vocab.txt sem token <blk> em {alvo}"
+            )
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        for nome in (
+            "nemo128.onnx",
+            "encoder-model.int8.onnx",
+            "decoder_joint-model.int8.onnx",
+        ):
+            try:
+                session = ort.InferenceSession(
+                    str(alvo / nome), options,
+                    providers=["CPUExecutionProvider"],
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"modelo {model_id} com {nome} inválido: {exc}"
+                )
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
         return
     if motor in ("sherpa_offline", "sherpa_streaming"):
         lib, directory = _load_sherpa_lib(root_dir)

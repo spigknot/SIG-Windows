@@ -38,6 +38,7 @@ LOCAL_ASR_CATALOG = {
         "requires_runtime": None,
         "total_bytes": 2443721791,
         "ram_gb": 2.6,
+        "recommendation_rank": 0,
         "pros": (
             "Mais rápido em CPU (~14–15× em 8 threads; áudio de 1 min em ~4–5 s); "
             "menor erro (WER ~5,8%) e melhor preservação de nomes/entidades (9/11) "
@@ -60,6 +61,7 @@ LOCAL_ASR_CATALOG = {
         "requires_runtime": RUNTIME_KEY,
         "total_bytes": 670576784,
         "ram_gb": 1.85,
+        "recommendation_rank": 2,
         "pros": (
             "Download 3,6× menor (~671 MB), menos RAM, áudio inteiro sem costura "
             "de janelas, boa velocidade (~9–10× em 8 threads; 1 min em ~6–7 s), "
@@ -70,6 +72,30 @@ LOCAL_ASR_CATALOG = {
             "comparativo) que o Qualcomm Parakeet."
         ),
         "files": ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
+    },
+    "parakeet_ptbr_30s_int8": {
+        "category": "offline",
+        "engine": "ort_nemo_tdt",
+        "display_name": "Parakeet PT-BR 30s",
+        "selector_label": "Local (Parakeet PT-BR 30s)",
+        "requires_runtime": None,
+        "total_bytes": 672858822,
+        # Pico medido no smoke real: 848,43 MiB (0,83 GiB) em 8 threads.
+        "ram_gb": 0.85,
+        "recommendation_rank": 1,
+        "pros": (
+            "Fine-tune PT-BR do Parakeet TDT v3; download de ~673 MB; usa o "
+            "ONNX Runtime já presente em vad_deps, sem runtime Sherpa; "
+            "licença CC-BY-4.0."
+        ),
+        "cons": (
+            "Limite de 30 s por bloco: áudios longos são segmentados com corte "
+            "em baixa energia; desempenho e pico de RAM dependem da CPU local."
+        ),
+        "files": (
+            "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx",
+            "nemo128.onnx", "vocab.txt", "config.json",
+        ),
     },
     "nemotron_320ms_int8": {
         "category": "streaming",

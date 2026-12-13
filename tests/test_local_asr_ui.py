@@ -396,11 +396,15 @@ class MultiModelosTest(BaseTkTest):
         with patch.object(local_asr_store, "installed_model_ids",
                           return_value={"qualcomm_parakeet_p",
                                         "parakeet_v3_int8",
+                                        "parakeet_ptbr_30s_int8",
                                         "nemotron_560ms_int8"}):
             disponiveis = self.app._available_multi_transcription_models()
             rotulos = list(disponiveis)
-            self.assertEqual(rotulos[0], "Local (Qualcomm Parakeet)")
-            self.assertEqual(rotulos[1], "Local (Parakeet v3)")
+            self.assertEqual(rotulos[:3], [
+                "Local (Qualcomm Parakeet)",
+                "Local (Parakeet v3)",
+                "Local (Parakeet PT-BR 30s)",
+            ])
             self.assertNotIn("Local (Nemotron 560ms)", rotulos)
             self.assertNotIn("Local (Nemotron 1120ms)", rotulos)
             self.assertNotIn("Local (Nemotron 320ms)", rotulos)
@@ -415,8 +419,11 @@ class ModalTest(BaseTkTest):
             on_apply_recommendation=Mock(), root_dir=root_dir)
         try:
             self.assertEqual(dialogo.title(), "Modelos locais — REST / offline")
-            self.assertEqual(set(dialogo.cards),
-                             {"qualcomm_parakeet_p", "parakeet_v3_int8"})
+            self.assertEqual(
+                set(dialogo.cards),
+                {"qualcomm_parakeet_p", "parakeet_v3_int8",
+                 "parakeet_ptbr_30s_int8"},
+            )
             for model_id, widgets in dialogo.cards.items():
                 textos = [w.cget("text") for w in descendants(widgets["frame"])
                           if isinstance(w, (sig_app.ttk.Label, tk.Label))]
@@ -457,6 +464,48 @@ class ModalTest(BaseTkTest):
                 }, None)
                 dialogo.apply_button.invoke()
             aplicar.assert_called_once_with("local_nemotron_560ms", 6)
+        finally:
+            dialogo.destroy()
+
+
+    def test_offline_aplica_recomendacao_parakeet_ptbr_30s(self):
+        from local_asr_panel import open_local_asr_dialog
+        import local_asr_panel
+        root_dir = Path(self.temp.name) / "asr"
+        aplicar = Mock()
+        dialogo = open_local_asr_dialog(
+            self.root, category="offline", on_models_changed=Mock(),
+            on_apply_recommendation=aplicar, root_dir=root_dir)
+        try:
+            resultados = [
+                {"model_id": "qualcomm_parakeet_p", "threads": 8,
+                 "speed_x": 14.0},
+                {"model_id": "parakeet_v3_int8", "threads": 8,
+                 "speed_x": 9.0},
+                {"model_id": "parakeet_ptbr_30s_int8", "threads": 4,
+                 "speed_x": 12.0},
+            ]
+            recomendacao = {
+                "recommended_model_id": "parakeet_ptbr_30s_int8",
+                "recommended_threads": 4,
+                "recommended_server_name": "local_parakeet_ptbr_30s",
+                "needs_install": False,
+                "reason": "comparativo com três modelos",
+            }
+            instalados = {
+                "qualcomm_parakeet_p", "parakeet_v3_int8",
+                "parakeet_ptbr_30s_int8",
+            }
+            with patch.object(local_asr_panel, "installed_model_ids",
+                              return_value=instalados):
+                dialogo._render_benchmark_result({
+                    "results": resultados,
+                    "recommendation": recomendacao,
+                }, None)
+                self.assertEqual(
+                    str(dialogo.apply_button.cget("state")), "normal")
+                dialogo.apply_button.invoke()
+            aplicar.assert_called_once_with("local_parakeet_ptbr_30s", 4)
         finally:
             dialogo.destroy()
 

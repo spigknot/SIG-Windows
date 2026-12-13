@@ -6,6 +6,7 @@ regras (K1/W2/W2c, TDT, EstabilizaPalavra) e a lógica de recomendação.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import shutil
 import sys
@@ -1187,6 +1188,272 @@ class Secao2ValidateRuntimeTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     engine.validate_installed_model_runtime(
                         "nemotron_560ms_int8", alvo, root_dir=tmp)
+
+
+class OrtNemoTdtEngineTest(unittest.TestCase):
+    """Motor onnx-asr fundido: TDT, janelas de 30 s, dispatch e validação."""
+
+    @staticmethod
+    def _logits(np_, token, duracao, vocab_size=4, duracoes=5):
+        valores = np_.full(vocab_size + duracoes, -10.0, dtype=np_.float32)
+        valores[int(token)] = 10.0
+        valores[vocab_size + int(duracao)] = 10.0
+        return valores
+
+    def _engine_fake(self, np_):
+        eng = engine.OrtNemoTdtParakeetEngine.__new__(
+            engine.OrtNemoTdtParakeetEngine)
+        eng._np = np_
+        eng.vocab = ("<unk>", " a", " b", "<blk>")
+        eng.vocab_size = 4
+        eng.blank_id = 3
+        eng.max_tokens_per_frame = 2
+        eng._estado_inicial = lambda: ("estado", -1)
+        eng.last_steps = []
+        eng.last_windows = []
+        return eng
+
+    def test_loop_tdt_fundido_guarda_duracao_zero_e_avanca(self):
+        import numpy as np_
+        eng = self._engine_fake(np_)
+        chamadas = []
+        roteiro = [
+            (1, 0, ("estado", 0)),
+            (2, 0, ("estado", 1)),
+            (3, 1, ("estado", 2)),
+        ]
+
+        def passo(frame, token, estado):
+            chamadas.append((frame, token, estado))
+            tok, dur, novo = roteiro[len(chamadas) - 1]
+            return self._logits(np_, tok, dur), novo
+
+        eng._passo_decoder = passo
+        resultado = eng._decode_tdt(np_.zeros((2, 4)), 2)
+        self.assertEqual(resultado["ids"], [1, 2])
+        self.assertEqual([s["frame"] for s in resultado["steps"]], [0, 0, 1])
+        self.assertTrue(resultado["steps"][1]["avancou_forcado"])
+        self.assertFalse(resultado["steps"][2]["avancou_forcado"])
+        self.assertEqual(chamadas[1][1], 1)
+        self.assertEqual(chamadas[2][1], 2)
+
+    def test_cancelamento_dentro_do_loop_tdt(self):
+        import threading
+        import numpy as np_
+        from domain_models import Cancelled
+        eng = self._engine_fake(np_)
+        cancel = threading.Event()
+
+        def passo(_frame, _token, estado):
+            cancel.set()
+            return self._logits(np_, 1, 0), estado
+
+        eng._passo_decoder = passo
+        with self.assertRaises(Cancelled):
+            eng._decode_tdt(np_.zeros((1, 4)), 1, cancel)
+
+    def test_janelas_30s_sem_sobreposicao_nem_duplicacao(self):
+        import numpy as np_
+        total = 35 * engine.SR
+        janelas = engine.planeja_janelas_nemo_tdt(
+            total, np_.ones(total, dtype=np_.float32))
+        self.assertGreaterEqual(len(janelas), 2)
+        self.assertEqual(janelas[0][0], 0)
+        self.assertEqual(janelas[-1][1], total)
+        for anterior, atual in zip(janelas, janelas[1:]):
+            self.assertEqual(anterior[1], atual[0])
+        for inicio, fim in janelas:
+            self.assertLessEqual(fim - inicio, engine.NEMO_TDT_MAX_SAMPLES)
+
+        eng = self._engine_fake(np_)
+        vistos = []
+
+        def nucleo(pcm, cancel_event=None):
+            vistos.append(len(pcm))
+            return {"texto": "bloco", "steps": []}
+
+        eng._transcrever_nucleo = nucleo
+        texto = eng.transcribe_pcm(np_.ones(total, dtype=np_.float32))
+        self.assertEqual(sum(vistos), total)
+        self.assertEqual(len(vistos), len(janelas))
+        self.assertEqual(texto, "bloco bloco")
+
+    def test_dispatch_ort_nemo_tdt_e_motor_desconhecido(self):
+        entrada = {"category": "offline", "engine": "ort_nemo_tdt"}
+        sentinela = object()
+        with patch.object(engine, "catalog_entry", return_value=entrada), \
+                patch.object(engine, "OrtNemoTdtParakeetEngine",
+                             return_value=sentinela) as fabrica:
+            self.assertIs(
+                engine.create_local_offline_engine(
+                    "parakeet_ptbr_30s_int8", threads=3),
+                sentinela,
+            )
+            fabrica.assert_called_once_with(
+                "parakeet_ptbr_30s_int8", threads=3, root_dir=None)
+        with patch.object(
+                engine, "catalog_entry",
+                return_value={"category": "offline", "engine": "outro"}):
+            with self.assertRaises(RuntimeError):
+                engine.create_local_offline_engine("desconhecido")
+
+    def test_close_e_idempotente(self):
+        eng = engine.OrtNemoTdtParakeetEngine.__new__(
+            engine.OrtNemoTdtParakeetEngine)
+        eng._sessions = [Mock(), Mock()]
+        eng.preprocessor = Mock()
+        eng.encoder = Mock()
+        eng.decoder_joint = Mock()
+        eng.close()
+        eng.close()
+        self.assertEqual(eng._sessions, [])
+        self.assertIsNone(eng.preprocessor)
+        self.assertIsNone(eng.encoder)
+        self.assertIsNone(eng.decoder_joint)
+
+    def _preencher_modelo_valido(self, alvo: Path):
+        for nome in engine.LOCAL_ASR_CATALOG["parakeet_ptbr_30s_int8"]["files"]:
+            (alvo / nome).write_bytes(b"onnx")
+        (alvo / "config.json").write_text(json.dumps({
+            "model_type": "nemo-conformer-tdt",
+            "features_size": 128,
+            "subsampling_factor": 8,
+        }), encoding="utf-8")
+        (alvo / "vocab.txt").write_text(
+            "<unk> 0\n a 1\n<blk> 2\n", encoding="utf-8")
+
+    @staticmethod
+    def _ort_fake(sessoes):
+        ort = Mock()
+        ort.SessionOptions.return_value = Mock(
+            intra_op_num_threads=0, inter_op_num_threads=0)
+        ort.InferenceSession.side_effect = sessoes
+        return ort
+
+    def test_validate_ort_nemo_tdt_sucesso(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alvo = Path(tmp)
+            self._preencher_modelo_valido(alvo)
+            sessoes = [Mock(), Mock(), Mock()]
+            ort = self._ort_fake(sessoes)
+            with patch.object(engine, "_ensure_ort_dependencies",
+                              return_value=ort):
+                engine.validate_installed_model_runtime(
+                    "parakeet_ptbr_30s_int8", alvo, root_dir=tmp)
+            self.assertEqual(ort.InferenceSession.call_count, 3)
+
+    def test_validate_ort_nemo_tdt_arquivo_ausente_falha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alvo = Path(tmp)
+            self._preencher_modelo_valido(alvo)
+            (alvo / "nemo128.onnx").unlink()
+            with patch.object(engine, "_ensure_ort_dependencies",
+                              return_value=self._ort_fake([])):
+                with self.assertRaisesRegex(RuntimeError, "incompleto"):
+                    engine.validate_installed_model_runtime(
+                        "parakeet_ptbr_30s_int8", alvo, root_dir=tmp)
+
+    def test_validate_ort_nemo_tdt_onnx_corrompido_falha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alvo = Path(tmp)
+            self._preencher_modelo_valido(alvo)
+            ort = self._ort_fake([Mock(), RuntimeError("grafo inválido")])
+            with patch.object(engine, "_ensure_ort_dependencies",
+                              return_value=ort):
+                with self.assertRaisesRegex(RuntimeError, "inválido"):
+                    engine.validate_installed_model_runtime(
+                        "parakeet_ptbr_30s_int8", alvo, root_dir=tmp)
+
+    def test_validate_ort_nemo_tdt_vocab_sem_blank_falha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alvo = Path(tmp)
+            self._preencher_modelo_valido(alvo)
+            (alvo / "vocab.txt").write_text("<unk> 0\n a 1\n", encoding="utf-8")
+            with patch.object(engine, "_ensure_ort_dependencies",
+                              return_value=self._ort_fake([])):
+                with self.assertRaisesRegex(RuntimeError, "blk"):
+                    engine.validate_installed_model_runtime(
+                        "parakeet_ptbr_30s_int8", alvo, root_dir=tmp)
+
+
+class RecomendacaoNModelosTest(unittest.TestCase):
+    """Recomendação offline para 1, 2, 3+ modelos, RAM e desempate de 5%."""
+
+    hardware_alto = {
+        "physical_cores": 8, "total_ram_gb": 32.0,
+        "available_ram_gb": 20.0,
+    }
+
+    @staticmethod
+    def _r(model_id, threads, speed):
+        return {
+            "model_id": model_id, "threads": threads,
+            "speed_x": speed, "rtf": round(1.0 / speed, 4),
+        }
+
+    def test_tres_modelos_escolhe_mais_rapido_e_cita_todos(self):
+        resultados = [
+            self._r("qualcomm_parakeet_p", 7, 10.0),
+            self._r("parakeet_v3_int8", 7, 8.0),
+            self._r("parakeet_ptbr_30s_int8", 4, 14.0),
+        ]
+        rec = engine.recommend_from_benchmark_results(
+            "offline", self.hardware_alto, resultados)
+        self.assertEqual(
+            rec["recommended_model_id"], "parakeet_ptbr_30s_int8")
+        self.assertEqual(
+            rec["recommended_server_name"], "local_parakeet_ptbr_30s")
+        self.assertEqual(rec["recommended_threads"], 4)
+        for nome in ("Qualcomm", "Parakeet v3", "Parakeet PT-BR 30s"):
+            self.assertIn(nome, rec["reason"])
+
+    def test_ram_baixa_prioriza_leves_e_desempate_de_5_porcento(self):
+        hardware = {
+            "physical_cores": 8, "total_ram_gb": 8.0,
+            "available_ram_gb": 2.0,
+        }
+        resultados = [
+            self._r("qualcomm_parakeet_p", 7, 20.0),
+            self._r("parakeet_v3_int8", 7, 9.0),
+            self._r("parakeet_ptbr_30s_int8", 4, 9.4),
+        ]
+        rec = engine.recommend_from_benchmark_results(
+            "offline", hardware, resultados)
+        self.assertEqual(
+            rec["recommended_model_id"], "parakeet_ptbr_30s_int8")
+        self.assertIn("RAM baixa", rec["reason"])
+        self.assertIn("Qualcomm", rec["reason"])
+        self.assertIn("Parakeet v3", rec["reason"])
+
+    def test_empate_tres_modelos_e_deterministico(self):
+        base = [
+            self._r("qualcomm_parakeet_p", 7, 10.0),
+            self._r("parakeet_v3_int8", 7, 10.4),
+            self._r("parakeet_ptbr_30s_int8", 7, 10.3),
+        ]
+        rec = engine.recommend_from_benchmark_results(
+            "offline", self.hardware_alto, base)
+        self.assertEqual(rec["recommended_model_id"], "qualcomm_parakeet_p")
+        self.assertIn("Empate técnico", rec["reason"])
+        sem_qualcomm = [
+            item for item in base
+            if item["model_id"] != "qualcomm_parakeet_p"
+        ]
+        rec2 = engine.recommend_from_benchmark_results(
+            "offline", self.hardware_alto, sem_qualcomm)
+        self.assertEqual(
+            rec2["recommended_model_id"], "parakeet_ptbr_30s_int8")
+
+    def test_threads_do_novo_modelo_usam_tolerancia_de_10_porcento(self):
+        resultados = [
+            self._r("parakeet_ptbr_30s_int8", 2, 5.0),
+            self._r("parakeet_ptbr_30s_int8", 4, 10.0),
+            self._r("parakeet_ptbr_30s_int8", 8, 10.5),
+        ]
+        rec = engine.recommend_from_benchmark_results(
+            "offline", self.hardware_alto, resultados)
+        self.assertEqual(rec["recommended_model_id"], "parakeet_ptbr_30s_int8")
+        self.assertEqual(rec["recommended_threads"], 4)
 
 
 if __name__ == "__main__":

@@ -169,6 +169,18 @@ class LayoutBenchmarkDireitaTest(BasePainelTest):
             self.assertTrue(dlg.content_scroll_y.winfo_manager())
             self.assertTrue(dlg.content_scroll_x.winfo_manager())
 
+    def test_tela_pequena_offline_tres_modelos_sem_cortar_conteudo(self):
+        with patch.object(LocalAsrDialog, 'winfo_screenheight', return_value=768), \
+             patch.object(LocalAsrDialog, 'winfo_screenwidth', return_value=900):
+            dlg = self.abrir('offline')
+            dlg._prepare_benchmark_bars(dlg.model_ids)
+            self.root.update_idletasks()
+            self.assertEqual(len(dlg.cards), 3)
+            self.assertLessEqual(dlg.winfo_reqheight(), 688)
+            self.assertLessEqual(dlg.winfo_reqwidth(), 880)
+            self.assertTrue(dlg.content_scroll_y.winfo_manager())
+            self.assertTrue(dlg.content_scroll_x.winfo_manager())
+
     def test_secao_benchmark_fica_a_direita_dos_cartoes_nos_dois_paineis(self):
         for category in ("offline", "streaming"):
             with self.subTest(category=category):
@@ -1025,6 +1037,38 @@ class BenchmarkProgressTest(BasePainelTest):
 
 
 class BenchmarkResultsTableTest(BasePainelTest):
+    def test_offline_tres_barras_progresso_e_recomendacao_ptbr(self):
+        dlg = self.abrir(category="offline")
+        modelos = [
+            "qualcomm_parakeet_p", "parakeet_v3_int8",
+            "parakeet_ptbr_30s_int8",
+        ]
+        dlg._prepare_benchmark_bars(modelos)
+        self.assertEqual(list(dlg._bench_bar_rows), modelos)
+        dlg._benchmark_info = {
+            "modelos": modelos,
+            "pontos": [1, 2, 4, 8],
+            "progress": {
+                "qualcomm_parakeet_p": 4,
+                "parakeet_v3_int8": 2,
+                "parakeet_ptbr_30s_int8": 1,
+            },
+            "total": 4,
+            "current_model_id": "parakeet_ptbr_30s_int8",
+            "current_threads": 8,
+            "started_at": time.monotonic() - 30,
+        }
+        dlg._sync_benchmark_progress()
+        esperados = {
+            "qualcomm_parakeet_p": (100, "100% (4/4)"),
+            "parakeet_v3_int8": (50, "50% (2/4)"),
+            "parakeet_ptbr_30s_int8": (25, "25% (1/4) · 8 threads"),
+        }
+        for model_id, (pct, texto) in esperados.items():
+            valor, rotulo = dlg._bench_bar_rows[model_id]
+            self.assertEqual(int(valor.get()), pct)
+            self.assertEqual(rotulo.get(), texto)
+        self.assertIn("Parakeet PT-BR 30s", dlg.benchmark_status_var.get())
     def _resultado_valido(self):
         return {
             "results": [
@@ -1089,6 +1133,46 @@ class BenchmarkResultsTableTest(BasePainelTest):
         self.assertIn("Nemotron 560ms", " ".join(map(str, destacados[0])))
         self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
         self.assertIn("Recomendação", dlg.benchmark_var.get())
+
+    def test_offline_tres_modelos_falha_e_recomendacao_ptbr(self):
+        dlg = self.abrir(category="offline")
+        resultado = {
+            "results": [
+                {"model_id": "qualcomm_parakeet_p", "threads": 8,
+                 "speed_x": 10.0, "rtf": 0.1},
+                {"model_id": "parakeet_v3_int8", "threads": 8,
+                 "speed_x": 8.0, "rtf": 0.125},
+                {"model_id": "parakeet_ptbr_30s_int8", "threads": 4,
+                 "speed_x": 12.0, "rtf": 0.083},
+            ],
+            "failures": [
+                {"model_id": "qualcomm_parakeet_p", "threads": 12,
+                 "error": "boom no encoder"},
+            ],
+            "recommendation": {
+                "recommended_model_id": "parakeet_ptbr_30s_int8",
+                "recommended_threads": 4,
+                "recommended_server_name": "local_parakeet_ptbr_30s",
+                "needs_install": False,
+                "reason": "três modelos medidos; PT-BR 30s venceu",
+            },
+        }
+        instalados = {
+            "qualcomm_parakeet_p", "parakeet_v3_int8",
+            "parakeet_ptbr_30s_int8",
+        }
+        with patch.object(panel, "installed_model_ids",
+                          return_value=instalados):
+            dlg._render_benchmark_result(resultado, None)
+            self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
+            dlg.apply_button.invoke()
+        valores = self._valores(dlg)
+        self.assertEqual(len(valores), 4)
+        textos = " ".join(" ".join(map(str, v)) for v in valores)
+        self.assertIn("boom no encoder", textos)
+        self.assertIn("três modelos medidos", dlg.benchmark_var.get())
+        dlg.on_apply_recommendation.assert_called_once_with(
+            "local_parakeet_ptbr_30s", 4)
 
     def test_recomendacao_invalida_nao_habilita_aplicar(self):
         dlg = self.abrir(category="streaming")
@@ -1275,6 +1359,16 @@ class FormatoTamanhoTest(BasePainelTest):
                          if t.startswith("Disco:"))
             self.assertIn(esperado, linha)
             self.assertIn("(+24 MB runtime Sherpa)", linha)
+
+    def test_card_parakeet_ptbr_30s_sem_runtime_sherpa(self):
+        dlg = self.abrir()
+        linha = next(t for t in _card_texts(dlg, "parakeet_ptbr_30s_int8")
+                     if t.startswith("Disco:"))
+        self.assertIn("~673 MB", linha)
+        self.assertNotIn("runtime Sherpa", linha)
+        textos = _card_texts(dlg, "parakeet_ptbr_30s_int8")
+        self.assertTrue(any("Prós:" in t for t in textos))
+        self.assertTrue(any("Contras:" in t for t in textos))
 
     def test_card_streaming_em_mb_com_runtime(self):
         dlg = self.abrir(category="streaming")
