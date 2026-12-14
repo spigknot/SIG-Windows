@@ -173,41 +173,78 @@ class SeletoresTest(BaseTkTest):
         finally:
             self.close_settings(win)
 
-    def test_locais_instalados_primeiro_e_threads_condicionais(self):
+    def test_locais_instalados_primeiro_sem_threads_no_seletor(self):
         import local_asr_store
         with patch.object(local_asr_store, "installed_model_ids",
                           return_value={"qualcomm_parakeet_p"}):
             win = self.open_settings()
             try:
-                combos = [w for w in descendants(win)
-                          if isinstance(w, sig_app.ttk.Combobox)
-                          and w.cget("width") == 44]
-                self.assertGreaterEqual(len(combos), 2)
-                rest, streaming = combos[0], combos[1]
-                self.assertTrue(
-                    rest.cget("values")[0] == "Local (Qualcomm Parakeet)",
-                    f"valores REST: {rest.cget('values')[:3]}",
-                )
-                spins = [w for w in descendants(win)
-                         if isinstance(w, sig_app.ttk.Spinbox)]
-                self.assertGreaterEqual(len(spins), 2)
-                # Offline escondido com modelo remoto; aparece com o local.
-                self.assertEqual(spins[0].master.winfo_manager(), "")
-                rest.set("Local (Qualcomm Parakeet)")
+                rest, _streaming = self._combos44(win)[:2]
+                self.assertEqual(rest.cget("values")[0], "Local (Qualcomm Parakeet) - CPU")
+                rest.set(rest.cget("values")[0])
                 self.root.update_idletasks()
-                self.assertEqual(spins[0].master.winfo_manager(), "grid")
-                # Streaming continua oculto (Nemotron não instalado).
-                self.assertEqual(spins[1].master.winfo_manager(), "")
-                nucleos = sig_app.physical_cpu_count()
-                self.assertEqual(spins[0].get(), str(max(1, nucleos - 1)))
-                # Alerta acima de n núcleos físicos.
-                self.root.setvar(str(spins[0].cget("textvariable")), str(nucleos + 1))
+                self.assertFalse(any(isinstance(w, sig_app.ttk.Spinbox)
+                                     for w in descendants(rest.master)))
+            finally:
+                self.close_settings(win)
+
+    def test_threads_por_modelo_no_modal_sobrevivem_ao_fechar(self):
+        import local_asr_panel
+        import local_asr_store
+        from ui_widgets import NodeSlider
+
+        with patch.object(local_asr_store, "installed_model_ids",
+                          return_value={"qualcomm_parakeet_p", "tagarela_int8"}), \
+             patch.object(local_asr_panel.LocalAsrDialog, "_start_manifest_refresh"), \
+             patch.object(local_asr_panel, "max_local_asr_threads", return_value=8), \
+             patch("settings_store.max_local_asr_threads", return_value=8):
+            self.app.settings["local_asr_offline_threads"] = 2
+            win = self.open_settings()
+            try:
+                selector, _streaming = self._combos44(win)[:2]
+                original = "Local (Qualcomm Parakeet) - CPU"
+                selector.set(original)
+                manage = next(w for w in descendants(win)
+                              if isinstance(w, sig_app.ttk.Button)
+                              and w.cget("text") == "Adicionar / gerenciar modelo local...")
+                manage.invoke()
+                dialog = next(w for w in win.winfo_children()
+                              if isinstance(w, local_asr_panel.LocalAsrDialog))
+                first = "qualcomm_parakeet_p"
+                second = "tagarela_int8"
+                dialog._thread_buttons[first].invoke()
+                popup = dialog._threads_popup
+                slider = next(w for w in descendants(popup) if isinstance(w, NodeSlider))
+                self.assertEqual(slider.values, list(range(1, 9)))
+                buttons = {w.cget("text"): w for w in descendants(popup)
+                           if isinstance(w, sig_app.ttk.Button)}
+                self.root.deiconify()
+                self.root.update()
+                self.assertTrue(popup.winfo_viewable())
+                self.assertLess(buttons["−"].winfo_x(), slider.winfo_x())
+                self.assertLess(slider.winfo_x(), buttons["+"].winfo_x())
+                buttons["+"].invoke()
+                self.assertEqual(slider.get(), 3)
+                buttons["−"].invoke()
+                self.assertEqual(slider.get(), 2)
+                for _ in range(8):
+                    buttons["+"].invoke()
+                self.assertEqual(slider.get(), 8)
+                self.assertEqual(dialog._thread_buttons[first].cget("text"), "Threads: 8")
+                self.assertEqual(dialog._thread_buttons[second].cget("text"), "Threads: 2")
+                self.assertEqual(sig_app.load_settings()["local_asr_model_threads"], {first: 8})
+                dialog._on_close()
                 self.root.update_idletasks()
-                avisos = [w for w in descendants(win)
-                          if isinstance(w, tk.Label)
-                          and str(w.cget("text")).startswith("Atenção: acima de")]
-                visiveis = [w for w in avisos if w.winfo_manager() == "pack"]
-                self.assertTrue(visiveis, "alerta de threads deveria aparecer")
+                self.assertEqual(selector.get(), original)
+                manage.invoke()
+                reopened = next(w for w in win.winfo_children()
+                                if isinstance(w, local_asr_panel.LocalAsrDialog))
+                self.assertEqual(reopened._thread_buttons[first].cget("text"), "Threads: 8")
+                reopened.on_apply_recommendation("local_tagarela", 4)
+                self.assertEqual(selector.get(), original)
+                self.assertEqual(sig_app.load_settings()["local_asr_model_threads"],
+                                 {first: 8, second: 4})
+                reopened._on_close()
             finally:
                 self.close_settings(win)
 
@@ -223,9 +260,9 @@ class SeletoresTest(BaseTkTest):
                           if isinstance(w, sig_app.ttk.Combobox)
                           and w.cget("width") == 44]
                 valores = list(combos[1].cget("values"))
-                self.assertEqual(valores[0], "Local (Nemotron 320ms)")
-                self.assertEqual(valores[1], "Local (Nemotron 560ms)")
-                self.assertEqual(valores[2], "Local (Nemotron 1120ms)")
+                self.assertEqual(valores[0], "Local (Nemotron 320 ms)")
+                self.assertEqual(valores[1], "Local (Nemotron 560 ms)")
+                self.assertEqual(valores[2], "Local (Nemotron 1120 ms)")
             finally:
                 self.close_settings(win)
 
@@ -242,7 +279,7 @@ class SeletoresTest(BaseTkTest):
             win = self.open_settings()
             try:
                 rest, streaming = self._combos44(win)[:2]
-                for value in ('Local (Nemotron 560ms)', next(v for v in streaming.cget('values') if 'Grok' in v)):
+                for value in ('Local (Nemotron 560 ms)', next(v for v in streaming.cget('values') if 'Grok' in v)):
                     streaming.set(value)
                     self.root.update_idletasks()
                     self.assertEqual([w for w in self._combos44(win) if w.master is rest.master], [rest, streaming])
@@ -259,8 +296,8 @@ class SeletoresTest(BaseTkTest):
             win = self.open_settings()
             try:
                 _rest, streaming = self._combos44(win)[:2]
-                self.assertEqual(streaming.get(), "Local (Nemotron 1120ms)")
-                self.assertNotIn("Local (Nemotron 560ms)",
+                self.assertEqual(streaming.get(), "Local (Nemotron 1120 ms)")
+                self.assertNotIn("Local (Nemotron 560 ms)",
                                  list(streaming.cget("values")))
                 for combo in (_rest, streaming):
                     self.assertTrue(combo.cget("postcommand"),
@@ -272,10 +309,10 @@ class SeletoresTest(BaseTkTest):
                     self.root.tk.call(streaming.cget("postcommand"))
                     self.root.update_idletasks()
                 valores = list(streaming.cget("values"))
-                self.assertEqual(valores[:3], ["Local (Nemotron 320ms)",
-                                               "Local (Nemotron 560ms)",
-                                               "Local (Nemotron 1120ms)"])
-                self.assertEqual(streaming.get(), "Local (Nemotron 1120ms)",
+                self.assertEqual(valores[:3], ["Local (Nemotron 320 ms)",
+                                               "Local (Nemotron 560 ms)",
+                                               "Local (Nemotron 1120 ms)"])
+                self.assertEqual(streaming.get(), "Local (Nemotron 1120 ms)",
                                  "postcommand não deve trocar a seleção atual")
             finally:
                 self.close_settings(win)
@@ -295,7 +332,7 @@ class SeletoresTest(BaseTkTest):
             win = self.open_settings()
             try:
                 _rest, streaming = self._combos44(win)[:2]
-                self.assertNotIn("Local (Nemotron 560ms)",
+                self.assertNotIn("Local (Nemotron 560 ms)",
                                  list(streaming.cget("values")))
                 botoes = [w for w in descendants(win)
                           if isinstance(w, sig_app.ttk.Button)
@@ -309,7 +346,7 @@ class SeletoresTest(BaseTkTest):
                 atuais.add("nemotron_560ms_int8")
                 holder["dlg"].destroy()
                 self.root.update_idletasks()
-                self.assertIn("Local (Nemotron 560ms)",
+                self.assertIn("Local (Nemotron 560 ms)",
                               list(streaming.cget("values")))
             finally:
                 self.close_settings(win)
@@ -322,7 +359,7 @@ class SeletoresTest(BaseTkTest):
                           return_value={"nemotron_560ms_int8"}):
             win = self.open_settings()
             _rest, streaming = self._combos44(win)[:2]
-            self.assertEqual(streaming.get(), "Local (Nemotron 560ms)")
+            self.assertEqual(streaming.get(), "Local (Nemotron 560 ms)")
             salvar = next(w for w in descendants(win)
                           if isinstance(w, sig_app.ttk.Button)
                           and w.cget("text") == "Salvar"
@@ -395,23 +432,23 @@ class MultiModelosTest(BaseTkTest):
         import local_asr_store
         with patch.object(local_asr_store, "installed_model_ids",
                           return_value={"qualcomm_parakeet_p",
-                                        "parakeet_v3_int8",
+                                        "tagarela_int8",
                                         "parakeet_ptbr_30s_int8",
                                         "nemotron_560ms_int8"}):
             disponiveis = self.app._available_multi_transcription_models()
             rotulos = list(disponiveis)
             self.assertEqual(rotulos[:3], [
-                "Local (Qualcomm Parakeet)",
-                "Local (Parakeet v3)",
+                "Local (Qualcomm Parakeet) - CPU",
+                "Local (TAGARELA PT-BR)",
                 "Local (Parakeet PT-BR 30s)",
             ])
-            self.assertNotIn("Local (Nemotron 560ms)", rotulos)
-            self.assertNotIn("Local (Nemotron 1120ms)", rotulos)
-            self.assertNotIn("Local (Nemotron 320ms)", rotulos)
+            self.assertNotIn("Local (Nemotron 560 ms)", rotulos)
+            self.assertNotIn("Local (Nemotron 1120 ms)", rotulos)
+            self.assertNotIn("Local (Nemotron 320 ms)", rotulos)
 
 
 class ModalTest(BaseTkTest):
-    def test_cartoes_pros_contras_e_estados_dos_botoes(self):
+    def test_cartoes_descricoes_e_estados_dos_botoes(self):
         from local_asr_panel import open_local_asr_dialog
         root_dir = Path(self.temp.name) / "asr"
         dialogo = open_local_asr_dialog(
@@ -421,18 +458,22 @@ class ModalTest(BaseTkTest):
             self.assertEqual(dialogo.title(), "Modelos locais — REST / offline")
             self.assertEqual(
                 set(dialogo.cards),
-                {"qualcomm_parakeet_p", "parakeet_v3_int8",
+                {"qualcomm_parakeet_p", "parakeet_v3_int8", "tagarela_int8",
                  "parakeet_ptbr_30s_int8"},
             )
             for model_id, widgets in dialogo.cards.items():
                 textos = [w.cget("text") for w in descendants(widgets["frame"])
                           if isinstance(w, (sig_app.ttk.Label, tk.Label))]
-                self.assertTrue(any(t.startswith("Prós:") for t in textos))
-                self.assertTrue(any(t.startswith("Contras:") for t in textos))
+                if model_id == "qualcomm_parakeet_p":
+                    self.assertIn("Transcrição full CPU.", textos)
+                elif model_id == "tagarela_int8":
+                    self.assertIn("Ajustado para pt-BR. Full CPU.", textos)
+                elif model_id == "parakeet_ptbr_30s_int8":
+                    self.assertIn("Ajustado para pt-BR. Full CPU (ONNX Runtime).", textos)
                 self.assertEqual(str(widgets["download"].cget("text")), "Baixar")
                 self.assertEqual(str(widgets["download"].cget("state")), "normal")
-                self.assertEqual(str(widgets["install"].cget("state")), "disabled")
-                self.assertIn("Não baixado", str(widgets["badge_var"].get()))
+                self.assertFalse(widgets["delete"].winfo_manager())
+                self.assertIn("Não instalado", str(widgets["badge_var"].get()))
         finally:
             dialogo.destroy()
 
@@ -451,8 +492,7 @@ class ModalTest(BaseTkTest):
                                             "partial_bytes": 0}):
                 dialogo.refresh()
                 widgets = dialogo.cards["nemotron_560ms_int8"]
-                self.assertEqual(str(widgets["download"].cget("text")), "Instalado")
-                self.assertEqual(str(widgets["download"].cget("state")), "disabled")
+                self.assertFalse(widgets["download"].winfo_manager())
                 self.assertEqual(str(widgets["delete"].cget("state")), "normal")
             model = "nemotron_560ms_int8"
             with patch.object(local_asr_panel, 'installed_model_ids', return_value={model}):
@@ -480,7 +520,7 @@ class ModalTest(BaseTkTest):
             resultados = [
                 {"model_id": "qualcomm_parakeet_p", "threads": 8,
                  "speed_x": 14.0},
-                {"model_id": "parakeet_v3_int8", "threads": 8,
+                {"model_id": "tagarela_int8", "threads": 8,
                  "speed_x": 9.0},
                 {"model_id": "parakeet_ptbr_30s_int8", "threads": 4,
                  "speed_x": 12.0},
@@ -493,7 +533,7 @@ class ModalTest(BaseTkTest):
                 "reason": "comparativo com três modelos",
             }
             instalados = {
-                "qualcomm_parakeet_p", "parakeet_v3_int8",
+                "qualcomm_parakeet_p", "tagarela_int8",
                 "parakeet_ptbr_30s_int8",
             }
             with patch.object(local_asr_panel, "installed_model_ids",
@@ -648,14 +688,14 @@ class LoteLocalTest(BaseTkTest):
         job, _wav = self._job("a")
         motor = Mock()
         motor.transcribe_wav.return_value = "lote local"
-        settings = {"transcription_server": "local_parakeet_v3",
+        settings = {"transcription_server": "local_tagarela",
                     "local_asr_offline_threads": 2, "_local_engine": motor}
         with patch.object(self.app, "_queue"), \
                 patch.object(sig_app, "is_model_installed", return_value=True):
             self.app._transcribe_job(job, "", None, settings, 1)
         import json
         bruto = json.loads(job.raw_path.read_text(encoding="utf-8"))
-        self.assertEqual(bruto["model_id"], "parakeet_v3_int8")
+        self.assertEqual(bruto["model_id"], "tagarela_int8")
         self.assertEqual(bruto["threads"], 2)
         self.assertEqual(bruto["text"], "lote local")
         self.assertEqual(job.txt_path.read_text(encoding="utf-8"), "lote local")
@@ -677,8 +717,9 @@ class LoteLocalTest(BaseTkTest):
             def __exit__(self, *a):
                 return False
 
-        settings = {"transcription_server": "local_parakeet_v3",
-                    "local_asr_offline_threads": 2, "transcribe_parallel": 16}
+        settings = {"transcription_server": "local_tagarela",
+                    "local_asr_offline_threads": 2, "transcribe_parallel": 16,
+                    "local_asr_model_threads": {"tagarela_int8": 4}}
         with patch.object(sig_app, "is_model_installed", return_value=True), \
                 patch.object(sig_app, "create_local_offline_engine",
                              return_value=MotorCtx()) as fabrica, \
@@ -686,7 +727,7 @@ class LoteLocalTest(BaseTkTest):
                 patch.object(self.app, "_queue_phase_progress"):
             self.app._run_transcriptions(jobs, settings)
         fabrica.assert_called_once_with(
-            "parakeet_v3_int8", threads=2)
+            "tagarela_int8", threads=4)
         self.assertEqual(motor.transcribe_wav.call_count, 2)
         # Contrato: o lote local roda sequencial (paralelismo 1) com a engine
         # reutilizada, nunca uma engine por arquivo em paralelo.
@@ -719,7 +760,7 @@ class LoteLocalTest(BaseTkTest):
         self.app.convert_only_var.set(False)
         self.app.vad_only_var.set(False)
         self.app.concatenate_audio_var.set(False)
-        marca = "local_parakeet_v3"
+        marca = "local_tagarela"
         self.app.multi_transcription_model_vars = {
             marca: tk.BooleanVar(master=self.root, value=True)}
         capturado = {}
@@ -929,7 +970,7 @@ class LoteUploaderLabelsTest(BaseTkTest):
                     "transcribe_parallel": 4,
                     "_multi_transcription": True,
                     "_multi_transcription_models": ["local_qualcomm_parakeet",
-                                                    "local_parakeet_v3"]}
+                                                    "local_tagarela"]}
         with patch.object(sig_app, "is_model_installed", return_value=True), \
                 patch.object(sig_app, "create_transcription_uploader") as fabrica, \
                 patch.object(sig_app, "create_local_offline_engine") as motor_fab, \

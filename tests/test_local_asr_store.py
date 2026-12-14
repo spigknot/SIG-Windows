@@ -40,6 +40,11 @@ MODEL_SPECS = {
         "requires_runtime": "sherpa_win_x64",
         "files": ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
     },
+    "tagarela_int8": {
+        "category": "offline", "engine": "sherpa_offline",
+        "requires_runtime": "sherpa_win_x64",
+        "files": ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
+    },
     "parakeet_ptbr_30s_int8": {
         "category": "offline", "engine": "ort_nemo_tdt", "requires_runtime": None,
         "files": ("encoder-model.int8.onnx", "decoder_joint-model.int8.onnx",
@@ -204,21 +209,24 @@ class LocalAsrStoreTest(unittest.TestCase):
         self.servidor = ServidorLocal(arquivos)
         self.addCleanup(self.servidor.fechar)
 
-    def test_catalogo_tem_os_6_modelos_com_labels_e_pros_contras(self):
+    def test_catalogo_tem_os_7_modelos_com_labels_e_pros_contras(self):
         self.assertEqual(
             set(store.LOCAL_ASR_CATALOG),
-            {"qualcomm_parakeet_p", "parakeet_v3_int8",
+            {"qualcomm_parakeet_p", "parakeet_v3_int8", "tagarela_int8",
              "parakeet_ptbr_30s_int8", "nemotron_560ms_int8",
              "nemotron_1120ms_int8", "nemotron_320ms_int8"},
         )
         esperados = {
-            "qualcomm_parakeet_p": ("offline", "Local (Qualcomm Parakeet)"),
+            "qualcomm_parakeet_p": (
+                "offline", "Local (Qualcomm Parakeet) - CPU"),
             "parakeet_v3_int8": ("offline", "Local (Parakeet v3)"),
+            "tagarela_int8": ("offline", "Local (TAGARELA PT-BR)"),
             "parakeet_ptbr_30s_int8": (
                 "offline", "Local (Parakeet PT-BR 30s)"),
-            "nemotron_560ms_int8": ("streaming", "Local (Nemotron 560ms)"),
-            "nemotron_1120ms_int8": ("streaming", "Local (Nemotron 1120ms)"),
-            "nemotron_320ms_int8": ("streaming", "Local (Nemotron 320ms)"),
+            "nemotron_560ms_int8": ("streaming", "Local (Nemotron 560 ms)"),
+            "nemotron_1120ms_int8": (
+                "streaming", "Local (Nemotron 1120 ms)"),
+            "nemotron_320ms_int8": ("streaming", "Local (Nemotron 320 ms)"),
         }
         for model_id, (categoria, rotulo) in esperados.items():
             with self.subTest(modelo=model_id):
@@ -242,7 +250,7 @@ class LocalAsrStoreTest(unittest.TestCase):
         ]
         self.assertEqual(
             offline,
-            ["qualcomm_parakeet_p", "parakeet_v3_int8",
+            ["qualcomm_parakeet_p", "parakeet_v3_int8", "tagarela_int8",
              "parakeet_ptbr_30s_int8"],
         )
         self.assertEqual(
@@ -276,8 +284,8 @@ class LocalAsrStoreTest(unittest.TestCase):
         )
         self.assertEqual(
             [transcription_server_label(s) for s in locais],
-            ["Local (Nemotron 320ms)", "Local (Nemotron 560ms)",
-             "Local (Nemotron 1120ms)"],
+            ["Local (Nemotron 320 ms)", "Local (Nemotron 560 ms)",
+             "Local (Nemotron 1120 ms)"],
         )
         self.assertIn("local_nemotron_560ms", LOCAL_ASR_STREAMING_NAMES)
         # Só o N560 instalado: continua visível sozinho entre os locais.
@@ -381,47 +389,47 @@ class LocalAsrStoreTest(unittest.TestCase):
 
         with self.assertRaises(Cancelled):
             store.download_model(
-                "parakeet_v3_int8", manifest=manifesto, root_dir=self.root,
+                "tagarela_int8", manifest=manifesto, root_dir=self.root,
                 cancel_event=cancel, progress_cb=progresso, base_url=base)
         partes = list(
-            (self.root / "downloads" / "parakeet_v3_int8").glob("*.part"))
+            (self.root / "downloads" / "tagarela_int8").glob("*.part"))
         self.assertTrue(partes, "o .part deveria ter sido preservado")
         self.assertGreater(
-            store.get_model_status("parakeet_v3_int8", self.root)["partial_bytes"], 0)
+            store.get_model_status("tagarela_int8", self.root)["partial_bytes"], 0)
         store.download_model(
-            "parakeet_v3_int8", manifest=manifesto, root_dir=self.root,
+            "tagarela_int8", manifest=manifesto, root_dir=self.root,
             base_url=base)
         self.assertTrue(
             any(r.startswith("bytes=") for r in _Handler.ranges_vistos),
             "a retomada deveria usar HTTP Range (206)",
         )
         self.assertEqual(
-            store.get_model_status("parakeet_v3_int8", self.root)["state"],
+            store.get_model_status("tagarela_int8", self.root)["state"],
             "downloaded",
         )
         self.assertEqual(
-            list((self.root / "downloads" / "parakeet_v3_int8").glob("*.part")), [])
+            list((self.root / "downloads" / "tagarela_int8").glob("*.part")), [])
 
     def test_sha_invalido_remove_corrompido_e_nao_promove(self):
         arquivos, manifesto = _montar_arquivos()
         manifesto = json.loads(json.dumps(manifesto))
-        alvo = manifesto["models"]["parakeet_v3_int8"]["files"][0]
+        alvo = manifesto["models"]["tagarela_int8"]["files"][0]
         alvo["sha256"] = "0" * 64
         with self.assertRaises(RuntimeError):
             store.download_model(
-                "parakeet_v3_int8", manifest=manifesto, root_dir=self.root,
+                "tagarela_int8", manifest=manifesto, root_dir=self.root,
                 base_url=self.servidor.base_url)
-        destino = (self.root / "downloads" / "parakeet_v3_int8" / alvo["name"])
+        destino = (self.root / "downloads" / "tagarela_int8" / alvo["name"])
         self.assertFalse(destino.exists())
         self.assertEqual(
-            store.get_model_status("parakeet_v3_int8", self.root)["state"],
+            store.get_model_status("tagarela_int8", self.root)["state"],
             "not_downloaded",
         )
 
     def test_gc_do_runtime_sherpa_remove_so_no_ultimo(self):
         base = self.servidor.base_url
         store.fetch_remote_manifest(base_url=base, root_dir=self.root)
-        for model_id in ("parakeet_v3_int8", "nemotron_560ms_int8"):
+        for model_id in ("tagarela_int8", "nemotron_560ms_int8"):
             store.download_model(
                 model_id, manifest=self.manifesto, root_dir=self.root,
                 base_url=base)
@@ -430,7 +438,7 @@ class LocalAsrStoreTest(unittest.TestCase):
         runtime = self.root / "runtime" / store.RUNTIME_DIRNAME
         self.assertTrue(runtime.is_dir())
         resultado = store.delete_model_files(
-            "parakeet_v3_int8", root_dir=self.root)
+            "tagarela_int8", root_dir=self.root)
         self.assertFalse(resultado["runtime_removed"])
         self.assertTrue(runtime.is_dir())
         resultado = store.delete_model_files(
@@ -471,12 +479,12 @@ class LocalAsrStoreTest(unittest.TestCase):
         # 1.3: .verified.json removido e downloads/<model> apagado ao instalar.
         base = self.servidor.base_url
         store.download_model(
-            "parakeet_v3_int8", manifest=self.manifesto,
+            "tagarela_int8", manifest=self.manifesto,
             root_dir=self.root, base_url=base)
-        fonte = self.root / "downloads" / "parakeet_v3_int8"
+        fonte = self.root / "downloads" / "tagarela_int8"
         self.assertTrue((fonte / ".verified.json").is_file())
         destino = store.install_model(
-            "parakeet_v3_int8", manifest=self.manifesto, root_dir=self.root)
+            "tagarela_int8", manifest=self.manifesto, root_dir=self.root)
         self.assertTrue(destino.is_dir())
         self.assertFalse(fonte.exists(), "downloads/<model_id> deveria sumir")
         self.assertFalse(
@@ -484,7 +492,7 @@ class LocalAsrStoreTest(unittest.TestCase):
             "downloads/_runtime_sherpa deveria sumir após mover o runtime",
         )
         self.assertEqual(
-            store.get_model_status("parakeet_v3_int8", self.root)["state"],
+            store.get_model_status("tagarela_int8", self.root)["state"],
             "installed",
         )
 
@@ -535,7 +543,7 @@ class LocalAsrStoreTest(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(raiz, ignore_errors=True))
         base = self.servidor.base_url
         store.download_model(
-            "parakeet_v3_int8", manifest=self.manifesto,
+            "tagarela_int8", manifest=self.manifesto,
             root_dir=raiz, base_url=base)
 
         def _falha(_mid, _target):
@@ -543,12 +551,12 @@ class LocalAsrStoreTest(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             store.install_model(
-                "parakeet_v3_int8", manifest=self.manifesto, root_dir=raiz,
+                "tagarela_int8", manifest=self.manifesto, root_dir=raiz,
                 validate_runtime_cb=_falha)
         # Arquivos devolvidos para downloads/ e nada em installed/.
-        fonte = raiz / "downloads" / "parakeet_v3_int8"
+        fonte = raiz / "downloads" / "tagarela_int8"
         self.assertTrue((fonte / "encoder.int8.onnx").is_file())
-        self.assertFalse((raiz / "installed" / "parakeet_v3_int8").exists())
+        self.assertFalse((raiz / "installed" / "tagarela_int8").exists())
         self.assertFalse(
             (raiz / "runtime" / store.RUNTIME_DIRNAME).exists(),
             "runtime criado nesta chamada e esvaziado deveria ser removido",
@@ -565,7 +573,7 @@ class LocalAsrStoreTest(unittest.TestCase):
             encoding="utf-8",
         )
         store.download_model(
-            "parakeet_v3_int8", manifest=self.manifesto,
+            "tagarela_int8", manifest=self.manifesto,
             root_dir=self.root, base_url=base)
         dados = json.loads(estado_path.read_text(encoding="utf-8"))
         self.assertNotIn("pending_runtime_gc", dados)
@@ -574,20 +582,20 @@ class LocalAsrStoreTest(unittest.TestCase):
             encoding="utf-8",
         )
         store.install_model(
-            "parakeet_v3_int8", manifest=self.manifesto, root_dir=self.root)
+            "tagarela_int8", manifest=self.manifesto, root_dir=self.root)
         dados = json.loads(estado_path.read_text(encoding="utf-8"))
         self.assertNotIn("pending_runtime_gc", dados)
 
     def test_status_partial_soma_arquivo_completo_sem_part(self):
         # 1.4: cancelar entre arquivos deixa GB sem .part — partial > 0.
-        alvo = self.root / "downloads" / "parakeet_v3_int8"
+        alvo = self.root / "downloads" / "tagarela_int8"
         alvo.mkdir(parents=True, exist_ok=True)
         blob = b"x" * 1234
         (alvo / "encoder.int8.onnx").write_bytes(blob)
         (alvo / ".verified.json").write_text('{"files": {}}', encoding="utf-8")
         store.fetch_remote_manifest(
             base_url=self.servidor.base_url, root_dir=self.root)
-        status = store.get_model_status("parakeet_v3_int8", self.root)
+        status = store.get_model_status("tagarela_int8", self.root)
         self.assertEqual(status["state"], "not_downloaded")
         self.assertEqual(status["partial_bytes"], 1234)
 
@@ -596,15 +604,15 @@ class LocalAsrStoreTest(unittest.TestCase):
         base = self.servidor.base_url
         store.fetch_remote_manifest(base_url=base, root_dir=self.root)
         store.download_model(
-            "parakeet_v3_int8", manifest=self.manifesto,
+            "tagarela_int8", manifest=self.manifesto,
             root_dir=self.root, base_url=base)
         store.install_model(
-            "parakeet_v3_int8", manifest=self.manifesto, root_dir=self.root)
+            "tagarela_int8", manifest=self.manifesto, root_dir=self.root)
         runtime_dir = self.root / "runtime" / store.RUNTIME_DIRNAME
         self.assertTrue(runtime_dir.is_dir())
         esperado_modelo = (
-            store._dir_size(self.root / "installed" / "parakeet_v3_int8")
-            + store._dir_size(self.root / "downloads" / "parakeet_v3_int8")
+            store._dir_size(self.root / "installed" / "tagarela_int8")
+            + store._dir_size(self.root / "downloads" / "tagarela_int8")
         )
         esperado_runtime = (
             store._dir_size(runtime_dir)
@@ -621,7 +629,7 @@ class LocalAsrStoreTest(unittest.TestCase):
 
         with patch.object(store.shutil, "rmtree", side_effect=_prende_runtime):
             resultado = store.delete_model_files(
-                "parakeet_v3_int8", root_dir=self.root)
+                "tagarela_int8", root_dir=self.root)
         # freed só conta o que realmente sumiu (modelo, não o runtime preso).
         self.assertEqual(resultado["freed_bytes"], esperado_modelo)
         self.assertFalse(resultado["runtime_removed"])
@@ -775,7 +783,7 @@ class LocalAsrStoreTest(unittest.TestCase):
         # Serialização por fiação: install e delete adquirem o mesmo lock.
         base = self.servidor.base_url
         store.download_model(
-            "parakeet_v3_int8", manifest=self.manifesto,
+            "tagarela_int8", manifest=self.manifesto,
             root_dir=self.root, base_url=base)
         real_lock = store._ops_lock(self.root)
         vistos: list = []
@@ -788,8 +796,8 @@ class LocalAsrStoreTest(unittest.TestCase):
 
         with patch.object(store, "_ops_lock", side_effect=_espiao):
             store.install_model(
-                "parakeet_v3_int8", manifest=self.manifesto, root_dir=self.root)
-            store.delete_model_files("parakeet_v3_int8", root_dir=self.root)
+                "tagarela_int8", manifest=self.manifesto, root_dir=self.root)
+            store.delete_model_files("tagarela_int8", root_dir=self.root)
         self.assertGreaterEqual(len(vistos), 2)
         for obtido in vistos:
             self.assertIs(obtido, real_lock)
@@ -805,7 +813,7 @@ class LocalAsrStoreTest(unittest.TestCase):
         try:
             fio = threading.Thread(
                 target=lambda: saidas.append(
-                    store.get_model_status("parakeet_v3_int8", self.root)))
+                    store.get_model_status("tagarela_int8", self.root)))
             fio.start()
             fio.join(timeout=30)
             self.assertFalse(fio.is_alive(), "status bloqueou no lock de operações")
@@ -819,7 +827,7 @@ class LocalAsrStoreTest(unittest.TestCase):
         store.fetch_remote_manifest(
             base_url=self.servidor.base_url, root_dir=self.root)
         estado = {"schema": 1, "models": {
-            "parakeet_v3_int8": {
+            "tagarela_int8": {
                 "installed_at": "2026-12-11T00:00:00Z", "version": "1",
                 "files": [{"name": "encoder.int8.onnx", "size": 8,
                            "sha256": "x"}],
@@ -841,7 +849,7 @@ class LocalAsrStoreTest(unittest.TestCase):
         self.assertTrue(runtime_dir.is_dir())
         dados = json.loads(
             (self.root / "state.json").read_text(encoding="utf-8"))
-        self.assertIn("parakeet_v3_int8", dados.get("models", {}))
+        self.assertIn("tagarela_int8", dados.get("models", {}))
 
     def test_ensure_benchmark_audio_baixa_e_valida(self):
         caminho = store.ensure_benchmark_audio(
@@ -925,9 +933,21 @@ class NormalizeSettingsTest(unittest.TestCase):
         key = 'transcription_refinement_server'
         self.assertNotIn(key, self.providers.DEFAULT_SETTINGS)
         limpo = self.settings_store.normalize_settings(
-            {'transcription_server': 'local_parakeet_v3', key: 'servidor'})
+            {'transcription_server': 'local_tagarela', key: 'servidor'})
         self.assertNotIn(key, limpo)
-        self.assertEqual(limpo['transcription_server'], 'local_parakeet_v3')
+        self.assertEqual(limpo['transcription_server'], 'local_tagarela')
+
+    def test_parakeet_v3_e_tagarela_coexistem_com_threads_separadas(self):
+        limpo = self.settings_store.normalize_settings({
+            "transcription_server": "local_parakeet_v3",
+            "local_asr_model_threads": {
+                "parakeet_v3_int8": 5, "tagarela_int8": 7},
+        })
+        self.assertEqual(limpo["transcription_server"], "local_parakeet_v3")
+        self.assertEqual(limpo["local_asr_model_threads"], {
+            "parakeet_v3_int8": 5, "tagarela_int8": 7})
+        self.assertEqual(self.settings_store.local_asr_threads_for(
+            limpo, "tagarela_int8", "offline"), 7)
 
     def test_migracao_streaming_via_arquivo_antigo(self):
         # 3.5: arquivo antigo sem a chave de streaming deve herdar o REST no
@@ -1058,11 +1078,11 @@ class NormalizeSettingsTest(unittest.TestCase):
         self.assertEqual(limpo["transcription_server"], "servidor")
         self.assertNotIn("local_nemotron_560ms", limpo["multi_transcription_models"])
 
-    def test_teto_permite_todos_os_pontos_medidos_em_pcs_pequenos(self):
+    def test_teto_de_threads_usa_nucleos_fisicos_mais_quatro(self):
         from app_env import max_local_asr_threads
-        with patch('app_env.logical_cpu_count', return_value=2):
-            for cores, ultimo in ((1, 4), (2, 6), (3, 6), (4, 8)):
-                self.assertGreaterEqual(max_local_asr_threads(cores), ultimo)
+        with patch('app_env.logical_cpu_count', return_value=36):
+            for cores, teto in ((1, 5), (2, 6), (3, 7), (4, 8), (18, 22)):
+                self.assertEqual(max_local_asr_threads(cores), teto)
 
     def test_clamp_das_threads(self):
         from app_env import max_local_asr_threads

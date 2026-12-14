@@ -58,7 +58,7 @@ class SherpaRuntimeLifetimeTest(unittest.TestCase):
                         pass
                     with self.assertRaises(PermissionError):
                         dll.unlink()
-                info = delete_model_files("parakeet_v3_int8", root_dir=tmp)
+                info = delete_model_files("tagarela_int8", root_dir=tmp)
                 self.assertTrue(info["runtime_removed"])
                 self.assertFalse(runtime.exists())
 
@@ -262,7 +262,7 @@ class RecomendacaoTest(unittest.TestCase):
         resultados = [
             {"model_id": "qualcomm_parakeet_p", "threads": 7,
              "speed_x": 14.0, "rtf": 0.07},
-            {"model_id": "parakeet_v3_int8", "threads": 7,
+            {"model_id": "tagarela_int8", "threads": 7,
              "speed_x": 9.0, "rtf": 0.11},
         ]
         rec = engine.recommend_from_benchmark_results(
@@ -276,10 +276,10 @@ class RecomendacaoTest(unittest.TestCase):
                     "available_ram_gb": 20}
         resultados = [
             {"model_id": "qualcomm_parakeet_p", "threads": 7, "speed_x": 1},
-            {"model_id": "parakeet_v3_int8", "threads": 4, "speed_x": 9},
+            {"model_id": "tagarela_int8", "threads": 4, "speed_x": 9},
         ]
         rec = engine.recommend_from_benchmark_results("offline", hardware, resultados)
-        self.assertEqual(rec["recommended_model_id"], "parakeet_v3_int8")
+        self.assertEqual(rec["recommended_model_id"], "tagarela_int8")
         self.assertEqual(rec["recommended_threads"], 4)
 
     def test_streaming_prefere_menos_threads_que_cumprem_o_prazo(self):
@@ -293,18 +293,18 @@ class RecomendacaoTest(unittest.TestCase):
             "streaming", {"physical_cores": 8}, resultados)
         self.assertEqual(rec["recommended_threads"], 4)
 
-    def test_offline_pc_fraco_prefere_parakeet_v3(self):
+    def test_offline_pc_fraco_prefere_tagarela(self):
         hardware = {"physical_cores": 4, "total_ram_gb": 8.0,
                     "available_ram_gb": 2.0}
         resultados = [
             {"model_id": "qualcomm_parakeet_p", "threads": 3,
              "speed_x": 8.0, "rtf": 0.125},
-            {"model_id": "parakeet_v3_int8", "threads": 3,
+            {"model_id": "tagarela_int8", "threads": 3,
              "speed_x": 6.0, "rtf": 0.166},
         ]
         rec = engine.recommend_from_benchmark_results(
             "offline", hardware, resultados)
-        self.assertEqual(rec["recommended_model_id"], "parakeet_v3_int8")
+        self.assertEqual(rec["recommended_model_id"], "tagarela_int8")
 
     def test_offline_sem_modelo_recomenda_por_hardware(self):
         rec = engine.recommend_from_benchmark_results(
@@ -424,12 +424,12 @@ class Secao2RecommendVelocidadeRealTest(unittest.TestCase):
         resultados = [
             {"model_id": "qualcomm_parakeet_p", "threads": 7,
              "speed_x": 9.0, "rtf": 0.11},
-            {"model_id": "parakeet_v3_int8", "threads": 7,
+            {"model_id": "tagarela_int8", "threads": 7,
              "speed_x": 14.0, "rtf": 0.07},
         ]
         rec = engine.recommend_from_benchmark_results(
             "offline", hardware, resultados)
-        self.assertEqual(rec["recommended_model_id"], "parakeet_v3_int8")
+        self.assertEqual(rec["recommended_model_id"], "tagarela_int8")
         self.assertIn("14", rec["reason"])
         self.assertIn("9", rec["reason"])
         self.assertNotIn("Qualcomm é o mais rápido", rec["reason"])
@@ -441,7 +441,7 @@ class Secao2RecommendVelocidadeRealTest(unittest.TestCase):
         resultados = [
             {"model_id": "qualcomm_parakeet_p", "threads": 7,
              "speed_x": 10.0, "rtf": 0.10},
-            {"model_id": "parakeet_v3_int8", "threads": 7,
+            {"model_id": "tagarela_int8", "threads": 7,
              "speed_x": 10.4, "rtf": 0.096},
         ]
         rec = engine.recommend_from_benchmark_results(
@@ -458,7 +458,7 @@ class Secao2RecommendVelocidadeRealTest(unittest.TestCase):
              "speed_x": 20.0, "rtf": 0.05},
             {"model_id": "qualcomm_parakeet_p", "threads": 4,
              "speed_x": 5.0, "rtf": 0.20},
-            {"model_id": "parakeet_v3_int8", "threads": 4,
+            {"model_id": "tagarela_int8", "threads": 4,
              "speed_x": 7.0, "rtf": 0.14},
         ]
         rec = engine.recommend_from_benchmark_results(
@@ -499,7 +499,7 @@ class Secao2RecommendVelocidadeRealTest(unittest.TestCase):
         falhas = [
             {"model_id": "qualcomm_parakeet_p", "threads": 2,
              "error": "boom"},
-            {"model_id": "parakeet_v3_int8", "threads": 2,
+            {"model_id": "tagarela_int8", "threads": 2,
              "error": "boom"},
         ]
         rec = engine.recommend_from_benchmark_results(
@@ -815,7 +815,7 @@ class Secao2BenchmarkTest(unittest.TestCase):
             eventos = []
             with patch.object(engine, "installed_model_ids",
                               return_value={"qualcomm_parakeet_p",
-                                            "parakeet_v3_int8"}), \
+                                            "tagarela_int8"}), \
                     patch.object(engine, "_hardware_info",
                                  return_value={"physical_cores": 8,
                                                "logical_cores": 8,
@@ -835,12 +835,12 @@ class Secao2BenchmarkTest(unittest.TestCase):
                 ("progresso", "qualcomm_parakeet_p", 0, 2),
                 ("progresso", "qualcomm_parakeet_p", 1, 2),
                 ("progresso", "qualcomm_parakeet_p", 2, 2),
-                ("progresso", "parakeet_v3_int8", 0, 2),
-                ("progresso", "parakeet_v3_int8", 1, 2),
-                ("progresso", "parakeet_v3_int8", 2, 2),
+                ("progresso", "tagarela_int8", 0, 2),
+                ("progresso", "tagarela_int8", 1, 2),
+                ("progresso", "tagarela_int8", 2, 2),
             ])
             self.assertEqual(eventos[0]["modelos"],
-                             ["qualcomm_parakeet_p", "parakeet_v3_int8"])
+                             ["qualcomm_parakeet_p", "tagarela_int8"])
             self.assertEqual(eventos[0]["pontos"], [4, 8])
 
     def test_falha_isolada_vai_para_failures_e_progresso_continua(self):
@@ -868,7 +868,7 @@ class Secao2BenchmarkTest(unittest.TestCase):
             eventos = []
             with patch.object(engine, "installed_model_ids",
                               return_value={"qualcomm_parakeet_p",
-                                            "parakeet_v3_int8"}), \
+                                            "tagarela_int8"}), \
                     patch.object(engine, "_hardware_info",
                                  return_value={"physical_cores": 8,
                                                "logical_cores": 8,
@@ -885,7 +885,7 @@ class Secao2BenchmarkTest(unittest.TestCase):
             self.assertEqual(
                 [(r["model_id"], r["threads"]) for r in saida["results"]],
                 [("qualcomm_parakeet_p", 4),
-                 ("parakeet_v3_int8", 2), ("parakeet_v3_int8", 4)])
+                 ("tagarela_int8", 2), ("tagarela_int8", 4)])
             # failures: dicts model_id/threads/error
             self.assertEqual(saida["failures"], [
                 {"model_id": "qualcomm_parakeet_p", "threads": 2,
@@ -897,8 +897,8 @@ class Secao2BenchmarkTest(unittest.TestCase):
             self.assertEqual(sequencia, [
                 ("qualcomm_parakeet_p", 0), ("qualcomm_parakeet_p", 1),
                 ("qualcomm_parakeet_p", 2),
-                ("parakeet_v3_int8", 0), ("parakeet_v3_int8", 1),
-                ("parakeet_v3_int8", 2),
+                ("tagarela_int8", 0), ("tagarela_int8", 1),
+                ("tagarela_int8", 2),
             ])
 
     def test_cancelamento_no_warmup_streaming_interrompe_sem_reiniciar(self):
@@ -958,7 +958,7 @@ class Secao2BenchmarkTest(unittest.TestCase):
                     pass
 
             with patch.object(engine, "installed_model_ids",
-                              return_value={"parakeet_v3_int8"}), \
+                              return_value={"tagarela_int8"}), \
                     patch.object(engine, "_hardware_info",
                                  return_value={"physical_cores": 8,
                                                "logical_cores": 8,
@@ -995,7 +995,7 @@ class Secao2BenchmarkTest(unittest.TestCase):
                     pass
 
             with patch.object(engine, "installed_model_ids",
-                              return_value={"parakeet_v3_int8"}), \
+                              return_value={"tagarela_int8"}), \
                     patch.object(engine, "_hardware_info",
                                  return_value={"physical_cores": 8,
                                                "logical_cores": 8,
@@ -1072,7 +1072,7 @@ class Secao2BenchmarkTest(unittest.TestCase):
                 return FakeOfflineEngine()
 
             with patch.object(engine, "installed_model_ids",
-                              return_value={"parakeet_v3_int8"}), \
+                              return_value={"tagarela_int8"}), \
                     patch.object(engine, "_hardware_info",
                                  return_value={"physical_cores": 8,
                                                "logical_cores": 8,
@@ -1175,7 +1175,7 @@ class Secao2ValidateRuntimeTest(unittest.TestCase):
                     patch.object(engine, "_release_sherpa_lib"):
                 with self.assertRaises(RuntimeError):
                     engine.validate_installed_model_runtime(
-                        "parakeet_v3_int8", alvo, root_dir=tmp)
+                        "tagarela_int8", alvo, root_dir=tmp)
 
     def test_sherpa_streaming_simbolo_ausente_falha(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1394,7 +1394,7 @@ class RecomendacaoNModelosTest(unittest.TestCase):
     def test_tres_modelos_escolhe_mais_rapido_e_cita_todos(self):
         resultados = [
             self._r("qualcomm_parakeet_p", 7, 10.0),
-            self._r("parakeet_v3_int8", 7, 8.0),
+            self._r("tagarela_int8", 7, 8.0),
             self._r("parakeet_ptbr_30s_int8", 4, 14.0),
         ]
         rec = engine.recommend_from_benchmark_results(
@@ -1404,7 +1404,7 @@ class RecomendacaoNModelosTest(unittest.TestCase):
         self.assertEqual(
             rec["recommended_server_name"], "local_parakeet_ptbr_30s")
         self.assertEqual(rec["recommended_threads"], 4)
-        for nome in ("Qualcomm", "Parakeet v3", "Parakeet PT-BR 30s"):
+        for nome in ("Qualcomm", "TAGARELA PT-BR", "Parakeet PT-BR 30s"):
             self.assertIn(nome, rec["reason"])
 
     def test_ram_baixa_prioriza_leves_e_desempate_de_5_porcento(self):
@@ -1414,7 +1414,7 @@ class RecomendacaoNModelosTest(unittest.TestCase):
         }
         resultados = [
             self._r("qualcomm_parakeet_p", 7, 20.0),
-            self._r("parakeet_v3_int8", 7, 9.0),
+            self._r("tagarela_int8", 7, 9.0),
             self._r("parakeet_ptbr_30s_int8", 4, 9.4),
         ]
         rec = engine.recommend_from_benchmark_results(
@@ -1423,12 +1423,12 @@ class RecomendacaoNModelosTest(unittest.TestCase):
             rec["recommended_model_id"], "parakeet_ptbr_30s_int8")
         self.assertIn("RAM baixa", rec["reason"])
         self.assertIn("Qualcomm", rec["reason"])
-        self.assertIn("Parakeet v3", rec["reason"])
+        self.assertIn("TAGARELA PT-BR", rec["reason"])
 
     def test_empate_tres_modelos_e_deterministico(self):
         base = [
             self._r("qualcomm_parakeet_p", 7, 10.0),
-            self._r("parakeet_v3_int8", 7, 10.4),
+            self._r("tagarela_int8", 7, 10.4),
             self._r("parakeet_ptbr_30s_int8", 7, 10.3),
         ]
         rec = engine.recommend_from_benchmark_results(

@@ -88,6 +88,17 @@ MODELS = [
         ("tokens.txt", "E:/SIG2/BENCH-PC/t01/models/parakeet-v3-int8/tokens.txt", 93939,
          "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
     ]),
+    _asset("tagarela_int8", "offline", "sherpa_offline", "Local (TAGARELA PT-BR)",
+           "TAGARELA PT-BR", None, "sherpa_win_x64", [
+        ("encoder.int8.onnx", "E:/SIG2/BENCH-PC/t01/models/parakeet-tagarela-int8/encoder.int8.onnx", 652282302,
+         "260aff7bf778b016b42385e186d88a57224bd6958001993dbb6070a9a75b6690"),
+        ("decoder.int8.onnx", "E:/SIG2/BENCH-PC/t01/models/parakeet-tagarela-int8/decoder.int8.onnx", 11845274,
+         "6b77e877b1dc29ebead07c0f461a7385d1ac5f8eff5be6422fdddb390d4a9967"),
+        ("joiner.int8.onnx", "E:/SIG2/BENCH-PC/t01/models/parakeet-tagarela-int8/joiner.int8.onnx", 6355277,
+         "eb365a33945103cb787aa849b344cbf2abc093b43211e3b969ff97be3fdfc0e4"),
+        ("tokens.txt", "E:/SIG2/BENCH-PC/t01/models/parakeet-tagarela-int8/tokens.txt", 93939,
+         "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
+    ]),
     _asset("parakeet_ptbr_30s_int8", "offline", "ort_nemo_tdt",
            "Local (Parakeet PT-BR 30s)", "Parakeet PT-BR 30s", None, None, [
         ("encoder-model.int8.onnx", "E:/SIG2/BENCH-PC/t01/models/parakeet-tdt-v3-ptBR-30s-int8/encoder-model.int8.onnx", 654315598,

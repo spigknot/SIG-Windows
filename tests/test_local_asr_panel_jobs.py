@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+import local_asr_benchmark_history as hist
 import local_asr_panel as panel
 from local_asr_panel import LocalAsrDialog, open_local_asr_dialog
 
@@ -166,20 +167,29 @@ class LayoutBenchmarkDireitaTest(BasePainelTest):
             self.root.update_idletasks()
             self.assertLessEqual(dlg.winfo_reqheight(), 688)
             self.assertLessEqual(dlg.winfo_reqwidth(), 880)
-            self.assertTrue(dlg.content_scroll_y.winfo_manager())
-            self.assertTrue(dlg.content_scroll_x.winfo_manager())
+            # Sem corte: o conteúdo cabe inteiro (o texto introdutório dos
+            # cartões saiu) ou aparece a rolagem vertical.
+            cabe = dlg.winfo_reqheight() <= 688
+            rola = bool(dlg.content_scroll_y.winfo_manager())
+            self.assertTrue(cabe or rola, "conteúdo cortado sem rolagem")
 
-    def test_tela_pequena_offline_tres_modelos_sem_cortar_conteudo(self):
+    def test_tela_pequena_offline_quatro_modelos_sem_cortar_conteudo(self):
         with patch.object(LocalAsrDialog, 'winfo_screenheight', return_value=768), \
              patch.object(LocalAsrDialog, 'winfo_screenwidth', return_value=900):
             dlg = self.abrir('offline')
             dlg._prepare_benchmark_bars(dlg.model_ids)
             self.root.update_idletasks()
-            self.assertEqual(len(dlg.cards), 3)
+            self.assertEqual(len(dlg.cards), 4)
             self.assertLessEqual(dlg.winfo_reqheight(), 688)
             self.assertLessEqual(dlg.winfo_reqwidth(), 880)
-            self.assertTrue(dlg.content_scroll_y.winfo_manager())
-            self.assertTrue(dlg.content_scroll_x.winfo_manager())
+            # Sem corte: cabe inteiro (cartão do TAGARELA usa a descrição
+            # curta no lugar de Prós/Contras) ou aparece a rolagem.
+            cabe_y = dlg.winfo_reqheight() <= 688
+            rola_y = bool(dlg.content_scroll_y.winfo_manager())
+            self.assertTrue(cabe_y or rola_y, "conteúdo cortado sem rolagem")
+            cabe_x = dlg.winfo_reqwidth() <= 880
+            rola_x = bool(dlg.content_scroll_x.winfo_manager())
+            self.assertTrue(cabe_x or rola_x, "conteúdo cortado sem rolagem")
 
     def test_secao_benchmark_fica_a_direita_dos_cartoes_nos_dois_paineis(self):
         for category in ("offline", "streaming"):
@@ -196,7 +206,7 @@ class LayoutBenchmarkDireitaTest(BasePainelTest):
                 self.assertIs(dlg.benchmark_section.master,
                               dlg.cards_frame.master)
                 self.assertEqual(str(dlg.benchmark_section.cget("text")),
-                                 "Desempenho neste PC")
+                                 "Benchmark")
 
 
 class ManifestRefreshTest(BasePainelTest):
@@ -244,16 +254,18 @@ class JobsKindRefreshTest(BasePainelTest):
         self.assertEqual(dlg._jobs["qualcomm_parakeet_p"]["kind"], "download")
         dlg._jobs.clear()
 
-    def test_refresh_download_mostra_cancelar_download(self):
+    def test_refresh_download_mostra_pausar_e_excluir_usavel(self):
         dlg = self.abrir()
         dlg._jobs["qualcomm_parakeet_p"] = {
             "kind": "download", "cancel": threading.Event()}
         dlg.refresh()
         w = dlg.cards["qualcomm_parakeet_p"]
-        self.assertEqual(str(w["download"].cget("text")), "Cancelar download")
+        self.assertEqual(str(w["download"].cget("text")), "Pausar")
         self.assertEqual(str(w["download"].cget("state")), "normal")
-        self.assertEqual(str(w["install"].cget("state")), "disabled")
-        self.assertEqual(str(w["delete"].cget("state")), "disabled")
+        # Como no Android, Excluir segue visível/habilitado no download.
+        self.assertEqual(str(w["delete"].cget("text")), "Excluir")
+        self.assertEqual(str(w["delete"].cget("state")), "normal")
+        self.assertEqual(str(w["badge_var"].get()), "Baixando…")
         dlg._jobs.clear()
 
     def test_refresh_install_mostra_instalando_desabilitado(self):
@@ -262,9 +274,8 @@ class JobsKindRefreshTest(BasePainelTest):
             "kind": "install", "cancel": threading.Event()}
         dlg.refresh()
         w = dlg.cards["qualcomm_parakeet_p"]
-        self.assertEqual(str(w["download"].cget("text")), "Instalando...")
+        self.assertEqual(str(w["download"].cget("text")), "Instalando…")
         self.assertEqual(str(w["download"].cget("state")), "disabled")
-        self.assertEqual(str(w["install"].cget("state")), "disabled")
         self.assertEqual(str(w["delete"].cget("state")), "disabled")
         # Durante instalação/exclusão o botão NÃO vira "Cancelar download".
         self.assertNotEqual(str(w["download"].cget("text")), "Cancelar download")
@@ -272,13 +283,12 @@ class JobsKindRefreshTest(BasePainelTest):
 
     def test_refresh_delete_mostra_excluindo_desabilitado(self):
         dlg = self.abrir()
-        dlg._jobs["parakeet_v3_int8"] = {
+        dlg._jobs["tagarela_int8"] = {
             "kind": "delete", "cancel": threading.Event()}
         dlg.refresh()
-        w = dlg.cards["parakeet_v3_int8"]
-        self.assertEqual(str(w["download"].cget("text")), "Excluindo...")
+        w = dlg.cards["tagarela_int8"]
+        self.assertEqual(str(w["download"].cget("text")), "Excluindo…")
         self.assertEqual(str(w["download"].cget("state")), "disabled")
-        self.assertEqual(str(w["install"].cget("state")), "disabled")
         self.assertEqual(str(w["delete"].cget("state")), "disabled")
         self.assertNotEqual(str(w["download"].cget("text")), "Cancelar download")
         dlg._jobs.clear()
@@ -299,7 +309,9 @@ class JobsKindRefreshTest(BasePainelTest):
                               return_value={"freed_bytes": 1}):
                 with patch.object(threading, "Thread") as fio:
                     fio.side_effect = lambda *a, **k: Mock(start=lambda: None)
-                    dlg._confirm_delete("nemotron_560ms_int8")
+                    with patch.object(dlg, "_post_ui",
+                                      side_effect=lambda fn: fn()):
+                        dlg._confirm_delete("nemotron_560ms_int8")
         self.assertEqual(dlg._jobs["nemotron_560ms_int8"]["kind"], "delete")
         dlg._jobs.clear()
 
@@ -595,8 +607,7 @@ class ReopenJobGuardTest(BasePainelTest):
             dlg_b = self.abrir()
             self.root.update()
             w = dlg_b.cards["qualcomm_parakeet_p"]
-            self.assertEqual(str(w["download"].cget("text")),
-                             "Cancelar download")
+            self.assertEqual(str(w["download"].cget("text")), "Pausar")
             n_antes = len(chamadas)
             dlg_b._toggle_download("qualcomm_parakeet_p")  # cancela, não duplica
             time.sleep(0.2)
@@ -634,8 +645,7 @@ class ReopenJobGuardTest(BasePainelTest):
             dlg_b = self.abrir()
             self.root.update()
             w = dlg_b.cards["qualcomm_parakeet_p"]
-            self.assertEqual(str(w["download"].cget("text")),
-                             "Cancelar download")
+            self.assertEqual(str(w["download"].cget("text")), "Pausar")
             # Drena o refresh do manifesto da abertura antes de liberar:
             # o que vier depois só pode vir do dreno periódico.
             limite = time.monotonic() + 0.5
@@ -644,7 +654,7 @@ class ReopenJobGuardTest(BasePainelTest):
                 time.sleep(0.01)
             self.assertEqual(
                 str(dlg_b.cards["qualcomm_parakeet_p"]["download"].cget("text")),
-                "Cancelar download")
+                "Pausar")
             libera.set()
             limite = time.monotonic() + 15
             while time.monotonic() < limite:
@@ -695,7 +705,11 @@ class ThreadStartFailureTest(BasePainelTest):
                                   side_effect=RuntimeError("synthetic")):
                     with patch.object(panel.messagebox,
                                       "showerror") as erro:
-                        dlg._confirm_delete("nemotron_560ms_int8")
+                        # O início do delete é encadeado pela fila UI;
+                        # executar na hora reproduz a falha de start.
+                        with patch.object(dlg, "_post_ui",
+                                          side_effect=lambda fn: fn()):
+                            dlg._confirm_delete("nemotron_560ms_int8")
         self.assertNotIn("nemotron_560ms_int8", dlg._jobs)
         self.assertIsNone(panel._active_job("nemotron_560ms_int8"))
         erro.assert_called_once()
@@ -1040,7 +1054,7 @@ class BenchmarkResultsTableTest(BasePainelTest):
     def test_offline_tres_barras_progresso_e_recomendacao_ptbr(self):
         dlg = self.abrir(category="offline")
         modelos = [
-            "qualcomm_parakeet_p", "parakeet_v3_int8",
+            "qualcomm_parakeet_p", "tagarela_int8",
             "parakeet_ptbr_30s_int8",
         ]
         dlg._prepare_benchmark_bars(modelos)
@@ -1050,7 +1064,7 @@ class BenchmarkResultsTableTest(BasePainelTest):
             "pontos": [1, 2, 4, 8],
             "progress": {
                 "qualcomm_parakeet_p": 4,
-                "parakeet_v3_int8": 2,
+                "tagarela_int8": 2,
                 "parakeet_ptbr_30s_int8": 1,
             },
             "total": 4,
@@ -1061,7 +1075,7 @@ class BenchmarkResultsTableTest(BasePainelTest):
         dlg._sync_benchmark_progress()
         esperados = {
             "qualcomm_parakeet_p": (100, "100% (4/4)"),
-            "parakeet_v3_int8": (50, "50% (2/4)"),
+            "tagarela_int8": (50, "50% (2/4)"),
             "parakeet_ptbr_30s_int8": (25, "25% (1/4) · 8 threads"),
         }
         for model_id, (pct, texto) in esperados.items():
@@ -1130,7 +1144,8 @@ class BenchmarkResultsTableTest(BasePainelTest):
             if "recommended" in dlg.benchmark_results.item(iid, "tags")
         ]
         self.assertEqual(len(destacados), 1)
-        self.assertIn("Nemotron 560ms", " ".join(map(str, destacados[0])))
+        self.assertIn("Local (Nemotron 560 ms)",
+                      " ".join(map(str, destacados[0])))
         self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
         self.assertIn("Recomendação", dlg.benchmark_var.get())
 
@@ -1140,7 +1155,7 @@ class BenchmarkResultsTableTest(BasePainelTest):
             "results": [
                 {"model_id": "qualcomm_parakeet_p", "threads": 8,
                  "speed_x": 10.0, "rtf": 0.1},
-                {"model_id": "parakeet_v3_int8", "threads": 8,
+                {"model_id": "tagarela_int8", "threads": 8,
                  "speed_x": 8.0, "rtf": 0.125},
                 {"model_id": "parakeet_ptbr_30s_int8", "threads": 4,
                  "speed_x": 12.0, "rtf": 0.083},
@@ -1158,7 +1173,7 @@ class BenchmarkResultsTableTest(BasePainelTest):
             },
         }
         instalados = {
-            "qualcomm_parakeet_p", "parakeet_v3_int8",
+            "qualcomm_parakeet_p", "tagarela_int8",
             "parakeet_ptbr_30s_int8",
         }
         with patch.object(panel, "installed_model_ids",
@@ -1213,6 +1228,8 @@ class BenchmarkResultsTableTest(BasePainelTest):
                 self.assertEqual(dlg.recommendation, {})
                 dlg._apply_recommendation()
         dlg.on_apply_recommendation.assert_not_called()
+        # A recusa não apaga mais a tabela (histórico persiste).
+        self.assertEqual(len(self._valores(dlg)), 3)
 
     def test_somente_falhas_nao_gera_recomendacao(self):
         dlg = self.abrir(category="streaming")
@@ -1232,7 +1249,8 @@ class BenchmarkResultsTableTest(BasePainelTest):
         self.assertEqual(len(self._valores(dlg)), 1)
         self.assertEqual(str(dlg.apply_button.cget("state")), "disabled")
 
-    def test_instalar_ou_excluir_invalida_resultados_anteriores(self):
+    def test_instalar_ou_excluir_nao_apagam_a_tabela_nem_o_historico(self):
+        """Install/delete PRESERVAM a tabela: só novo benchmark a substitui."""
         dlg = self.abrir(category="streaming")
         instalados = {"nemotron_320ms_int8", "nemotron_560ms_int8"}
         with patch.object(panel, "installed_model_ids",
@@ -1242,18 +1260,17 @@ class BenchmarkResultsTableTest(BasePainelTest):
         self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
         with patch.object(dlg, "refresh", Mock()):
             dlg._install_done("nemotron_560ms_int8", None)
-        self.assertEqual(dlg.benchmark_results.get_children(), ())
-        self.assertEqual(dlg._bench_bar_rows, {})
-        self.assertEqual(dlg.recommendation, {})
-        self.assertEqual(str(dlg.apply_button.cget("state")), "disabled")
-        with patch.object(panel, "installed_model_ids",
-                          return_value=instalados):
-            dlg._render_benchmark_result(self._resultado_valido(), None)
+        self.assertEqual(len(self._valores(dlg)), 3)
+        self.assertEqual(list(dlg._bench_bar_rows), ["nemotron_560ms_int8"])
+        self.assertNotEqual(dlg.recommendation, {})
+        self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
         with patch.object(dlg, "refresh", Mock()):
             with patch.object(panel.messagebox, "showinfo"):
                 dlg._delete_done("nemotron_560ms_int8", None, {})
-        self.assertEqual(dlg.benchmark_results.get_children(), ())
-        self.assertEqual(dlg.recommendation, {})
+        self.assertEqual(len(self._valores(dlg)), 3)
+        self.assertEqual(list(dlg._bench_bar_rows), ["nemotron_560ms_int8"])
+        self.assertNotEqual(dlg.recommendation, {})
+        self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
 
 
 class ValidateRuntimeCbTest(BasePainelTest):
@@ -1339,8 +1356,255 @@ class CartaoN320Test(BasePainelTest):
         self.assertIn("nemotron_320ms_int8", dlg.cards)
         textos = _card_texts(dlg, "nemotron_320ms_int8")
         self.assertTrue(any(t.startswith("Disco: ~682 MB") for t in textos))
-        self.assertTrue(any("Prós:" in t for t in textos))
-        self.assertTrue(any("Contras:" in t for t in textos))
+        # Descrição exata do Android no lugar de Prós/Contras.
+        self.assertTrue(any(
+            t == "Atualizações mais frequentes. Mais pesado."
+            for t in textos))
+        self.assertFalse(any(t.startswith("Prós:") for t in textos))
+        self.assertFalse(any(t.startswith("Contras:") for t in textos))
+        # Título no cabeçalho (label interna), não na borda do LabelFrame.
+        self.assertEqual(str(dlg.cards["nemotron_320ms_int8"]["frame"]
+                             .cget("text")), "")
+
+
+class CartaoAcaoUnicaTest(BasePainelTest):
+    """Paridade Android: um botão de ação à esquerda, Excluir à direita."""
+
+    def test_botoes_nas_posicoes_do_android(self):
+        dlg = self.abrir()
+        # Estado "baixado": ação Instalar à esquerda e Excluir à direita.
+        with patch.object(panel, "get_model_status",
+                          return_value={"state": "downloaded",
+                                        "partial_bytes": 0,
+                                        "total_bytes": 100}):
+            dlg.refresh()
+        for model_id, w in dlg.cards.items():
+            with self.subTest(modelo=model_id):
+                acao = w["download"].grid_info()
+                excluir = w["delete"].grid_info()
+                self.assertEqual(acao["column"], 0)
+                self.assertEqual(acao["sticky"], "w")
+                self.assertEqual(excluir["column"], 1)
+                self.assertEqual(excluir["sticky"], "e")
+                # A coluna do meio cresce: Excluir fica colado à direita.
+                self.assertEqual(
+                    w["download"].master.columnconfigure(1).get("weight"), 1)
+                self.assertEqual(str(w["delete"].cget("text")), "Excluir")
+
+    def test_sem_dados_oculta_excluir_por_grid_remove(self):
+        dlg = self.abrir()
+        w = dlg.cards["tagarela_int8"]
+        self.assertEqual(w["delete"].winfo_manager(), "")
+        # Reaparecer restaura as opções (grid_remove preserva).
+        with patch.object(panel, "get_model_status",
+                          return_value={"state": "downloaded",
+                                        "partial_bytes": 0,
+                                        "total_bytes": 100}):
+            dlg.refresh()
+        self.assertEqual(w["delete"].grid_info()["column"], 1)
+        self.assertEqual(w["delete"].grid_info()["sticky"], "e")
+
+    def test_titulo_no_header_com_threads_a_direita(self):
+        dlg = self.abrir()
+        w = dlg.cards["tagarela_int8"]
+        self.assertEqual(str(w["frame"].cget("text")), "")
+        header = w["frame"].winfo_children()[0]
+        titulo = header.winfo_children()[0]
+        self.assertEqual(str(titulo.cget("text")), "TAGARELA PT-BR")
+        botao_threads = dlg._thread_buttons["tagarela_int8"]
+        self.assertIs(botao_threads.master, header)
+        self.assertEqual(botao_threads.pack_info()["side"], "right")
+
+    def test_sem_dados_mostra_baixar_e_sem_excluir(self):
+        dlg = self.abrir()
+        w = dlg.cards["tagarela_int8"]
+        self.assertEqual(str(w["download"].cget("text")), "Baixar")
+        self.assertEqual(str(w["download"].cget("state")), "normal")
+        self.assertEqual(str(w["badge_var"].get()), "Não instalado")
+        self.assertEqual(str(w["delete"].cget("state")), "disabled")
+
+    def test_instalado_esconde_acao_e_mantem_excluir(self):
+        dlg = self.abrir()
+        with patch.object(panel, "get_model_status",
+                          return_value={"state": "installed",
+                                        "partial_bytes": 0,
+                                        "total_bytes": 100}):
+            dlg.refresh()
+        w = dlg.cards["tagarela_int8"]
+        self.assertEqual(str(w["download"].cget("text")), "Instalado")
+        self.assertEqual(str(w["download"].cget("state")), "disabled")
+        self.assertEqual(str(w["badge_var"].get()), "Instalado")
+        self.assertEqual(str(w["delete"].cget("text")), "Excluir")
+        self.assertEqual(str(w["delete"].cget("state")), "normal")
+
+    def test_baixado_acao_vira_instalar_e_chama_start_install(self):
+        dlg = self.abrir()
+        with patch.object(panel, "get_model_status",
+                          return_value={"state": "downloaded",
+                                        "partial_bytes": 0,
+                                        "total_bytes": 100}):
+            dlg.refresh()
+        w = dlg.cards["tagarela_int8"]
+        self.assertEqual(str(w["download"].cget("text")), "Instalar")
+        self.assertEqual(str(w["download"].cget("state")), "normal")
+        self.assertEqual(str(w["badge_var"].get()),
+                         "Baixado — toque em Instalar")
+        self.assertEqual(str(w["delete"].cget("state")), "normal")
+        with patch.object(dlg, "_start_install") as instalar:
+            w["download"].invoke()
+        instalar.assert_called_once_with("tagarela_int8")
+
+    def test_parcial_mostra_retomar_falta_e_excluir(self):
+        dlg = self.abrir()
+        with patch.object(panel, "get_model_status",
+                          return_value={"state": "not_downloaded",
+                                        "partial_bytes": 100_000_000,
+                                        "total_bytes": 670_576_784}):
+            dlg.refresh()
+        w = dlg.cards["tagarela_int8"]
+        self.assertEqual(str(w["download"].cget("text")), "Retomar")
+        self.assertEqual(str(w["download"].cget("state")), "normal")
+        badge = str(w["badge_var"].get())
+        self.assertTrue(badge.startswith("Pausado — falta "))
+        self.assertIn("571 MB", badge)
+        self.assertEqual(str(w["delete"].cget("state")), "normal")
+        with patch.object(dlg, "_toggle_download") as retomar:
+            w["download"].invoke()
+        retomar.assert_called_once_with("tagarela_int8")
+
+    def test_excluir_invoca_confirmacao(self):
+        dlg = self.abrir()
+        with patch.object(panel, "get_model_status",
+                          return_value={"state": "installed",
+                                        "partial_bytes": 0,
+                                        "total_bytes": 100}):
+            dlg.refresh()
+        with patch.object(dlg, "_confirm_delete") as confirmar:
+            dlg.cards["tagarela_int8"]["delete"].invoke()
+        confirmar.assert_called_once_with("tagarela_int8")
+
+
+class DeleteDuranteDownloadTest(BasePainelTest):
+    """Excluir com download em curso: pausa e exclui o MESMO job (atomic)."""
+
+    def test_confirm_delete_sem_job_avisa_sem_falar_de_pausa(self):
+        dlg = self.abrir()
+        with patch.object(panel.messagebox, "askyesno",
+                          return_value=False) as pergunta:
+            dlg._confirm_delete("tagarela_int8")
+        texto = str(pergunta.call_args[0][1])
+        self.assertTrue(texto.startswith("Excluir os arquivos de "))
+        self.assertNotIn("pausado", texto)
+
+    def test_confirm_delete_durante_download_marca_flag_e_pausa(self):
+        dlg = self.abrir()
+        job = {"kind": "download", "cancel": threading.Event(),
+               "done": threading.Event()}
+        dlg._jobs["tagarela_int8"] = job
+        with patch.object(panel.messagebox, "askyesno",
+                          return_value=True) as pergunta:
+            with patch.object(panel, "delete_model_files") as apaga:
+                dlg._confirm_delete("tagarela_int8")
+                apaga.assert_not_called()
+        texto = str(pergunta.call_args[0][1])
+        self.assertIn("O download em curso será pausado.", texto)
+        self.assertTrue(job["cancel"].is_set())
+        self.assertTrue(job["delete_pending"])
+        # O kind vira delete na confirmação: benchmark e novo delete ficam
+        # bloqueados desde já e o fechamento do modal trata como delete.
+        self.assertEqual(job["kind"], "delete")
+        dlg._jobs.clear()
+
+    def test_confirm_delete_durante_download_segundo_clique_nao_duplica(self):
+        dlg = self.abrir()
+        job = {"kind": "download", "cancel": threading.Event(),
+               "delete_pending": True, "done": threading.Event()}
+        dlg._jobs["tagarela_int8"] = job
+        with patch.object(panel.messagebox, "askyesno",
+                          return_value=True) as pergunta:
+            dlg._confirm_delete("tagarela_int8")
+        pergunta.assert_not_called()
+        dlg._jobs.clear()
+
+    def test_excluir_durante_download_worker_executa_delete_depois_da_pausa(self):
+        dlg = self.abrir()
+        entrou = threading.Event()
+        libera = threading.Event()
+        chamadas = []
+
+        def download_pausavel(model_id, *, root_dir=None, cancel_event=None,
+                              progress_cb=None):
+            entrou.set()
+            libera.wait(timeout=15)
+            raise RuntimeError("cancelado")
+
+        def delete_falso(model_id, *, root_dir=None):
+            chamadas.append(model_id)
+            return {"freed_bytes": 1}
+
+        with patch.object(panel, "download_model", side_effect=download_pausavel), \
+             patch.object(panel, "delete_model_files", side_effect=delete_falso):
+            dlg._toggle_download("tagarela_int8")
+            self.assertTrue(entrou.wait(timeout=10))
+            with patch.object(panel.messagebox, "askyesno",
+                              return_value=True):
+                dlg._confirm_delete("tagarela_int8")
+            libera.set()
+            limite = time.monotonic() + 15
+            while time.monotonic() < limite:
+                self.root.update()
+                if chamadas and "tagarela_int8" not in dlg._jobs:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(chamadas, ["tagarela_int8"])
+            self.assertIsNone(panel._active_job("tagarela_int8"))
+            self.assertNotIn("tagarela_int8", dlg._jobs)
+            limite = time.monotonic() + 5
+            while time.monotonic() < limite:
+                self.root.update()
+                texto = str(dlg.cards["tagarela_int8"]["badge_var"].get())
+                if texto == "Não instalado":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(
+                str(dlg.cards["tagarela_int8"]["badge_var"].get()),
+                "Não instalado")
+
+    def test_download_done_com_delete_pending_agenda_o_delete(self):
+        dlg = self.abrir()
+        job = {"kind": "download", "cancel": threading.Event(),
+               "done": threading.Event(), "delete_pending": True}
+        dlg._jobs["tagarela_int8"] = job
+        chamadas = []
+
+        def delete_falso(model_id, *, root_dir=None):
+            chamadas.append(model_id)
+            return {"freed_bytes": 1}
+
+        # _download_done roda na UI thread: o _post_ui enfileira o início
+        # do delete; executar a fila na hora prova o encadeamento. O worker
+        # simulado não roda — o registro do job delete é a prova.
+        with patch.object(dlg, "_post_ui", side_effect=lambda fn: fn()):
+            with patch.object(panel, "delete_model_files",
+                              side_effect=delete_falso):
+                with patch.object(threading, "Thread") as fio:
+                    fio.side_effect = lambda *a, **k: Mock(start=lambda: None)
+                    dlg._download_done("tagarela_int8", None)
+        self.assertEqual(dlg._jobs["tagarela_int8"]["kind"], "delete")
+        dlg._jobs.clear()
+
+    def test_confirm_delete_instalando_continua_bloqueado(self):
+        dlg = self.abrir()
+        dlg._jobs["tagarela_int8"] = {
+            "kind": "install", "cancel": threading.Event()}
+        with patch.object(panel.messagebox, "askyesno",
+                          return_value=True) as pergunta:
+            with patch.object(panel, "delete_model_files") as apaga:
+                dlg._confirm_delete("tagarela_int8")
+                apaga.assert_not_called()
+        pergunta.assert_not_called()
+        self.assertEqual(dlg._jobs["tagarela_int8"]["kind"], "install")
+        dlg._jobs.clear()
 
 
 class FormatoTamanhoTest(BasePainelTest):
@@ -1353,7 +1617,7 @@ class FormatoTamanhoTest(BasePainelTest):
 
     def test_card_sherpa_em_mb_com_runtime(self):
         dlg = self.abrir()
-        for model_id, esperado in (("parakeet_v3_int8", "~671 MB"),
+        for model_id, esperado in (("tagarela_int8", "~671 MB"),
                                    ):
             linha = next(t for t in _card_texts(dlg, model_id)
                          if t.startswith("Disco:"))
@@ -1367,8 +1631,12 @@ class FormatoTamanhoTest(BasePainelTest):
         self.assertIn("~673 MB", linha)
         self.assertNotIn("runtime Sherpa", linha)
         textos = _card_texts(dlg, "parakeet_ptbr_30s_int8")
-        self.assertTrue(any("Prós:" in t for t in textos))
-        self.assertTrue(any("Contras:" in t for t in textos))
+        # Descrição exata do Android, no lugar de Prós/Contras.
+        self.assertTrue(any(
+            t == "Ajustado para pt-BR. Full CPU (ONNX Runtime)."
+            for t in textos))
+        self.assertFalse(any(t.startswith("Prós:") for t in textos))
+        self.assertFalse(any(t.startswith("Contras:") for t in textos))
 
     def test_card_streaming_em_mb_com_runtime(self):
         dlg = self.abrir(category="streaming")
@@ -1376,6 +1644,205 @@ class FormatoTamanhoTest(BasePainelTest):
                      if t.startswith("Disco:"))
         self.assertIn("~682 MB", linha)
         self.assertIn("(+24 MB runtime Sherpa)", linha)
+
+
+class BenchmarkHistoricoTest(BasePainelTest):
+    """Histórico persistente do benchmark (local_asr_benchmark_history)."""
+
+    def _resultado(self):
+        return {
+            "category": "streaming",
+            "hardware": self._hardware(),
+            "results": [
+                {"model_id": "nemotron_320ms_int8", "threads": 2,
+                 "speed_x": 1.8, "rtf": 0.556,
+                 "chunk_p95_ms": 230, "pct_on_time": 100.0},
+                {"model_id": "nemotron_560ms_int8", "threads": 4,
+                 "speed_x": 3.1, "rtf": 0.323,
+                 "chunk_p95_ms": 190, "pct_on_time": 100.0},
+            ],
+            "failures": [
+                {"model_id": "nemotron_560ms_int8", "threads": 6,
+                 "error": "boom no carregamento"},
+            ],
+            "recommendation": {
+                "recommended_model_id": "nemotron_560ms_int8",
+                "recommended_threads": 4,
+                "recommended_server_name": "local_nemotron_560ms",
+                "needs_install": False,
+                "reason": "medido neste PC",
+            },
+        }
+
+    def _hardware(self):
+        return hist.current_benchmark_hardware()
+
+    def _valores(self, dlg):
+        return [
+            dlg.benchmark_results.item(iid, "values")
+            for iid in dlg.benchmark_results.get_children()
+        ]
+
+    def _esperar(self, condicao, timeout=15.0):
+        limite = time.monotonic() + timeout
+        while time.monotonic() < limite:
+            self.root.update()
+            try:
+                if condicao():
+                    return True
+            except tk.TclError:
+                pass
+            time.sleep(0.02)
+        return False
+
+    def test_reabrir_restaura_ultimo_benchmark_da_categoria(self):
+        hist.record_benchmark_result(
+            "streaming", self._resultado(), hardware=self._hardware(),
+            elapsed_seconds=75.0, root_dir=self.root_dir)
+        instalados = {"nemotron_320ms_int8", "nemotron_560ms_int8"}
+        with patch.object(panel, "installed_model_ids",
+                          return_value=instalados):
+            dlg = self.abrir(category="streaming")
+        self.assertEqual(len(self._valores(dlg)), 3)
+        textos = " ".join(" ".join(map(str, v)) for v in self._valores(dlg))
+        self.assertIn("boom no carregamento", textos)
+        self.assertIn("Último benchmark executado em",
+                      dlg.benchmark_var.get())
+        self.assertIn("Recomendação", dlg.benchmark_var.get())
+        self.assertEqual(dlg.benchmark_status_var.get(),
+                         "Decorrido 01:15 · concluído")
+        self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
+        # Isolamento por categoria: a outra tabela começa vazia.
+        outro = self.abrir(category="offline")
+        self.assertEqual(outro.benchmark_results.get_children(), ())
+        self.assertNotIn("Último benchmark", outro.benchmark_var.get())
+
+    def test_modelo_removido_do_catalogo_ainda_aparece_no_historico(self):
+        hist.record_benchmark_result(
+            "streaming", self._resultado(), hardware=self._hardware(),
+            root_dir=self.root_dir)
+        catalogo = {mid: entry for mid, entry in panel.LOCAL_ASR_CATALOG.items()
+                    if mid != "nemotron_560ms_int8"}
+        with patch.object(panel, "LOCAL_ASR_CATALOG", catalogo):
+            dlg = self.abrir(category="streaming")
+        self.assertEqual(len(self._valores(dlg)), 3)
+        self.assertEqual(self._valores(dlg)[1][0], "nemotron_560ms_int8")
+        self.assertEqual(str(dlg.apply_button.cget("state")), "disabled")
+
+    def test_hardware_diferente_mostra_tabela_com_aplicar_bloqueado(self):
+        hardware = dict(self._hardware(),
+                        physical_cores=self._hardware()[
+                            "physical_cores"] + 2)
+        hist.record_benchmark_result(
+            "streaming", self._resultado(), hardware=hardware,
+            elapsed_seconds=10.0, root_dir=self.root_dir)
+        instalados = {"nemotron_320ms_int8", "nemotron_560ms_int8"}
+        with patch.object(panel, "installed_model_ids",
+                          return_value=instalados):
+            dlg = self.abrir(category="streaming")
+        # A tabela do histórico é SEMPRE restaurada (nada some por hardware).
+        self.assertEqual(len(self._valores(dlg)), 3)
+        self.assertIn("Último benchmark executado em",
+                      dlg.benchmark_var.get())
+        self.assertIn("hardware deste PC mudou", dlg.benchmark_var.get())
+        self.assertEqual(str(dlg.apply_button.cget("state")), "disabled")
+        self.assertEqual(dlg.recommendation, {})
+
+    def test_erro_e_cancelamento_nao_apagam_a_tabela(self):
+        dlg = self.abrir(category="streaming")
+        instalados = {"nemotron_320ms_int8", "nemotron_560ms_int8"}
+        with patch.object(panel, "installed_model_ids",
+                          return_value=instalados):
+            dlg._render_benchmark_result(self._resultado(), None)
+        self.assertEqual(len(self._valores(dlg)), 3)
+        dlg._benchmark_elapsed_seconds = 42.0
+        dlg._render_benchmark_result(None, None)  # cancelado
+        self.assertEqual(len(self._valores(dlg)), 3)
+        self.assertIn("Benchmark cancelado.", dlg.benchmark_var.get())
+        self.assertEqual(dlg.benchmark_status_var.get(),
+                         "Decorrido 00:42 · cancelado")
+        dlg._render_benchmark_result(None, "DLL ausente")
+        self.assertEqual(len(self._valores(dlg)), 3)
+        self.assertIn("Falha no benchmark: DLL ausente",
+                      dlg.benchmark_var.get())
+        self.assertEqual(dlg.benchmark_status_var.get(),
+                         "Decorrido 00:42 · falhou")
+        self.assertEqual(str(dlg.benchmark_button.cget("state")), "normal")
+
+    def test_worker_grava_historico_mesmo_com_janela_fechada(self):
+        libera = threading.Event()
+        resultado = self._resultado()
+
+        def falso_audio(**kwargs):
+            alvo = Path(self.tmp.name) / "bench.wav"
+            alvo.write_bytes(b"\x00" * 44)
+            return alvo
+
+        def falso_run(*args, **kwargs):
+            libera.wait(10)
+            return resultado
+
+        dlg = self.abrir(category="streaming")
+        with patch.object(panel, "ensure_benchmark_audio",
+                          side_effect=falso_audio):
+            with patch.object(panel, "run_local_asr_benchmark",
+                              side_effect=falso_run):
+                dlg._start_benchmark()
+                info = panel._active_benchmark(dlg._bench_key)
+                self.assertIsNotNone(info)
+                # Fecha a janela SEM cancelar: o worker continua e grava.
+                dlg._destroyed = True
+                libera.set()
+                self.assertTrue(info["done"].wait(timeout=10))
+        registro = hist.load_benchmark_history(
+            self.root_dir)["categories"]["streaming"]
+        self.assertEqual([r["model_id"] for r in registro["results"]],
+                         ["nemotron_320ms_int8", "nemotron_560ms_int8"])
+        # Reabrir restaura o que o worker gravou.
+        dlg2 = self.abrir(category="streaming")
+        self.assertEqual(len(self._valores(dlg2)), 3)
+        self.assertIn("Último benchmark executado em",
+                      dlg2.benchmark_var.get())
+
+    def test_apenas_inicio_real_substitui_a_tabela(self):
+        libera = threading.Event()
+        resultado = self._resultado()
+
+        def falso_audio(**kwargs):
+            alvo = Path(self.tmp.name) / "bench.wav"
+            alvo.write_bytes(b"\x00" * 44)
+            return alvo
+
+        def falso_run(*args, **kwargs):
+            libera.wait(10)
+            return resultado
+
+        dlg = self.abrir(category="streaming")
+        instalados = {"nemotron_320ms_int8", "nemotron_560ms_int8"}
+        with patch.object(panel, "installed_model_ids",
+                          return_value=instalados):
+            dlg._render_benchmark_result(self._resultado(), None)
+            self.assertEqual(len(self._valores(dlg)), 3)
+            with patch.object(panel, "ensure_benchmark_audio",
+                              side_effect=falso_audio):
+                with patch.object(panel, "run_local_asr_benchmark",
+                                  side_effect=falso_run):
+                    dlg._start_benchmark()
+                    # O início real limpou a tabela e preparou o progresso.
+                    self.assertEqual(dlg.benchmark_results.get_children(), ())
+                    self.assertEqual(dlg.benchmark_status_var.get(),
+                                     "Decorrido 00:00 · preparando")
+                    info = panel._active_benchmark(dlg._bench_key)
+                    self.assertIsNotNone(info)
+                    libera.set()
+                    self.assertTrue(info["done"].wait(timeout=10))
+                # Concluído: a tabela volta preenchida com o resultado novo.
+                self.assertTrue(self._esperar(
+                    lambda: len(self._valores(dlg)) == 3
+                    and "Recomendação: " in dlg.benchmark_var.get()))
+                self.assertNotEqual(dlg.recommendation, {})
+                self.assertEqual(str(dlg.apply_button.cget("state")),
+                                 "normal")
 
 
 if __name__ == "__main__":

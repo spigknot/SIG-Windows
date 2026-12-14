@@ -28,6 +28,7 @@ repositório.
 | qr-code | QR Code, histórico de QR, matriz, Reed-Solomon, copiar imagem | [src/qr_encoder.py](src/qr_encoder.py) | [tests/test_qr_encoder.py](tests/test_qr_encoder.py) |
 | imei-consulta | IMEI, Luhn, consultar aparelho, histórico de IMEI | [src/imei_lookup.py](src/imei_lookup.py) `fetch_imei_info_record` | [tests/test_tools_tabs_layout.py](tests/test_tools_tabs_layout.py) `test_imei_result_copy_and_incomplete_input` |
 | asr-local | ASR local, modelo local, offline, streaming, Nemotron, Parakeet, threads | [src/local_asr_engine.py](src/local_asr_engine.py) | [motores e benchmark](tests/test_local_asr_engine.py), [download e instalação](tests/test_local_asr_store.py), [tarefas do painel](tests/test_local_asr_panel_jobs.py), [integração](tests/test_local_asr_ui.py), [refinamento](tests/test_live_local_refinement.py) |
+| asr-benchmark-historico | histórico do benchmark persistente, benchmark_results.json, benchmark por categoria | [src/local_asr_benchmark_history.py](src/local_asr_benchmark_history.py) | [tests/test_local_asr_benchmark_history.py](tests/test_local_asr_benchmark_history.py) |
 | build-release-updater | compilar, release, updater, sincronizar, publicar | [scripts/release.py](scripts/release.py) | [UPDATE.md](UPDATE.md) |
 | mapa-e-agentes | onde mora, mapa de módulos, contexto do agente, AGENTS | [MODULE-MAP.md](MODULE-MAP.md) | [scripts/check_module_map.py](scripts/check_module_map.py) |
 
@@ -127,7 +128,7 @@ repositório.
 | `src/media_files.py` | 93 | Extensões/MIME suportados e detecção de tipo (`is_video_file`, `is_transcription_ready_*`). |
 | `src/text_tools.py` | 80 | `ajustar_texto_oitiva`: normaliza a oitiva em linha única com `"; "` padrão (botão varinha). |
 | `src/audio_io.py` | 40 | Conversão PCM ↔ WAV da captura ao vivo (só constantes e escrita). |
-| `src/local_asr_engine.py` | ~1,9k | ASR 100% local em CPU: Qualcomm Parakeet P (ORT + frontend log-mel + TDT + K1/W2c), Parakeet v3/Nemotron 320/560/1120 ms (Sherpa C API), `WordStabilizer` e benchmark com recomendação. |
+| `src/local_asr_engine.py` | ~1,9k | ASR 100% local em CPU: Qualcomm Parakeet P (ORT + frontend log-mel + TDT + K1/W2c), Parakeet v3/TAGARELA PT-BR/Nemotron 320/560/1120 ms (Sherpa C API), `WordStabilizer` e benchmark com recomendação. |
 | `src/qualification.py` | 283 | Parsing do JSON de qualificação e formatação narrativa dos campos (idade/status). |
 | `src/log_formatting.py` | 440 | Comandos FFmpeg enxutos, blocos de parâmetros e `format_bytes`/`format_duration` para o log. |
 
@@ -173,6 +174,7 @@ repositório.
 | `src/app_env.py` | 220 | Identidade do app, caminhos (`app_base_dir`, `settings_path`), núcleos físicos e opções de paralelismo. |
 | `src/qrcode_history.py` | 47 | Histórico local de QR Codes em `%APPDATA%\sig\qrcode_history.jsonl` (sem UI). |
 | `src/local_asr_store.py` | 953 | Catálogo (6 modelos), download retomável (HTTP Range + SHA-256), instalação em 2 etapas, estado e GC do runtime Sherpa em `%APPDATA%\sig\asr_local` (sem UI). |
+| `src/local_asr_benchmark_history.py` | 266 | Histórico do benchmark de ASR local por categoria em `benchmark_results.json` na raiz dos modelos: gravar/substituir, ler normalizado, sanitizar e validar hardware (sem UI). |
 
 ## G. Sistema, build, updater e scripts (informativa — fora do verificador)
 
@@ -185,7 +187,7 @@ repositório.
 | `scripts/ui_smoke.py` | Smoke Tk sem rede (~2,5k linhas, ~30 `_check_*` nas 7 abas). |
 | `scripts/sync_r2.py` | Publica `release/generated/<v>/package` no R2 (`sync_manifest.json` schema 2 assinado). |
 | `scripts/sync_prompts_r2.py` | Publica `prompts/` no bucket `prompts` (upload tudo, download só os 9 `.txt`). |
-| `scripts/sync_asr_models_r2.py` | Publica os 6 modelos ASR (incluindo Parakeet PT-BR 30s e Nemotron 320 ms) + runtime Sherpa + WAV de benchmark em `asr-models/` no bucket `sig` (nunca toca `sync_manifest.json`). |
+| `scripts/sync_asr_models_r2.py` | Publica os 7 modelos ASR (incluindo Parakeet v3, TAGARELA PT-BR, Parakeet PT-BR 30s e Nemotron 320 ms) + runtime Sherpa + WAV de benchmark em `asr-models/` no bucket `sig` (nunca toca `sync_manifest.json`). |
 | `scripts/check_qualification_prompt.py` | Vacina: prompt REAL contra o modelo REAL; reprova regra de qualificação violada (fora do pytest — rede/GPU). |
 | `scripts/check_oitiva_prompt.py` | Idem para a oitiva (quebra de linha, abertura, dado probatório). |
 | `scripts/check_prompt_context.py` | Valida o contrato prefixo estático × documentos condicionais (roda no preflight). |

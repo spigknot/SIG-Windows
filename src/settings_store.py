@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import tempfile
-from app_env import max_local_asr_threads, settings_path
+from app_env import default_local_asr_threads, max_local_asr_threads, settings_path
 from providers import (
     DEEPSEEK_API_NAMES,
     DEEPSEEK_LEGACY_NAMES,
@@ -19,6 +19,7 @@ from providers import (
     GROK_TEXT_API_NAMES,
     GROK_TEXT_NAME,
     IA_PROXY_NAME,
+    LOCAL_ASR_MODEL_ID_BY_SERVER,
     LOCAL_ASR_OFFLINE_NAMES,
     LOCAL_ASR_STREAMING_NAMES,
     PARTS_EXTRACTION_LABELS,
@@ -290,6 +291,14 @@ def normalize_settings(data: dict) -> dict:
         data.get("local_asr_streaming_threads"), 1, max_local_threads,
         DEFAULT_SETTINGS["local_asr_streaming_threads"],
     )
+    per_model = data.get("local_asr_model_threads")
+    model_ids = set(LOCAL_ASR_MODEL_ID_BY_SERVER.values())
+    default_threads = default_local_asr_threads()
+    clean["local_asr_model_threads"] = {
+        model_id: clamp_int(value, 1, max_local_threads, default_threads)
+        for model_id, value in (per_model.items() if isinstance(per_model, dict) else ())
+        if model_id in model_ids
+    }
     text_model_names = {model["name"] for model in read_text_models()}
 
     def proxy_model(value, provider):
@@ -449,6 +458,15 @@ def save_settings(data: dict) -> dict:
             pass
         raise
     return clean
+
+
+def local_asr_threads_for(settings: dict, model_id: str, category: str) -> int:
+    """Resolve o ajuste do modelo, usando o valor legado da categoria como padrão."""
+    saved = settings.get("local_asr_model_threads")
+    value = saved.get(model_id) if isinstance(saved, dict) else None
+    if value is None:
+        value = settings.get(f"local_asr_{category}_threads")
+    return clamp_int(value, 1, max_local_asr_threads(), default_local_asr_threads())
 
 
 def clamp_int(value, minimum: int, maximum: int, fallback: int) -> int:

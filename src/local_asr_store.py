@@ -33,8 +33,9 @@ LOCAL_ASR_CATALOG = {
     "qualcomm_parakeet_p": {
         "category": "offline",
         "engine": "qualcomm_ort",
-        "display_name": "Qualcomm Parakeet",
-        "selector_label": "Local (Qualcomm Parakeet)",
+        "display_name": "Local (Qualcomm Parakeet) - CPU",
+        "selector_label": "Local (Qualcomm Parakeet) - CPU",
+        "description": "Transcrição full CPU.",
         "requires_runtime": None,
         "total_bytes": 2443721791,
         "ram_gb": 2.6,
@@ -61,7 +62,7 @@ LOCAL_ASR_CATALOG = {
         "requires_runtime": RUNTIME_KEY,
         "total_bytes": 670576784,
         "ram_gb": 1.85,
-        "recommendation_rank": 2,
+        "recommendation_rank": 3,
         "pros": (
             "Download 3,6× menor (~671 MB), menos RAM, áudio inteiro sem costura "
             "de janelas, boa velocidade (~9–10× em 8 threads; 1 min em ~6–7 s), "
@@ -73,11 +74,35 @@ LOCAL_ASR_CATALOG = {
         ),
         "files": ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
     },
+    "tagarela_int8": {
+        "category": "offline",
+        "engine": "sherpa_offline",
+        "display_name": "TAGARELA PT-BR",
+        "selector_label": "Local (TAGARELA PT-BR)",
+        "description": "Ajustado para pt-BR. Full CPU.",
+        "requires_runtime": RUNTIME_KEY,
+        "total_bytes": 670576792,
+        "ram_gb": 1.85,
+        "recommendation_rank": 2,
+        "pros": (
+            "Download 3,6× menor (~671 MB), menos RAM, áudio inteiro sem costura "
+            "de janelas, boa velocidade (~9,7× em 8 threads; WER micro 6,75% e "
+            "9/11 entidades preservadas nos testes em PT-BR), licença CC-BY-4.0 "
+            "em toda a cadeia (NVIDIA → fine-tune alexandreacff → exportação "
+            "Sherpa-ONNX joaorura)."
+        ),
+        "cons": (
+            "Ligeiramente mais lento e com WER um pouco maior (~6,8% vs 5,8% no "
+            "comparativo) que o Qualcomm Parakeet."
+        ),
+        "files": ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"),
+    },
     "parakeet_ptbr_30s_int8": {
         "category": "offline",
         "engine": "ort_nemo_tdt",
-        "display_name": "Parakeet PT-BR 30s",
+        "display_name": "Local (Parakeet PT-BR 30s)",
         "selector_label": "Local (Parakeet PT-BR 30s)",
+        "description": "Ajustado para pt-BR. Full CPU (ONNX Runtime).",
         "requires_runtime": None,
         "total_bytes": 672858822,
         # Pico medido no smoke real: 848,43 MiB (0,83 GiB) em 8 threads.
@@ -100,8 +125,9 @@ LOCAL_ASR_CATALOG = {
     "nemotron_320ms_int8": {
         "category": "streaming",
         "engine": "sherpa_streaming",
-        "display_name": "Nemotron 320ms",
-        "selector_label": "Local (Nemotron 320ms)",
+        "display_name": "Local (Nemotron 320 ms)",
+        "selector_label": "Local (Nemotron 320 ms)",
+        "description": "Atualizações mais frequentes. Mais pesado.",
         "requires_runtime": RUNTIME_KEY,
         "chunk_ms": 320,
         "total_bytes": 682215471,
@@ -120,8 +146,9 @@ LOCAL_ASR_CATALOG = {
     "nemotron_560ms_int8": {
         "category": "streaming",
         "engine": "sherpa_streaming",
-        "display_name": "Nemotron 560ms",
-        "selector_label": "Local (Nemotron 560ms)",
+        "display_name": "Local (Nemotron 560 ms)",
+        "selector_label": "Local (Nemotron 560 ms)",
+        "description": "Bom equilíbrio entre atualizações e peso no CPU.",
         "requires_runtime": RUNTIME_KEY,
         "chunk_ms": 560,
         "total_bytes": 682215356,
@@ -141,8 +168,9 @@ LOCAL_ASR_CATALOG = {
     "nemotron_1120ms_int8": {
         "category": "streaming",
         "engine": "sherpa_streaming",
-        "display_name": "Nemotron 1120ms",
-        "selector_label": "Local (Nemotron 1120ms)",
+        "display_name": "Local (Nemotron 1120 ms)",
+        "selector_label": "Local (Nemotron 1120 ms)",
+        "description": "Blocos maiores. Mais leve.",
         "requires_runtime": RUNTIME_KEY,
         "chunk_ms": 1120,
         "total_bytes": 682215474,

@@ -411,6 +411,7 @@ from transcription_parsing import (  # noqa: F401
 from settings_store import (  # noqa: F401
     clamp_int,
     normalize_settings,
+    local_asr_threads_for,
     load_settings,
     load_settings_with_warning,
     save_settings,
@@ -9361,9 +9362,10 @@ try {
                     return
                 name = settings["transcription_server"]
                 if is_local_asr_offline_server(name):
+                    model_id = local_asr_model_id_for_server(name)
                     text = transcribe_local_offline_wav(
-                        local_asr_model_id_for_server(name), wav,
-                        threads=int(settings.get("local_asr_offline_threads", 1)),
+                        model_id, wav,
+                        threads=local_asr_threads_for(settings, model_id, "offline"),
                         cancel_event=cancel,
                     )
                 elif is_metamuse_transcription(settings):
@@ -9843,7 +9845,8 @@ try {
                     text = transcribe_local_offline_wav(
                         self.normal_record_local_model_id,
                         wav_path,
-                        threads=int(self.settings.get("local_asr_offline_threads", 1)),
+                        threads=local_asr_threads_for(
+                            self.settings, self.normal_record_local_model_id, "offline"),
                         cancel_event=self.normal_record_cancel_event,
                     )
                     if not text.strip():
@@ -11777,17 +11780,6 @@ try {
                 or str(self.settings.get("transcription_server") or "").strip()
             )
         }
-        offline_threads_var = StringVar(
-            master=self.root,
-            value=str(self.settings.get("local_asr_offline_threads", 1)),
-        )
-        streaming_threads_var = StringVar(
-            master=self.root,
-            value=str(self.settings.get("local_asr_streaming_threads", 1)),
-        )
-        nucleos_fisicos_settings = physical_cpu_count()
-        max_threads_settings = max_local_asr_threads()
-
         def filtrar_servidores_plausiveis(servidores):
             return [
                 server
@@ -11900,22 +11892,28 @@ try {
                         streaming_transcription_server_var.get()
                     )
                 )
-                refresh_thread_visibility()
+
+            def save_model_threads(model_id, threads):
+                per_model = dict(self.settings.get("local_asr_model_threads", {}))
+                if per_model.get(model_id) != threads:
+                    per_model[model_id] = threads
+                    self.settings = save_settings({
+                        **self.settings, "local_asr_model_threads": per_model,
+                    })
 
             def apply_recommendation(server_name, threads):
-                if server_name in LOCAL_ASR_OFFLINE_NAMES:
-                    refresh_transcription_servers(server_name)
-                    offline_threads_var.set(str(threads))
-                elif server_name in LOCAL_ASR_STREAMING_NAMES:
-                    refresh_streaming_transcription_servers(server_name)
-                    streaming_threads_var.set(str(threads))
-                refresh_thread_visibility()
+                model_id = local_asr_model_id_for_server(server_name)
+                if model_id:
+                    save_model_threads(model_id, threads)
 
             dialogo_modelos = open_local_asr_dialog(
                 win,
                 category=category,
                 on_models_changed=models_changed,
                 on_apply_recommendation=apply_recommendation,
+                get_threads=lambda model_id: local_asr_threads_for(
+                    self.settings, model_id, category),
+                on_threads_changed=save_model_threads,
             )
 
             def _atualizar_ao_fechar(event, _dialogo=dialogo_modelos):
@@ -11953,93 +11951,6 @@ try {
             text="Adicionar / gerenciar modelo local...",
             command=lambda: abrir_modelos_locais("streaming"),
         ).grid(row=4, column=1, sticky="w", pady=(0, 4))
-
-        def build_threads_row(row, variable, alerta_texto):
-            container = ttk.Frame(
-                transcription_frame, style="Settings.Inner.TFrame"
-            )
-            container.grid(row=row, column=1, sticky="w", pady=(0, 4))
-            ttk.Label(
-                container, text="Threads:", style="Settings.TLabel"
-            ).pack(side=tk.LEFT)
-            ttk.Spinbox(
-                container,
-                from_=1,
-                to=max_threads_settings,
-                width=5,
-                textvariable=variable,
-            ).pack(side=tk.LEFT, padx=(6, 8))
-            hint = ttk.Label(container, style="Muted.TLabel", text=alerta_texto)
-            hint.pack(side=tk.LEFT)
-            warn = tk.Label(
-                container,
-                text="",
-                fg="#b45309",
-                bg="#f4f7f6",
-                font=("Segoe UI", 9, "bold"),
-                wraplength=400,
-                justify="left",
-            )
-            warn.pack(side=tk.LEFT)
-            warn.pack_forget()
-            return container, hint, warn
-
-        offline_threads_frame, offline_hint, offline_warn = build_threads_row(
-            2, offline_threads_var,
-            f"Padrão recomendado: {max(1, nucleos_fisicos_settings - 1)} "
-            "(núcleos físicos − 1).",
-        )
-        streaming_threads_frame, streaming_hint, streaming_warn = build_threads_row(
-            5, streaming_threads_var,
-            f"Padrão recomendado: {max(1, nucleos_fisicos_settings - 1)} "
-            "(núcleos físicos − 1).",
-        )
-
-        def refresh_thread_warning(variable, hint, warn):
-            try:
-                valor = int(str(variable.get()).strip())
-            except (TypeError, ValueError):
-                valor = 0
-            if valor > nucleos_fisicos_settings:
-                hint.pack_forget()
-                warn.configure(
-                    text=(
-                        f"Atenção: acima de {nucleos_fisicos_settings} núcleos "
-                        "físicos pode não haver ganho significativo e até grande "
-                        "perda de desempenho."
-                    )
-                )
-                warn.pack(side=tk.LEFT)
-            else:
-                warn.pack_forget()
-                hint.pack(side=tk.LEFT)
-
-        def refresh_thread_visibility(*_args):
-            rest_name = (
-                transcription_labels.get(transcription_server_var.get(), "")
-                or rest_fallback["name"]
-            )
-            streaming_name = (
-                streaming_transcription_labels.get(
-                    streaming_transcription_server_var.get(), "")
-                or streaming_fallback["name"]
-            )
-            if rest_name in LOCAL_ASR_OFFLINE_NAMES:
-                offline_threads_frame.grid()
-            else:
-                offline_threads_frame.grid_remove()
-            if streaming_name in LOCAL_ASR_STREAMING_NAMES:
-                streaming_threads_frame.grid()
-            else:
-                streaming_threads_frame.grid_remove()
-            refresh_thread_warning(
-                offline_threads_var, offline_hint, offline_warn
-            )
-            refresh_thread_warning(
-                streaming_threads_var, streaming_hint, streaming_warn
-            )
-            if janela_montada["pronta"]:
-                ajustar_janela_ao_conteudo()
 
         def primary_server_changed(*_args):
             refresh_transcription_servers(
@@ -12116,7 +12027,6 @@ try {
             else:
                 chunk_controls.grid_remove()
                 rest_controls.grid_remove()
-            refresh_thread_visibility()
             if janela_montada["pronta"]:
                 ajustar_janela_ao_conteudo()
 
@@ -12145,18 +12055,7 @@ try {
         streaming_transcription_server_var.trace_add(
             "write", streaming_server_changed
         )
-        offline_threads_var.trace_add(
-            "write", lambda *_: refresh_thread_warning(
-                offline_threads_var, offline_hint, offline_warn
-            )
-        )
-        streaming_threads_var.trace_add(
-            "write", lambda *_: refresh_thread_warning(
-                streaming_threads_var, streaming_hint, streaming_warn
-            )
-        )
         refresh_chunk_visibility()
-        refresh_thread_visibility()
         proxy_model_options = (
             GROK_NON_REASONING_TEXT_NAME,
             GROK_TEXT_NAME,
@@ -12816,30 +12715,6 @@ try {
             if not 20 <= grok_chunk_ms <= 2000:
                 messagebox.showerror("sig", "Chunk size deve ficar entre 20 e 2000 ms.", parent=win)
                 return
-            try:
-                local_offline_threads = int(str(offline_threads_var.get()).strip())
-                local_streaming_threads = int(str(streaming_threads_var.get()).strip())
-            except ValueError:
-                messagebox.showerror(
-                    "sig", "Threads dos modelos locais deve ser um número inteiro.",
-                    parent=win,
-                )
-                return
-            limite_threads_local = max_local_asr_threads()
-            if not 1 <= local_offline_threads <= limite_threads_local:
-                messagebox.showerror(
-                    "sig",
-                    f"Threads offline deve ficar entre 1 e {limite_threads_local}.",
-                    parent=win,
-                )
-                return
-            if not 1 <= local_streaming_threads <= limite_threads_local:
-                messagebox.showerror(
-                    "sig",
-                    f"Threads streaming deve ficar entre 1 e {limite_threads_local}.",
-                    parent=win,
-                )
-                return
             extraction_key = next(
                 (
                     key
@@ -12908,8 +12783,9 @@ try {
                     "grok_rest_requests": bool(grok_rest_var.get()),
                     "transcription_server": selected_transcription,
                     "transcription_streaming_server": selected_streaming,
-                    "local_asr_offline_threads": local_offline_threads,
-                    "local_asr_streaming_threads": local_streaming_threads,
+                    "local_asr_offline_threads": self.settings.get("local_asr_offline_threads"),
+                    "local_asr_streaming_threads": self.settings.get("local_asr_streaming_threads"),
+                    "local_asr_model_threads": self.settings.get("local_asr_model_threads", {}),
                     "history_model": selected_history,
                     "history_reasoning": history_reasoning_var.get(),
                     "history_proxy_model": history_proxy_model_var.get(),
@@ -13900,7 +13776,7 @@ try {
                 raise RuntimeError("modelo local de streaming inválido")
             engine = SherpaStreamingNemotronEngine(
                 model_id,
-                threads=int(settings.get("local_asr_streaming_threads", 1)),
+                threads=local_asr_threads_for(settings, model_id, "streaming"),
             )
             if session is not self.live_audio_session or self.live_abort_event.is_set():
                 return
@@ -18231,7 +18107,7 @@ try {
                 )
             with create_local_offline_engine(
                 model_id,
-                threads=int(settings.get("local_asr_offline_threads", 1)),
+                threads=local_asr_threads_for(settings, model_id, "offline"),
             ) as engine:
                 local_settings = dict(settings)
                 local_settings["_local_engine"] = engine
@@ -18669,7 +18545,7 @@ try {
                         raise Cancelled()
                     with create_local_offline_engine(
                         model_id,
-                        threads=int(current_settings.get("local_asr_offline_threads", 1)),
+                        threads=local_asr_threads_for(current_settings, model_id, "offline"),
                     ) as engine:
                         local_settings = dict(current_settings)
                         local_settings["_local_engine"] = engine
@@ -18896,7 +18772,7 @@ try {
             )
             if not model_id or not is_model_installed(model_id):
                 raise RuntimeError("modelo local não instalado")
-            threads = int(request_settings.get("local_asr_offline_threads", 1))
+            threads = local_asr_threads_for(request_settings, model_id, "offline")
             engine = request_settings.get("_local_engine")
             if engine is None:
                 with create_local_offline_engine(

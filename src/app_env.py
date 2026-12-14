@@ -175,13 +175,9 @@ def default_local_asr_threads(physical_cores: int | None = None) -> int:
 
 
 def max_local_asr_threads(physical_cores: int | None = None) -> int:
-    """Teto do campo Threads do ASR local.
-
-    Inclui o último ponto par do benchmark mesmo em PCs de 1 ou 2 núcleos.
-    """
+    """Teto do seletor de threads por modelo: núcleos físicos + 4."""
     nucleos = physical_cpu_count() if physical_cores is None else int(physical_cores)
-    ultimo_par = (max(1, nucleos) + 4) // 2 * 2
-    return max(nucleos * 2, logical_cpu_count(), ultimo_par)
+    return max(1, nucleos) + 4
 
 
 def system_memory_gb() -> tuple[float, float]:

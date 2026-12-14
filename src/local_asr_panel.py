@@ -16,8 +16,16 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from app_env import physical_cpu_count, system_memory_gb
+from app_env import default_local_asr_threads, max_local_asr_threads, physical_cpu_count, system_memory_gb
+from ui_widgets import NodeSlider
 from local_asr_engine import LOCAL_ASR_SERVER_BY_MODEL_ID, run_local_asr_benchmark
+from local_asr_benchmark_history import (
+    current_benchmark_hardware,
+    format_history_timestamp,
+    hardware_compatible,
+    load_benchmark_history,
+    record_benchmark_result,
+)
 from local_asr_store import (
     LOCAL_ASR_CATALOG,
     delete_model_files,
@@ -29,10 +37,16 @@ from local_asr_store import (
     refresh_manifest_cache_if_stale,
 )
 
+# Rótulos de estado dos cartões, alinhados ao Android
+# (LocalAsrModelsActivity.applyStates); "Pausado" é montado com o tamanho
+# que falta e por isso não entra aqui.
 STATUS_LABELS = {
-    "not_downloaded": "Não baixado",
-    "downloaded": "Baixado (pronto para instalar)",
+    "not_downloaded": "Não instalado",
+    "downloaded": "Baixado — toque em Instalar",
     "installed": "Instalado",
+    "downloading": "Baixando…",
+    "installing": "Instalando…",
+    "deleting": "Excluindo…",
 }
 
 
@@ -146,8 +160,15 @@ def _active_benchmark(key: str) -> dict | None:
 
 class LocalAsrDialog(tk.Toplevel):
     def __init__(self, parent, *, category: str, on_models_changed,
-                 on_apply_recommendation, root_dir=None):
+                 on_apply_recommendation, root_dir=None, get_threads=None,
+                 on_threads_changed=None):
         super().__init__(parent)
+        self._thread_values = {}
+        self._thread_buttons = {}
+        self._threads_popup = None
+        self._read_threads = get_threads or (
+            lambda model_id: self._thread_values.get(model_id, default_local_asr_threads()))
+        self._save_threads = on_threads_changed or self._thread_values.__setitem__
         self.category = category
         self.on_models_changed = on_models_changed or (lambda: None)
         self.on_apply_recommendation = on_apply_recommendation or (lambda *_: None)
@@ -163,6 +184,7 @@ class LocalAsrDialog(tk.Toplevel):
         self._benchmark_failures: list[dict] = []
         self._recommendation_valid = False
         self._benchmark_elapsed_seconds: float | None = None
+        self._benchmark_from_history = False
         self._destroyed = False
         # Fila UI: workers apenas enfileiram (sem nenhuma chamada Tk);
         # o dreno abaixo roda exclusivamente na UI thread via ``after``.
@@ -221,16 +243,6 @@ class LocalAsrDialog(tk.Toplevel):
             ),
             style="Settings.TLabel",
         ).pack(anchor="w")
-        ttk.Label(
-            self.cards_frame,
-            text=(
-                "Baixe e instale os modelos que desejar. Após instalar, eles "
-                "aparecem no topo do seletor."
-            ),
-            style="Muted.TLabel",
-            wraplength=440,
-            justify="left",
-        ).pack(anchor="w", pady=(2, 10))
 
         self.model_ids = [
             model_id for model_id, entry in LOCAL_ASR_CATALOG.items()
@@ -240,13 +252,13 @@ class LocalAsrDialog(tk.Toplevel):
             self._build_card(self.cards_frame, model_id)
 
         perf = ttk.LabelFrame(
-            frame, text="Desempenho neste PC", padding=(10, 8),
+            frame, text="Benchmark", padding=(10, 8),
             style="Settings.TLabelframe",
         )
         self.benchmark_section = perf
         perf.grid(row=0, column=1, sticky="nsew")
         self.benchmark_button = ttk.Button(
-            perf, text="Testar desempenho deste PC", command=self._start_benchmark
+            perf, text="Benchmark", command=self._start_benchmark
         )
         self.benchmark_button.pack(anchor="w")
         self.benchmark_status_var = tk.StringVar(master=self, value="")
@@ -311,19 +323,132 @@ class LocalAsrDialog(tk.Toplevel):
         close_button.pack(anchor="e", padx=14, pady=(0, 10))
         self.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units")
                   if e.widget is not self.benchmark_results and sy.winfo_manager() else None)
+        # Restaura o último benchmark persistido da categoria antes de
+        # adotar jobs/benchmark em andamento (o dreno sobrescreve as
+        # mensagens de progresso, mas a tabela começa preenchida).
+        self._render_benchmark_history()
         self._sync_jobs()
         self.refresh()
         self.update_idletasks()
         self._start_ui_drain()
         self._start_manifest_refresh()
 
+    def _add_thread_control(self, header, model_id):
+        button = ttk.Button(header, command=lambda: self._show_threads(model_id))
+        self._thread_buttons[model_id] = button
+        button.pack(side=tk.RIGHT)
+        self._refresh_thread_buttons()
+
+    def _refresh_thread_buttons(self):
+        for model_id, button in self._thread_buttons.items():
+            button.configure(text=f"Threads: {self._read_threads(model_id)}")
+
+    def _show_threads(self, model_id):
+        if self._threads_popup is not None:
+            same_model = self._threads_popup.model_id == model_id
+            self._threads_popup.destroy()
+            if same_model:
+                return
+        anchor = self._thread_buttons[model_id]
+        popup = tk.Toplevel(self)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.transient(self)
+        popup.model_id = model_id
+        self._threads_popup = popup
+        panel = ttk.Frame(popup, padding=8, relief="solid", borderwidth=1,
+                          style="Settings.Inner.TFrame")
+        panel.pack(fill=tk.BOTH, expand=True)
+        maximum = max_local_asr_threads()
+        label = ttk.Label(panel, style="Settings.TLabel")
+        label.pack(anchor="w")
+        row = ttk.Frame(panel, style="Settings.Inner.TFrame")
+        row.pack(fill=tk.X)
+
+        def show_value():
+            value = slider.get()
+            label.configure(text=f"Threads: {value} (1–{maximum})")
+            minus.state(["disabled" if value == 1 else "!disabled"])
+            plus.state(["disabled" if value == maximum else "!disabled"])
+
+        def select(value):
+            try:
+                self._save_threads(model_id, int(value))
+            except OSError as error:
+                slider.set(self._read_threads(model_id))
+                messagebox.showerror("Threads", str(error), parent=popup)
+            self._refresh_thread_buttons()
+            show_value()
+
+        def step(delta):
+            slider.set(slider.get() + delta)
+            select(slider.get())
+
+        minus = ttk.Button(row, text="−", width=3, command=lambda: step(-1))
+        minus.pack(side=tk.LEFT)
+        slider = NodeSlider(row, range(1, maximum + 1), command=select,
+                            takefocus=True, background=self.cget("background"))
+        slider.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        plus = ttk.Button(row, text="+", width=3, command=lambda: step(1))
+        plus.pack(side=tk.RIGHT)
+        slider.set(self._read_threads(model_id))
+        show_value()
+
+        def on_destroy(event):
+            if event.widget is popup and self._threads_popup is popup:
+                self._threads_popup = None
+
+        popup.bind("<Destroy>", on_destroy)
+        popup.bind("<Escape>", lambda _event: popup.destroy())
+        popup.bind("<FocusOut>", lambda _event: popup.after_idle(check_focus))
+
+        def check_focus():
+            if popup.winfo_exists() and not str(popup.focus_get()).startswith(f"{popup}."):
+                popup.destroy()
+
+        popup.update_idletasks()
+        x = max(0, anchor.winfo_rootx() + anchor.winfo_width() - popup.winfo_reqwidth())
+        y = anchor.winfo_rooty() + anchor.winfo_height()
+        if y + popup.winfo_reqheight() > self.winfo_screenheight():
+            y = anchor.winfo_rooty() - popup.winfo_reqheight()
+        popup.geometry(f"+{x}+{max(0, y)}")
+        popup.deiconify()
+        slider.focus_set()
+
     def _build_card(self, parent, model_id):
         entry = LOCAL_ASR_CATALOG[model_id]
         card = ttk.LabelFrame(
-            parent, text=entry["display_name"], padding=(10, 8),
+            parent, text="", padding=(10, 8),
             style="Settings.TLabelframe",
         )
         card.pack(fill=tk.X, pady=(0, 8))
+        # Cabeçalho como no Android: título à esquerda e o controle de
+        # threads (fornecido pelo SigApp) à direita, dentro do cartão.
+        header = ttk.Frame(card, style="Settings.Inner.TFrame")
+        header.pack(fill=tk.X)
+        ttk.Label(
+            header, text=entry["display_name"], style="Settings.TLabel",
+        ).pack(side=tk.LEFT)
+        self._add_thread_control(header, model_id)
+        if entry.get("description"):
+            ttk.Label(
+                card, text=entry["description"], style="Muted.TLabel",
+                wraplength=440, justify="left",
+            ).pack(anchor="w", pady=(4, 0))
+        else:
+            ttk.Label(
+                card, text=f"Prós: {entry['pros']}", style="Settings.TLabel",
+                wraplength=440, justify="left",
+            ).pack(anchor="w", pady=(4, 0))
+            ttk.Label(
+                card, text=f"Contras: {entry['cons']}", style="Muted.TLabel",
+                wraplength=440, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
+        badge_var = tk.StringVar(master=self, value="")
+        ttk.Label(card, textvariable=badge_var, style="Settings.TLabel").pack(
+            anchor="w", pady=(6, 0)
+        )
         ttk.Label(
             card,
             text=(
@@ -332,19 +457,6 @@ class LocalAsrDialog(tk.Toplevel):
             ),
             style="Muted.TLabel",
         ).pack(anchor="w")
-        ttk.Label(
-            card, text=f"Prós: {entry['pros']}", style="Settings.TLabel",
-            wraplength=440, justify="left",
-        ).pack(anchor="w", pady=(4, 0))
-        ttk.Label(
-            card, text=f"Contras: {entry['cons']}", style="Muted.TLabel",
-            wraplength=440, justify="left",
-        ).pack(anchor="w", pady=(2, 0))
-
-        badge_var = tk.StringVar(master=self, value="")
-        ttk.Label(card, textvariable=badge_var, style="Settings.TLabel").pack(
-            anchor="w", pady=(6, 0)
-        )
         progress_var = tk.DoubleVar(master=self, value=0.0)
         progress = ttk.Progressbar(
             card, variable=progress_var, maximum=100.0, length=420
@@ -357,23 +469,21 @@ class LocalAsrDialog(tk.Toplevel):
         progress.pack(anchor="w", pady=(2, 0))
         progress.pack_forget()
 
+        # Como no Android: UM botão de ação à esquerda (Baixar/Cancelar
+        # download/Retomar/Instalar) e Excluir à direita.
         buttons = ttk.Frame(card, style="Settings.Inner.TFrame")
-        buttons.pack(anchor="w", pady=(6, 0))
+        buttons.pack(fill=tk.X, pady=(6, 0))
+        buttons.columnconfigure(1, weight=1)
         download_btn = ttk.Button(
             buttons, text="Baixar",
             command=lambda mid=model_id: self._toggle_download(mid),
         )
-        install_btn = ttk.Button(
-            buttons, text="Instalar",
-            command=lambda mid=model_id: self._start_install(mid),
-        )
         delete_btn = ttk.Button(
-            buttons, text="Excluir arquivos",
+            buttons, text="Excluir",
             command=lambda mid=model_id: self._confirm_delete(mid),
         )
-        download_btn.pack(side=tk.LEFT)
-        install_btn.pack(side=tk.LEFT, padx=(6, 0))
-        delete_btn.pack(side=tk.LEFT, padx=(6, 0))
+        download_btn.grid(row=0, column=0, sticky="w")
+        delete_btn.grid(row=0, column=1, sticky="e")
         self.cards[model_id] = {
             "frame": card,
             "badge_var": badge_var,
@@ -381,7 +491,6 @@ class LocalAsrDialog(tk.Toplevel):
             "progress_var": progress_var,
             "progress_label": progress_label,
             "download": download_btn,
-            "install": install_btn,
             "delete": delete_btn,
         }
 
@@ -519,10 +628,10 @@ class LocalAsrDialog(tk.Toplevel):
                         text="Cancelar teste", state="normal")
             elif _active_benchmark(self._bench_key) is not None:
                 self.benchmark_button.configure(
-                    text="Testar desempenho deste PC", state="disabled")
+                    text="Benchmark", state="disabled")
             else:
                 self.benchmark_button.configure(
-                    text="Testar desempenho deste PC",
+                    text="Benchmark",
                     state="disabled" if bloqueia else "normal")
         except tk.TclError:
             pass
@@ -551,9 +660,14 @@ class LocalAsrDialog(tk.Toplevel):
         info.setdefault("modelos", [])
         info.setdefault("pontos", [])
         info.setdefault("total", 0)
+        adocao_nova = self._benchmark_info is not info
         self._benchmark_info = info
         self._benchmark_running = True
         self._benchmark_cancel = info.get("cancel") or self._benchmark_cancel
+        if adocao_nova:
+            # Benchmark de verdade em andamento: a tabela do histórico é
+            # substituída quando ele terminar (o progresso assume a seção).
+            self._clear_benchmark_table()
         try:
             if self._benchmark_cancel.is_set():
                 self.benchmark_button.configure(
@@ -743,23 +857,59 @@ class LocalAsrDialog(tk.Toplevel):
         except Exception:
             pass
 
-    def _invalidate_benchmark_results(
-            self,
-            message="Resultados do benchmark invalidados porque os "
-                    "modelos instalados mudaram."):
-        self._clear_benchmark_table()
-        frame = getattr(self, "benchmark_models_frame", None)
-        if frame is not None:
-            try:
-                for filho in frame.winfo_children():
-                    filho.destroy()
-            except tk.TclError:
-                pass
-        self._bench_bar_rows = {}
+    def _load_history_record(self):
+        """Último benchmark persistido desta categoria (None se inválido).
+
+        A tabela do histórico é sempre restaurada: a quantidade de núcleos
+        e a RAM no momento da medição entram no registro, e a recomendação
+        de hardware diferente é exibida com "Aplicar" desabilitado.
+        """
         try:
-            self.benchmark_status_var.set("")
-            self.benchmark_var.set(message)
+            estado = load_benchmark_history(self.root_dir)
         except Exception:
+            return None
+        registro = (estado.get("categories") or {}).get(self.category)
+        if not isinstance(registro, dict):
+            return None
+        return registro
+
+    def _render_benchmark_history(self):
+        """Pinta a tabela com o último benchmark persistido da categoria."""
+        registro = self._load_history_record()
+        if registro is None:
+            self._clear_benchmark_table()
+            return None
+        try:
+            self._benchmark_elapsed_seconds = (
+                float(registro.get("elapsed_seconds") or 0.0))
+        except (TypeError, ValueError):
+            self._benchmark_elapsed_seconds = None
+        self._benchmark_from_history = True
+        self._render_benchmark_result(registro, None)
+        return registro
+
+    def _show_interrupted_benchmark(self, mensagem, elapsed, rotulo):
+        """Falha/cancelamento não apagam a tabela: reapresenta o histórico.
+
+        Com registro persistido, a tabela volta a mostrar o último benchmark
+        concluído (o novo teste não produziu resultados); sem registro, a
+        tabela atual fica como está.
+        """
+        registro = self._load_history_record()
+        if registro is not None:
+            try:
+                self._benchmark_elapsed_seconds = (
+                    float(registro.get("elapsed_seconds") or 0.0))
+            except (TypeError, ValueError):
+                self._benchmark_elapsed_seconds = None
+            self._benchmark_from_history = True
+            self._render_benchmark_result(registro, None)
+        try:
+            self.benchmark_var.set(mensagem)
+            if elapsed is not None:
+                self.benchmark_status_var.set(
+                    f"Decorrido {_fmt_elapsed(elapsed)} · {rotulo}")
+        except tk.TclError:
             pass
 
     def _sync_jobs(self):
@@ -791,44 +941,92 @@ class LocalAsrDialog(tk.Toplevel):
     def refresh(self):
         self._sync_jobs()
         self._sync_benchmark()
+
+        def visivel(widget, mostrar):
+            # grid_remove preserva as opções; grid() as reaplica ao
+            # reexibir — a visibilidade volta de verdade após um job.
+            if mostrar:
+                widget.grid()
+            else:
+                widget.grid_remove()
+
         for model_id, widgets in self.cards.items():
             try:
                 status = get_model_status(model_id, self.root_dir)
             except Exception:
                 status = {"state": "not_downloaded", "partial_bytes": 0}
             state = status["state"]
-            widgets["badge_var"].set(STATUS_LABELS.get(state, state))
             job = self._jobs.get(model_id)
             if job is not None:
                 kind = job.get("kind", "download")
-                if kind == "install":
+                if kind == "download":
+                    widgets["badge_var"].set(STATUS_LABELS["downloading"])
+                    visivel(widgets["download"], True)
+                    # Como no Android, Excluir continua visível/habilitado
+                    # durante o download: _confirm_delete pausa e exclui.
+                    visivel(widgets["delete"], True)
                     widgets["download"].configure(
-                        state="disabled", text="Instalando...")
-                elif kind == "delete":
-                    widgets["download"].configure(
-                        state="disabled", text="Excluindo...")
+                        state="normal", text="Pausar",
+                        command=lambda mid=model_id: self._toggle_download(
+                            mid),
+                    )
+                    widgets["delete"].configure(state="normal", text="Excluir")
                 else:
+                    rotulo = STATUS_LABELS.get(
+                        "installing" if kind == "install" else "deleting",
+                        kind)
+                    widgets["badge_var"].set(rotulo)
+                    visivel(widgets["download"], True)
+                    visivel(widgets["delete"], False)
                     widgets["download"].configure(
-                        state="normal", text="Cancelar download")
-                widgets["install"].configure(state="disabled")
-                widgets["delete"].configure(state="disabled")
+                        state="disabled", text=rotulo)
+                    widgets["delete"].configure(
+                        state="disabled", text="Excluir")
                 continue
             widgets["progress"].pack_forget()
             widgets["progress_label"].set("")
             if state == "installed":
-                widgets["download"].configure(state="disabled", text="Instalado")
-                widgets["install"].configure(state="disabled")
-                widgets["delete"].configure(state="normal")
-            elif state == "downloaded":
-                widgets["download"].configure(state="disabled", text="Baixado")
-                widgets["install"].configure(state="normal")
-                widgets["delete"].configure(state="normal")
-            else:
-                widgets["download"].configure(state="normal", text="Baixar")
-                widgets["install"].configure(state="disabled")
-                widgets["delete"].configure(
-                    state="normal" if status.get("partial_bytes") else "disabled"
+                widgets["badge_var"].set(STATUS_LABELS["installed"])
+                # Instalado: a ação some e só Excluir permanece.
+                visivel(widgets["download"], False)
+                visivel(widgets["delete"], True)
+                widgets["download"].configure(
+                    state="disabled", text="Instalado",
+                    command=lambda mid=model_id: self._toggle_download(mid),
                 )
+                widgets["delete"].configure(state="normal", text="Excluir")
+            elif state == "downloaded":
+                widgets["badge_var"].set(STATUS_LABELS["downloaded"])
+                # Baixado: o próprio botão de ação vira Instalar.
+                visivel(widgets["download"], True)
+                visivel(widgets["delete"], True)
+                widgets["download"].configure(
+                    state="normal", text="Instalar",
+                    command=lambda mid=model_id: self._start_install(mid),
+                )
+                widgets["delete"].configure(state="normal", text="Excluir")
+            else:
+                parcial = int(status.get("partial_bytes") or 0)
+                if parcial:
+                    faltam = max(
+                        int(status.get("total_bytes") or 0) - parcial, 0)
+                    widgets["badge_var"].set(
+                        f"Pausado — falta {_fmt_size(faltam)}"
+                        if faltam else "Pausado")
+                else:
+                    widgets["badge_var"].set(STATUS_LABELS.get(state, state))
+                # Parcial = download pausado: Retomar (o arquivo .part é
+                # preservado; nenhum dado é descartado).
+                visivel(widgets["download"], True)
+                visivel(widgets["delete"], bool(parcial))
+                widgets["download"].configure(
+                    state="normal",
+                    text="Retomar" if parcial else "Baixar",
+                    command=lambda mid=model_id: self._toggle_download(mid),
+                )
+                widgets["delete"].configure(
+                    state="normal" if parcial else "disabled",
+                    text="Excluir")
         self._sync_benchmark_button()
 
     def _set_progress(self, model_id, done, total, filename):
@@ -885,11 +1083,30 @@ class LocalAsrDialog(tk.Toplevel):
             except Exception as exc:  # noqa: BLE001 — UI mostra a mensagem
                 if not cancel.is_set():
                     erro = str(exc)
+            with _ACTIVE_JOBS_LOCK:
+                pendente = job.get("delete_pending")
+            if not pendente:
+                _release_job(model_id, job)
+                done.set()
+                self._post_ui(
+                    lambda _m=model_id, _e=erro: self._download_done(_m, _e))
+                return
+            # Excluir durante o download: o MESMO worker executa a exclusão
+            # com o registro global RETIDO até o fim (sem janela para um
+            # Retomar/Benchmark alheio entre a pausa e a exclusão).
+            erro_delete = None
+            resultado_delete = None
+            try:
+                resultado_delete = delete_model_files(
+                    model_id, root_dir=self.root_dir)
+            except Exception as exc:  # noqa: BLE001
+                erro_delete = str(exc)
             finally:
                 _release_job(model_id, job)
                 done.set()
             self._post_ui(
-                lambda _m=model_id, _e=erro: self._download_done(_m, _e))
+                lambda _m=model_id, _e=erro_delete,
+                _r=resultado_delete: self._delete_done(_m, _e, _r))
 
         def _falha_start(erro):
             _release_job(model_id, job)
@@ -906,7 +1123,19 @@ class LocalAsrDialog(tk.Toplevel):
                 return
         except tk.TclError:
             return
-        self._jobs.pop(model_id, None)
+        job = self._jobs.pop(model_id, None)
+        if job is not None:
+            with _ACTIVE_JOBS_LOCK:
+                pendente = job.get("delete_pending")
+            if pendente:
+                # O worker terminou antes de ver o flag: a exclusão
+                # confirmada ainda acontece (novo job de delete, registro
+                # livre). Enfileira pela fila UI como todo encadeamento
+                # pós-worker.
+                self.refresh()
+                self._post_ui(
+                    lambda _m=model_id: self._iniciar_delete(_m))
+                return
         try:
             self.refresh()
         except tk.TclError:
@@ -943,9 +1172,6 @@ class LocalAsrDialog(tk.Toplevel):
             return
         self._jobs[model_id] = job
         done = job["done"]
-        self._invalidate_benchmark_results(
-            "Resultados do benchmark invalidados: a instalação altera "
-            "os modelos medidos.")
         self.refresh()
 
         def worker():
@@ -1000,7 +1226,6 @@ class LocalAsrDialog(tk.Toplevel):
             except tk.TclError:
                 pass
             return
-        self._invalidate_benchmark_results()
         try:
             self.on_models_changed()
         except tk.TclError:
@@ -1012,9 +1237,6 @@ class LocalAsrDialog(tk.Toplevel):
         if (self._benchmark_running
                 or _active_benchmark(self._bench_key) is not None):
             return
-        if model_id in self._jobs or _active_job(model_id) is not None:
-            self.refresh()
-            return
         entry = LOCAL_ASR_CATALOG[model_id]
         aviso_runtime = ""
         if entry.get("requires_runtime"):
@@ -1022,12 +1244,57 @@ class LocalAsrDialog(tk.Toplevel):
                 "\n\nSe este for o último modelo que usa o runtime Sherpa-ONNX, "
                 "as DLLs compartilhadas também serão removidas."
             )
+        job = self._jobs.get(model_id)
+        pergunta = f"Excluir os arquivos de {entry['display_name']}?"
+        if job is not None:
+            # Download em curso: Excluir pausa o download (o .part é
+            # preservado) e exclui quando o worker terminar. A troca de
+            # kind é atômica: o mesmo job vira delete, o worker do
+            # download vê o flag e executa a exclusão ao final.
+            if job.get("kind", "download") != "download":
+                return
+            if job.get("delete_pending"):
+                # Já confirmado e aguardando a pausa: sem nova pergunta.
+                return
+            pergunta += " O download em curso será pausado."
         if not messagebox.askyesno(
             "Excluir arquivos",
-            f"Excluir os arquivos de {entry['display_name']}?{aviso_runtime}",
+            f"{pergunta}{aviso_runtime}",
             parent=self,
         ):
             return
+        if job is not None:
+            with _ACTIVE_JOBS_LOCK:
+                if job.get("delete_pending"):
+                    return
+                # Escrita atômica sob o mesmo lock que o worker usa para
+                # ler: o worker ou vê o download normal, ou vê o delete.
+                # O kind vira delete na hora: o benchmark não inicia
+                # enquanto a exclusão confirmada está pendente e o
+                # fechamento cancela/exclui de forma coerente.
+                job["delete_pending"] = True
+                job["kind"] = "delete"
+            try:
+                job["cancel"].set()
+            except Exception:
+                pass
+            return
+        # Sem job: encadeia o início pela fila UI (mesma disciplina de
+        # todo encadeamento pós-decisão do painel).
+        self._post_ui(
+            lambda _m=model_id, _e=entry: self._iniciar_delete(_m, _e))
+
+    def _iniciar_delete(self, model_id, entry=None):
+        self._sync_jobs()
+        self._sync_benchmark()
+        if (self._benchmark_running
+                or _active_benchmark(self._bench_key) is not None):
+            return
+        if model_id in self._jobs or _active_job(model_id) is not None:
+            self.refresh()
+            return
+        if entry is None:
+            entry = LOCAL_ASR_CATALOG[model_id]
         job = {"kind": "delete", "cancel": threading.Event(),
                "done": threading.Event()}
         if not _claim_job(model_id, job):
@@ -1036,9 +1303,6 @@ class LocalAsrDialog(tk.Toplevel):
             return
         self._jobs[model_id] = job
         done = job["done"]
-        self._invalidate_benchmark_results(
-            "Resultados do benchmark invalidados: a exclusão altera "
-            "os modelos medidos.")
         self.refresh()
 
         def worker():
@@ -1098,7 +1362,6 @@ class LocalAsrDialog(tk.Toplevel):
                 )
             except tk.TclError:
                 pass
-        self._invalidate_benchmark_results()
         try:
             self.on_models_changed()
         except tk.TclError:
@@ -1133,12 +1396,14 @@ class LocalAsrDialog(tk.Toplevel):
                 "pontos": [], "planned_total": 0,
                 "current_model_id": None, "current_threads": None,
                 "started_at": time.monotonic(), "elapsed_seconds": None}
-        self._clear_benchmark_table()
-        self._prepare_benchmark_bars()
         if not _benchmark_claim(self._bench_key, info):
             self._sync_benchmark()
             self.refresh()
             return
+        # Só o início real de um novo benchmark substitui/limpa a tabela:
+        # instalar/excluir modelos e reabrir o modal preservam o histórico.
+        self._clear_benchmark_table()
+        self._prepare_benchmark_bars()
         self._benchmark_info = info
         self._benchmark_running = True
         self._benchmark_cancel = cancel
@@ -1227,6 +1492,21 @@ class LocalAsrDialog(tk.Toplevel):
                 info["erro"] = erro
                 info["elapsed_seconds"] = max(
                     0.0, time.monotonic() - float(info["started_at"]))
+                # Persistência aqui no worker: sobrevive ao fechamento do
+                # modal (o _post_ui abaixo é descartado se a janela morreu).
+                # Nada medido (ex.: nenhum modelo instalado) não sobrescreve
+                # o histórico anterior.
+                if (erro is None and isinstance(resultado, dict)
+                        and (resultado.get("results")
+                             or resultado.get("failures"))):
+                    try:
+                        record_benchmark_result(
+                            self.category, resultado,
+                            hardware=resultado.get("hardware"),
+                            elapsed_seconds=info["elapsed_seconds"],
+                            root_dir=self.root_dir)
+                    except Exception:
+                        pass  # histórico é melhor-esforço; a UI mostra o vivo
                 _benchmark_release(self._bench_key, info)
                 done.set()
             self._post_ui(lambda: self._finish_benchmark(info))
@@ -1277,7 +1557,7 @@ class LocalAsrDialog(tk.Toplevel):
         self._benchmark_info = None
         self._render_benchmark_result(info.get("resultado"), info.get("erro"))
 
-    def _valid_result_items(self, results):
+    def _valid_result_items(self, results, *, historical=False):
         """Só medições bem-formadas desta categoria entram na tabela."""
         validos = []
         vistos = set()
@@ -1285,8 +1565,10 @@ class LocalAsrDialog(tk.Toplevel):
             if not isinstance(raw, dict):
                 continue
             model_id = raw.get("model_id")
+            if not isinstance(model_id, str) or not model_id:
+                continue
             entry = LOCAL_ASR_CATALOG.get(model_id)
-            if entry is None or entry.get("category") != self.category:
+            if not historical and (entry is None or entry.get("category") != self.category):
                 continue
             try:
                 threads = int(raw.get("threads"))
@@ -1312,7 +1594,7 @@ class LocalAsrDialog(tk.Toplevel):
             validos.append(item)
         return validos
 
-    def _valid_failure_items(self, failures):
+    def _valid_failure_items(self, failures, *, historical=False):
         """Normaliza failures do motor: dicts com modelo, threads e erro."""
         validos = []
         vistos = set()
@@ -1320,8 +1602,10 @@ class LocalAsrDialog(tk.Toplevel):
             if not isinstance(raw, dict):
                 continue
             model_id = raw.get("model_id")
+            if not isinstance(model_id, str) or not model_id:
+                continue
             entry = LOCAL_ASR_CATALOG.get(model_id)
-            if entry is None or entry.get("category") != self.category:
+            if not historical and (entry is None or entry.get("category") != self.category):
                 continue
             try:
                 threads = int(raw.get("threads"))
@@ -1392,7 +1676,7 @@ class LocalAsrDialog(tk.Toplevel):
         for indice, item in enumerate(valid_results):
             model_id = item["model_id"]
             valores = [
-                LOCAL_ASR_CATALOG[model_id]["display_name"],
+                LOCAL_ASR_CATALOG.get(model_id, {}).get("display_name", model_id),
                 item["threads"],
                 f"{item['speed_x']:.1f}×".replace(".", ","),
                 f"{item['rtf']:.3f}".replace(".", ","),
@@ -1413,7 +1697,7 @@ class LocalAsrDialog(tk.Toplevel):
         for indice, item in enumerate(failures):
             model_id = item["model_id"]
             valores = [
-                LOCAL_ASR_CATALOG[model_id]["display_name"],
+                LOCAL_ASR_CATALOG.get(model_id, {}).get("display_name", model_id),
                 item["threads"], "falhou", item["error"],
             ]
             if self.category == "streaming":
@@ -1425,45 +1709,52 @@ class LocalAsrDialog(tk.Toplevel):
                 pass
 
     def _render_benchmark_result(self, resultado, erro):
+        do_historico = bool(getattr(self, "_benchmark_from_history", False))
+        self._benchmark_from_history = False
         self._benchmark_running = False
         elapsed = getattr(self, "_benchmark_elapsed_seconds", None)
         try:
             self.benchmark_button.configure(
-                text="Testar desempenho deste PC", state="normal")
+                text="Benchmark", state="normal")
             self.apply_button.configure(state="disabled")
         except tk.TclError:
             return
         if erro:
-            self._clear_benchmark_table()
-            try:
-                self.benchmark_var.set(f"Falha no benchmark: {erro}")
-                if elapsed is not None:
-                    self.benchmark_status_var.set(
-                        f"Decorrido {_fmt_elapsed(elapsed)} · falhou")
-            except tk.TclError:
-                pass
+            self._show_interrupted_benchmark(
+                f"Falha no benchmark: {erro}", elapsed, "falhou")
             return
         if not resultado:
-            self._clear_benchmark_table()
-            try:
-                self.benchmark_var.set("Benchmark cancelado.")
-                if elapsed is not None:
-                    self.benchmark_status_var.set(
-                        f"Decorrido {_fmt_elapsed(elapsed)} · cancelado")
-            except tk.TclError:
-                pass
+            self._show_interrupted_benchmark(
+                "Benchmark cancelado.", elapsed, "cancelado")
             return
 
-        valid_results = self._valid_result_items(resultado.get("results"))
-        failures = self._valid_failure_items(resultado.get("failures"))
+        valid_results = self._valid_result_items(
+            resultado.get("results"), historical=do_historico)
+        failures = self._valid_failure_items(
+            resultado.get("failures"), historical=do_historico)
         self._benchmark_valid_results = valid_results
         self._benchmark_failures = failures
         raw_rec = resultado.get("recommendation")
         rec, invalid_reason = self._validated_recommendation(
             raw_rec, valid_results)
         self._populate_benchmark_results(valid_results, failures, rec)
+        if do_historico and rec:
+            # A tabela do histórico é sempre restaurada, mas "Aplicar"
+            # só é habilitado quando a medição é deste hardware.
+            try:
+                atual = current_benchmark_hardware()
+            except Exception:
+                atual = None
+            if not hardware_compatible(resultado.get("hardware"), atual):
+                rec = {}
+                invalid_reason = ("o hardware deste PC mudou (núcleos ou "
+                                  "RAM); rode um novo benchmark")
 
         linhas = []
+        if do_historico:
+            carimbo = format_history_timestamp(resultado.get("finished_at"))
+            if carimbo:
+                linhas.append(f"Último benchmark executado em {carimbo}.")
         if rec:
             self.recommendation = rec
             self._recommendation_valid = True
@@ -1528,11 +1819,22 @@ class LocalAsrDialog(tk.Toplevel):
                 or (expected and server != expected)
                 or (model_id, threads) not in valid_keys
                 or model_id not in instalados):
-            self._invalidate_benchmark_results(
-                "Recomendação inválida: ela não corresponde mais a uma "
-                "medição válida de um modelo instalado.")
+            # Recusa sem apagar a tabela: o histórico persiste e a
+            # recomendação só vale para modelo instalado com medição válida.
+            try:
+                self.benchmark_var.set(
+                    "Recomendação inválida: ela não corresponde mais a uma "
+                    "medição válida de um modelo instalado.")
+            except tk.TclError:
+                pass
             return
         self.on_apply_recommendation(server, threads)
+        try:
+            self._refresh_thread_buttons()
+        except (AttributeError, tk.TclError):
+            # Método só existe quando o SigApp injeta/o diálogo é wiring do
+            # app; nos testes isolados do painel é opcional.
+            pass
 
     def _on_close(self):
         self._sync_jobs()
@@ -1574,7 +1876,8 @@ class LocalAsrDialog(tk.Toplevel):
 
 
 def open_local_asr_dialog(parent, *, category: str, on_models_changed,
-                         on_apply_recommendation, root_dir=None):
+                         on_apply_recommendation, root_dir=None,
+                         get_threads=None, on_threads_changed=None):
     """Abre o modal de modelos locais (offline ou streaming)."""
     if category not in {"offline", "streaming"}:
         raise ValueError("category deve ser 'offline' ou 'streaming'")
@@ -1584,4 +1887,6 @@ def open_local_asr_dialog(parent, *, category: str, on_models_changed,
         on_models_changed=on_models_changed,
         on_apply_recommendation=on_apply_recommendation,
         root_dir=root_dir,
+        get_threads=get_threads,
+        on_threads_changed=on_threads_changed,
     )

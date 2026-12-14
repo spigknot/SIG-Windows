@@ -101,8 +101,8 @@ class LocalSessionTest(BaseTkTest):
                 self.assertFalse(pcm.exists())
                 with wave.open(str(app.live_refinement_wav)) as wav:
                     self.assertEqual(wav.readframes(9999), bloco * 2)
-                app.settings['transcription_server'] = 'local_parakeet_v3'
-                with patch.object(sig_app, 'read_rest_transcription_servers', return_value=[{'name': 'local_parakeet_v3'}]), \
+                app.settings['transcription_server'] = 'local_tagarela'
+                with patch.object(sig_app, 'read_rest_transcription_servers', return_value=[{'name': 'local_tagarela'}]), \
                         patch.object(sig_app, 'transcribe_local_offline_wav', return_value='refino') as refine, \
                         patch.object(threading.Thread, 'start', lambda t: t.run()):
                     app.refine_live_transcript()
@@ -130,7 +130,7 @@ class LocalSessionTest(BaseTkTest):
         self.assertTrue(wav.exists())
         self.assertFalse(other.exists())
 
-    def _prepare(self, name='local_parakeet_v3'):
+    def _prepare(self, name='local_tagarela'):
         app = self.app
         wav = Path(self.temp.name) / 'audio.wav'
         write_wav_1s(wav)
@@ -144,7 +144,7 @@ class LocalSessionTest(BaseTkTest):
 
     def test_estrela_local_reutiliza_wav_e_recupera_original(self):
         app = self.app
-        for nome in ('local_parakeet_v3', 'local_qualcomm_parakeet'):
+        for nome in ('local_tagarela', 'local_qualcomm_parakeet'):
             wav = self._prepare(nome)
             with patch.object(sig_app, 'read_rest_transcription_servers', return_value=[{'name': nome}]), \
                     patch.object(sig_app, 'transcribe_local_offline_wav', return_value='refinada') as local, \

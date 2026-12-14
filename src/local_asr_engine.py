@@ -4,7 +4,7 @@ Reúne quatro implementações com paridade de bancada:
 
 * Qualcomm Parakeet P (ONNX Runtime de ``vad_deps`` + frontend log-mel 128 +
   tokenizer Metaspace puro Python + laço TDT com guarda + janelas K1/W2/W2c);
-* Parakeet v3 INT8 (Sherpa-ONNX offline C API);
+* Parakeet v3 e TAGARELA PT-BR INT8 (Sherpa-ONNX offline C API);
 * Nemotron 560/1120 ms (Sherpa-ONNX online C API + estabilização por palavra);
 * benchmark de 10 s com recomendação objetiva de modelo/threads.
 
@@ -1580,7 +1580,7 @@ def _configure_online_lib(lib):
 
 
 class SherpaOfflineParakeetEngine:
-    """Parakeet v3 INT8 via Sherpa-ONNX offline C API (CPU)."""
+    """Parakeet v3 / TAGARELA PT-BR INT8 via Sherpa-ONNX offline C API (CPU)."""
 
     def __init__(self, model_id="parakeet_v3_int8", *, model_dir=None,
                  threads=8, root_dir=None):
@@ -1870,6 +1870,7 @@ class SherpaStreamingNemotronEngine:
 LOCAL_ASR_SERVER_BY_MODEL_ID = {
     "qualcomm_parakeet_p": "local_qualcomm_parakeet",
     "parakeet_v3_int8": "local_parakeet_v3",
+    "tagarela_int8": "local_tagarela",
     "parakeet_ptbr_30s_int8": "local_parakeet_ptbr_30s",
     "nemotron_560ms_int8": "local_nemotron_560ms",
     "nemotron_1120ms_int8": "local_nemotron_1120ms",
@@ -1937,7 +1938,7 @@ def recommend_from_benchmark_results(category, hardware, results, failures=None)
     escolha aos modelos leves (``total_bytes < 1 GB``) quando houver. Fora
     disso, vence o maior ``speed_x``; diferenças de até 5% são empate técnico
     resolvido por ``recommendation_rank`` do catálogo (0 Qualcomm, 1 PT-BR 30s,
-    2 Parakeet v3, 50 default) e, por fim, pelo id. O motivo lista todos os
+    2 TAGARELA, 3 Parakeet v3, 50 default) e, por fim, pelo id. O motivo lista todos os
     modelos efetivamente medidos. Threads saem de ``_melhor_threads`` com
     folga de 10% para preferir menos threads.
     """
@@ -2033,7 +2034,7 @@ def recommend_from_benchmark_results(category, hardware, results, failures=None)
             recomendado = (
                 "qualcomm_parakeet_p"
                 if total_ram >= 12 and avail_ram >= 4
-                else "parakeet_v3_int8"
+                else "tagarela_int8"
             )
             threads = None
             needs_install = True
