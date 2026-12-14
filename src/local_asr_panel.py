@@ -18,7 +18,11 @@ from tkinter import messagebox, ttk
 
 from app_env import default_local_asr_threads, max_local_asr_threads, physical_cpu_count, system_memory_gb
 from ui_widgets import NodeSlider
-from local_asr_engine import LOCAL_ASR_SERVER_BY_MODEL_ID, run_local_asr_benchmark
+from local_asr_engine import (
+    LOCAL_ASR_SERVER_BY_MODEL_ID,
+    ideal_threads_by_model,
+    run_local_asr_benchmark,
+)
 from local_asr_benchmark_history import (
     current_benchmark_hardware,
     format_history_timestamp,
@@ -55,6 +59,11 @@ def _fmt_mb(num_bytes) -> str:
     return ("%.1f" % valor).replace(".", ",")
 
 
+def _fmt_mb_int(mb) -> str:
+    """MB inteiro com separador de milhar pt-BR (2444 -> '2.444')."""
+    return f"{int(round(float(mb))):,}".replace(",", ".")
+
+
 def _fmt_size(num_bytes) -> str:
     """Tamanho decimal coerente com Prós/Contras (~671 MB, ~2,44 GB)."""
     try:
@@ -81,13 +90,6 @@ def _fmt_elapsed(seconds) -> str:
     if horas:
         return f"{horas:02d}:{minutos:02d}:{segundos:02d}"
     return f"{minutos:02d}:{segundos:02d}"
-
-
-def _card_disk_text(entry: dict) -> str:
-    base = _fmt_size(entry.get("total_bytes", 0))
-    if entry.get("requires_runtime") is not None:
-        base += " (+24 MB runtime Sherpa)"
-    return base
 
 
 # Registro global de jobs por modelo: impede duplicar a operação do mesmo
@@ -161,8 +163,21 @@ def _active_benchmark(key: str) -> dict | None:
 class LocalAsrDialog(tk.Toplevel):
     def __init__(self, parent, *, category: str, on_models_changed,
                  on_apply_recommendation, root_dir=None, get_threads=None,
-                 on_threads_changed=None):
+                 on_threads_changed=None, on_apply_recommendations=None):
         super().__init__(parent)
+        # Estilos locais com o fundo da superfície dos cartões/LabelFrames:
+        # o Muted.TLabel global (#f4f7f6) desenhava quadros claros atrás dos
+        # textos dentro do modal.
+        _style = ttk.Style(self)
+        _surface = (_style.lookup("Settings.TLabelframe", "background")
+                    or _style.lookup("TLabelframe", "background")
+                    or "#f4f7f6")
+        _style.configure("LocalAsrTitle.TLabel", background=_surface,
+                         foreground="#1d2b2a", font=("Segoe UI", 10, "bold"))
+        _style.configure("LocalAsrMuted.TLabel", background=_surface,
+                         foreground="#667371", font=("Segoe UI", 9))
+        _style.configure("LocalAsrMeta.TLabel", background=_surface,
+                         foreground="#1d2b2a", font=("Segoe UI", 9, "bold"))
         self._thread_values = {}
         self._thread_buttons = {}
         self._threads_popup = None
@@ -172,6 +187,7 @@ class LocalAsrDialog(tk.Toplevel):
         self.category = category
         self.on_models_changed = on_models_changed or (lambda: None)
         self.on_apply_recommendation = on_apply_recommendation or (lambda *_: None)
+        self._on_apply_recommendations = on_apply_recommendations
         self.root_dir = root_dir
         self.cards: dict[str, dict] = {}
         self.recommendation: dict | None = None
@@ -264,13 +280,19 @@ class LocalAsrDialog(tk.Toplevel):
         self.benchmark_status_var = tk.StringVar(master=self, value="")
         ttk.Label(
             perf, textvariable=self.benchmark_status_var,
-            style="Muted.TLabel",
+            style="LocalAsrMuted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
         self.benchmark_var = tk.StringVar(master=self, value="")
         ttk.Label(
-            perf, textvariable=self.benchmark_var, style="Muted.TLabel",
+            perf, textvariable=self.benchmark_var, style="LocalAsrMuted.TLabel",
             wraplength=390, justify="left",
         ).pack(anchor="w", pady=(6, 0))
+        # Grade da recomendação: nome | -> | n threads em colunas grid —
+        # a coluna do valor começa sempre na mesma posição (espaços em
+        # fonte proporcional não alinham).
+        self.benchmark_recommendation_frame = ttk.Frame(
+            perf, style="Settings.Inner.TFrame")
+        self.benchmark_recommendation_frame.pack(anchor="w", pady=(2, 0))
         self._bench_bar_rows: dict[str, tuple] = {}
         self.benchmark_models_frame = ttk.Frame(
             perf, style="Settings.Inner.TFrame"
@@ -427,12 +449,12 @@ class LocalAsrDialog(tk.Toplevel):
         header = ttk.Frame(card, style="Settings.Inner.TFrame")
         header.pack(fill=tk.X)
         ttk.Label(
-            header, text=entry["display_name"], style="Settings.TLabel",
+            header, text=entry["display_name"], style="LocalAsrTitle.TLabel",
         ).pack(side=tk.LEFT)
         self._add_thread_control(header, model_id)
         if entry.get("description"):
             ttk.Label(
-                card, text=entry["description"], style="Muted.TLabel",
+                card, text=entry["description"], style="LocalAsrMuted.TLabel",
                 wraplength=440, justify="left",
             ).pack(anchor="w", pady=(4, 0))
         else:
@@ -440,34 +462,30 @@ class LocalAsrDialog(tk.Toplevel):
                 card, text=f"Prós: {entry['pros']}", style="Settings.TLabel",
                 wraplength=440, justify="left",
             ).pack(anchor="w", pady=(4, 0))
-            ttk.Label(
-                card, text=f"Contras: {entry['cons']}", style="Muted.TLabel",
-                wraplength=440, justify="left",
-            ).pack(anchor="w", pady=(2, 0))
 
+        # Sem linha de status no cartão (espaço liberado): o estado aparece
+        # só nos botões e na barra de progresso durante o download. A var
+        # continua registrada para os testes de estado.
         badge_var = tk.StringVar(master=self, value="")
-        ttk.Label(card, textvariable=badge_var, style="Settings.TLabel").pack(
-            anchor="w", pady=(6, 0)
-        )
         ttk.Label(
             card,
             text=(
-                f"Disco: ~{_card_disk_text(entry)} · "
-                f"RAM em uso: ~{str(entry['ram_gb']).replace('.', ',')} GB"
+                f"Em disco: {_fmt_mb_int(float(entry.get('total_bytes', 0)) / 1_000_000)} MB, "
+                f"RAM: {_fmt_mb_int(float(entry['ram_gb']) * 1000)} MB"
             ),
-            style="Muted.TLabel",
-        ).pack(anchor="w")
+            style="LocalAsrMeta.TLabel",
+        ).pack(anchor="w", pady=(4, 0))
         progress_var = tk.DoubleVar(master=self, value=0.0)
         progress = ttk.Progressbar(
             card, variable=progress_var, maximum=100.0, length=420
         )
         progress_label = tk.StringVar(master=self, value="")
-        ttk.Label(
-            card, textvariable=progress_label, style="Muted.TLabel",
+        # O rótulo do progresso só é empacotado durante o download (nada de
+        # linha vazia ocupando espaço abaixo do disco/RAM).
+        progress_label_widget = ttk.Label(
+            card, textvariable=progress_label, style="LocalAsrMuted.TLabel",
             wraplength=440, justify="left",
-        ).pack(anchor="w")
-        progress.pack(anchor="w", pady=(2, 0))
-        progress.pack_forget()
+        )
 
         # Como no Android: UM botão de ação à esquerda (Baixar/Cancelar
         # download/Retomar/Instalar) e Excluir à direita.
@@ -490,6 +508,7 @@ class LocalAsrDialog(tk.Toplevel):
             "progress": progress,
             "progress_var": progress_var,
             "progress_label": progress_label,
+            "progress_label_widget": progress_label_widget,
             "download": download_btn,
             "delete": delete_btn,
         }
@@ -742,7 +761,7 @@ class LocalAsrDialog(tk.Toplevel):
             ).pack(side=tk.LEFT, padx=(4, 6))
             rotulo = tk.StringVar(master=self, value="Aguardando")
             ttk.Label(
-                linha, textvariable=rotulo, style="Muted.TLabel", width=20
+                linha, textvariable=rotulo, style="LocalAsrMuted.TLabel", width=20
             ).pack(side=tk.LEFT)
             self._bench_bar_rows[model_id] = (valor, rotulo)
 
@@ -845,6 +864,7 @@ class LocalAsrDialog(tk.Toplevel):
         self._recommendation_valid = False
         self._benchmark_valid_results = []
         self._benchmark_failures = []
+        self._clear_recommendation_frame()
         tree = getattr(self, "benchmark_results", None)
         if tree is not None:
             try:
@@ -856,6 +876,37 @@ class LocalAsrDialog(tk.Toplevel):
             self.apply_button.configure(state="disabled")
         except Exception:
             pass
+
+    def _clear_recommendation_frame(self):
+        frame = getattr(self, "benchmark_recommendation_frame", None)
+        if frame is None:
+            return
+        for filho in frame.winfo_children():
+            try:
+                filho.destroy()
+            except tk.TclError:
+                pass
+
+    def _fill_recommendation_frame(self, aplicaveis):
+        """Grade nome | -> | valor: coluna do valor sempre na mesma posição."""
+        self._clear_recommendation_frame()
+        frame = self.benchmark_recommendation_frame
+        ttk.Label(frame, text="Recomendação:", style="LocalAsrMuted.TLabel",
+                  ).grid(row=0, column=0, sticky="w")
+        servidor_para_modelo = {
+            servidor: modelo
+            for modelo, servidor in LOCAL_ASR_SERVER_BY_MODEL_ID.items()}
+        for linha, (servidor, threads) in enumerate(aplicaveis, 1):
+            modelo_id = servidor_para_modelo.get(servidor)
+            nome = (LOCAL_ASR_CATALOG.get(modelo_id, {})
+                    .get("display_name") or modelo_id or servidor)
+            ttk.Label(frame, text=nome, style="LocalAsrMuted.TLabel",
+                      ).grid(row=linha, column=0, sticky="w", padx=(0, 6))
+            ttk.Label(frame, text="->", style="LocalAsrMuted.TLabel",
+                      ).grid(row=linha, column=1, sticky="w", padx=(0, 6))
+            ttk.Label(frame, text=f"{threads} threads",
+                      style="LocalAsrMuted.TLabel",
+                      ).grid(row=linha, column=2, sticky="w")
 
     def _load_history_record(self):
         """Último benchmark persistido desta categoria (None se inválido).
@@ -985,6 +1036,7 @@ class LocalAsrDialog(tk.Toplevel):
                 continue
             widgets["progress"].pack_forget()
             widgets["progress_label"].set("")
+            widgets["progress_label_widget"].pack_forget()
             if state == "installed":
                 widgets["badge_var"].set(STATUS_LABELS["installed"])
                 # Instalado: a ação some e só Excluir permanece.
@@ -1037,6 +1089,7 @@ class LocalAsrDialog(tk.Toplevel):
             pct = (100.0 * done / total) if total else 0.0
             widgets["progress_var"].set(max(0.0, min(100.0, pct)))
             widgets["progress"].pack(anchor="w", pady=(2, 0))
+            widgets["progress_label_widget"].pack(anchor="w")
             widgets["progress_label"].set(
                 f"{_fmt_mb(done)} / {_fmt_mb(total)} MB "
                 f"({pct:.0f}%) — {filename}"
@@ -1671,8 +1724,9 @@ class LocalAsrDialog(tk.Toplevel):
                 tree.delete(iid)
         except tk.TclError:
             return
-        rec_model = recommendation.get("recommended_model_id")
-        rec_threads = recommendation.get("recommended_threads")
+        # Destaca a linha com a thread IDEAL de CADA modelo medido (não só a
+        # do modelo vencedor da recomendação).
+        ideais = ideal_threads_by_model(self.category, valid_results)
         for indice, item in enumerate(valid_results):
             model_id = item["model_id"]
             valores = [
@@ -1687,8 +1741,7 @@ class LocalAsrDialog(tk.Toplevel):
                     f"{item['pct_on_time']:.0f}%",
                 ])
             tags = (("recommended",)
-                    if (model_id == rec_model
-                        and item["threads"] == rec_threads) else ())
+                    if ideais.get(model_id) == item["threads"] else ())
             try:
                 tree.insert("", "end", iid=f"result-{indice}",
                             values=valores, tags=tags)
@@ -1738,6 +1791,7 @@ class LocalAsrDialog(tk.Toplevel):
         rec, invalid_reason = self._validated_recommendation(
             raw_rec, valid_results)
         self._populate_benchmark_results(valid_results, failures, rec)
+        self._historico_bloqueado = False
         if do_historico and rec:
             # A tabela do histórico é sempre restaurada, mas "Aplicar"
             # só é habilitado quando a medição é deste hardware.
@@ -1747,6 +1801,7 @@ class LocalAsrDialog(tk.Toplevel):
                 atual = None
             if not hardware_compatible(resultado.get("hardware"), atual):
                 rec = {}
+                self._historico_bloqueado = True
                 invalid_reason = ("o hardware deste PC mudou (núcleos ou "
                                   "RAM); rode um novo benchmark")
 
@@ -1758,21 +1813,17 @@ class LocalAsrDialog(tk.Toplevel):
         if rec:
             self.recommendation = rec
             self._recommendation_valid = True
-            nome = LOCAL_ASR_CATALOG[rec["recommended_model_id"]][
-                "display_name"]
-            linhas.append(
-                f"Recomendação: {nome} · "
-                f"{rec['recommended_threads']} thread(s)")
         else:
             self.recommendation = {}
             self._recommendation_valid = False
+        # Recomendação objetiva na grade (nome | -> | n threads): exibe
+        # todas as medições; o Aplicar usa só os instalados.
+        medidos = self._ideal_rows()
+        self._fill_recommendation_frame(medidos)
+        if not rec:
             linhas.append(
                 "Recomendação inválida ou indisponível: "
                 f"{invalid_reason or 'sem recomendação retornada'}.")
-        reason = rec.get("reason") if rec else (
-            raw_rec.get("reason") if isinstance(raw_rec, dict) else None)
-        if reason:
-            linhas.append(str(reason))
         if failures:
             linhas.append(f"Falhas: {len(failures)} medição(ões) não concluída(s).")
         if elapsed is not None:
@@ -1784,51 +1835,59 @@ class LocalAsrDialog(tk.Toplevel):
                     f"Decorrido {_fmt_elapsed(elapsed)} · concluído")
         except tk.TclError:
             return
-        if rec:
+        if self._applicable_ideals():
             try:
                 self.apply_button.configure(state="normal")
             except tk.TclError:
                 pass
 
-    def _apply_recommendation(self):
-        rec = self.recommendation or {}
-        if not rec or not getattr(self, "_recommendation_valid", False):
-            try:
-                self.apply_button.configure(state="disabled")
-            except Exception:
-                pass
-            return
-        model_id = rec.get("recommended_model_id")
-        server = rec.get("recommended_server_name")
-        try:
-            threads = int(rec.get("recommended_threads"))
-        except (TypeError, ValueError):
-            threads = 0
-        entry = LOCAL_ASR_CATALOG.get(model_id) if model_id else None
-        expected = LOCAL_ASR_SERVER_BY_MODEL_ID.get(model_id) if model_id else None
-        valid_keys = {
-            (item.get("model_id"), item.get("threads"))
-            for item in getattr(self, "_benchmark_valid_results", [])
-        }
+    def _ideal_rows(self):
+        """(servidor, threads) ideal de cada modelo MEDIDO desta categoria."""
+        ideais = ideal_threads_by_model(
+            self.category, getattr(self, "_benchmark_valid_results", []))
+        linhas = []
+        for model_id in sorted(ideais):
+            entry = LOCAL_ASR_CATALOG.get(model_id) or {}
+            server = LOCAL_ASR_SERVER_BY_MODEL_ID.get(model_id)
+            if entry.get("category") == self.category and server:
+                linhas.append((server, ideais[model_id]))
+        return linhas
+
+    def _applicable_ideals(self):
+        """Subconjunto aplicável agora: modelos INSTALADOS e hardware atual."""
+        if getattr(self, "_historico_bloqueado", False):
+            return []
         try:
             instalados = set(installed_model_ids(self.root_dir) or ())
         except Exception:
             instalados = set()
-        if (entry is None or entry.get("category") != self.category
-                or threads <= 0 or not server
-                or (expected and server != expected)
-                or (model_id, threads) not in valid_keys
-                or model_id not in instalados):
-            # Recusa sem apagar a tabela: o histórico persiste e a
-            # recomendação só vale para modelo instalado com medição válida.
+        servidor_para_modelo = {
+            servidor: modelo
+            for modelo, servidor in LOCAL_ASR_SERVER_BY_MODEL_ID.items()}
+        return [
+            (server, threads) for server, threads in self._ideal_rows()
+            if servidor_para_modelo.get(server) in instalados
+        ]
+
+    def _apply_recommendation(self):
+        # Aplica a thread IDEAL de cada modelo instalado medido no benchmark
+        # (não só a do modelo vencedor da recomendação). Recusa sem apagar
+        # a tabela quando nada é aplicável agora.
+        aplicaveis = self._applicable_ideals()
+        if not aplicaveis:
             try:
+                self.apply_button.configure(state="disabled")
                 self.benchmark_var.set(
-                    "Recomendação inválida: ela não corresponde mais a uma "
-                    "medição válida de um modelo instalado.")
+                    "Nenhuma thread ideal aplicável: rode um novo benchmark "
+                    "com modelos instalados.")
             except tk.TclError:
                 pass
             return
-        self.on_apply_recommendation(server, threads)
+        if self._on_apply_recommendations is not None:
+            self._on_apply_recommendations(aplicaveis)
+        else:
+            for server, threads in aplicaveis:
+                self.on_apply_recommendation(server, threads)
         try:
             self._refresh_thread_buttons()
         except (AttributeError, tk.TclError):
@@ -1877,7 +1936,8 @@ class LocalAsrDialog(tk.Toplevel):
 
 def open_local_asr_dialog(parent, *, category: str, on_models_changed,
                          on_apply_recommendation, root_dir=None,
-                         get_threads=None, on_threads_changed=None):
+                         get_threads=None, on_threads_changed=None,
+                         on_apply_recommendations=None):
     """Abre o modal de modelos locais (offline ou streaming)."""
     if category not in {"offline", "streaming"}:
         raise ValueError("category deve ser 'offline' ou 'streaming'")
@@ -1889,4 +1949,5 @@ def open_local_asr_dialog(parent, *, category: str, on_models_changed,
         root_dir=root_dir,
         get_threads=get_threads,
         on_threads_changed=on_threads_changed,
+        on_apply_recommendations=on_apply_recommendations,
     )

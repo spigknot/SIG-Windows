@@ -23,6 +23,20 @@ import local_asr_panel as panel
 from local_asr_panel import LocalAsrDialog, open_local_asr_dialog
 
 
+def _recommendation_rows(dialog):
+    """Linhas da grade de recomendação: [(nome, valor), ...] na ordem."""
+    frame = dialog.benchmark_recommendation_frame
+    textos = []
+    for filho in sorted(frame.winfo_children(),
+                        key=lambda w: (w.grid_info()["row"],
+                                       w.grid_info()["column"])):
+        textos.append(filho.cget("text"))
+    linhas = []
+    for i in range(1, len(textos) - 2, 3):
+        linhas.append((textos[i], textos[i + 2]))
+    return linhas
+
+
 def _card_texts(dialog, model_id):
     frame = dialog.cards[model_id]["frame"]
     out = []
@@ -911,7 +925,8 @@ class BenchmarkSharedTest(BasePainelTest):
                 self.assertTrue(dlg_b._benchmark_running)
                 libera.set()
                 ok = self._esperar(
-                    lambda: "Recomenda" in str(dlg_b.benchmark_var.get()))
+                    lambda: not dlg_b._benchmark_running
+                    and "Recomendação" in dlg_b.benchmark_var.get())
                 self.assertTrue(ok, "resultado deveria chegar ao reaberto")
                 self.assertEqual(len(chamadas), 1)
                 self.assertFalse(dlg_b._benchmark_running)
@@ -1143,18 +1158,29 @@ class BenchmarkResultsTableTest(BasePainelTest):
             for iid in dlg.benchmark_results.get_children()
             if "recommended" in dlg.benchmark_results.item(iid, "tags")
         ]
-        self.assertEqual(len(destacados), 1)
-        self.assertIn("Local (Nemotron 560 ms)",
-                      " ".join(map(str, destacados[0])))
+        # TODAS as linhas ideais ficam destacadas (320 -> 2, 560 -> 4).
+        self.assertEqual(len(destacados), 2)
+        textos_destacados = " ".join(
+            " ".join(map(str, v)) for v in destacados)
+        self.assertIn("Local (Nemotron 320 ms)", textos_destacados)
+        self.assertIn("Local (Nemotron 560 ms)", textos_destacados)
+        destacados_320 = [
+            v for v in destacados if "Local (Nemotron 320 ms)" in str(v)]
+        self.assertEqual(int(destacados_320[0][1]), 2)
         self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
-        self.assertIn("Recomendação", dlg.benchmark_var.get())
+        self.assertIn(("Local (Nemotron 560 ms)", "4 threads"),
+                      _recommendation_rows(dlg))
 
     def test_offline_tres_modelos_falha_e_recomendacao_ptbr(self):
         dlg = self.abrir(category="offline")
         resultado = {
             "results": [
+                {"model_id": "qualcomm_parakeet_p", "threads": 4,
+                 "speed_x": 9.5, "rtf": 0.105},
                 {"model_id": "qualcomm_parakeet_p", "threads": 8,
                  "speed_x": 10.0, "rtf": 0.1},
+                {"model_id": "tagarela_int8", "threads": 2,
+                 "speed_x": 7.9, "rtf": 0.127},
                 {"model_id": "tagarela_int8", "threads": 8,
                  "speed_x": 8.0, "rtf": 0.125},
                 {"model_id": "parakeet_ptbr_30s_int8", "threads": 4,
@@ -1182,53 +1208,90 @@ class BenchmarkResultsTableTest(BasePainelTest):
             self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
             dlg.apply_button.invoke()
         valores = self._valores(dlg)
-        self.assertEqual(len(valores), 4)
+        self.assertEqual(len(valores), 6)
         textos = " ".join(" ".join(map(str, v)) for v in valores)
         self.assertIn("boom no encoder", textos)
-        self.assertIn("três modelos medidos", dlg.benchmark_var.get())
-        dlg.on_apply_recommendation.assert_called_once_with(
-            "local_parakeet_ptbr_30s", 4)
+        self.assertEqual(_recommendation_rows(dlg), [
+            ("Local (Parakeet PT-BR 30s)", "4 threads"),
+            ("Local (Qualcomm Parakeet) - CPU", "4 threads"),
+            ("TAGARELA PT-BR", "2 threads"),
+        ])
+        self.assertNotIn("três modelos medidos", dlg.benchmark_var.get())
+        # TODAS as linhas ideais destacadas: Qualcomm 4, TAGARELA 2,
+        # PT-BR 30s 4 (o modelo vencedor não é o único destacado).
+        destacados = [
+            dlg.benchmark_results.item(iid, "values")
+            for iid in dlg.benchmark_results.get_children()
+            if "recommended" in dlg.benchmark_results.item(iid, "tags")
+        ]
+        self.assertEqual(
+            sorted((str(v[0]), int(v[1])) for v in destacados),
+            [("Local (Parakeet PT-BR 30s)", 4),
+             ("Local (Qualcomm Parakeet) - CPU", 4),
+             ("TAGARELA PT-BR", 2)],
+        )
+        # Ideal POR MODELO (folga de 10%): Qualcomm 4 (9,5×~10×), TAGARELA 2
+        # (7,9×~8×), PT-BR 30s 4 — não só o vencedor.
+        chamadas = [c.args for c in dlg.on_apply_recommendation.call_args_list]
+        self.assertEqual(chamadas, [
+            ("local_parakeet_ptbr_30s", 4),
+            ("local_qualcomm_parakeet", 4),
+            ("local_tagarela", 2),
+        ])
 
-    def test_recomendacao_invalida_nao_habilita_aplicar(self):
+    def test_aplicar_ignora_vencedor_invalido_e_grava_por_modelo(self):
         dlg = self.abrir(category="streaming")
-        casos = []
+        # Mesmo com o vencedor inválido (threads sem linha, needs_install,
+        # servidor trocado), o Aplicar grava o ideal de cada modelo
+        # INSTALADO e medido: 320 ms -> 2, 560 ms -> 4.
+        variantes = []
         base = self._resultado_valido()
         sem_linha = self._resultado_valido()
         sem_linha["recommendation"] = {
             **base["recommendation"], "recommended_threads": 8}
-        casos.append((sem_linha, {"nemotron_320ms_int8",
-                                  "nemotron_560ms_int8"}))
+        variantes.append(sem_linha)
         precisa_instalar = self._resultado_valido()
         precisa_instalar["recommendation"] = {
             **base["recommendation"], "needs_install": True}
-        casos.append((precisa_instalar, {"nemotron_320ms_int8",
-                                         "nemotron_560ms_int8"}))
+        variantes.append(precisa_instalar)
         servidor_errado = self._resultado_valido()
         servidor_errado["recommendation"] = {
             **base["recommendation"],
             "recommended_server_name": "local_nemotron_320ms"}
-        casos.append((servidor_errado, {"nemotron_320ms_int8",
-                                        "nemotron_560ms_int8"}))
-        casos.append((self._resultado_valido(), {"nemotron_320ms_int8"}))
-        sem_modelo = self._resultado_valido()
-        sem_modelo["recommendation"] = {
-            "recommended_model_id": None, "recommended_threads": None,
-            "recommended_server_name": None, "needs_install": False,
-            "reason": "todas as medições falharam"}
-        casos.append((sem_modelo, {"nemotron_320ms_int8",
-                                   "nemotron_560ms_int8"}))
-        for resultado, instalados in casos:
-            with self.subTest(resultado=resultado["recommendation"],
-                              instalados=instalados):
+        variantes.append(servidor_errado)
+        esperado = [("local_nemotron_320ms", 2), ("local_nemotron_560ms", 4)]
+        for resultado in variantes:
+            with self.subTest(resultado=resultado["recommendation"]):
+                dlg.on_apply_recommendation.reset_mock()
+                instalados = {"nemotron_320ms_int8", "nemotron_560ms_int8"}
                 with patch.object(panel, "installed_model_ids",
                                   return_value=instalados):
                     dlg._render_benchmark_result(resultado, None)
-                self.assertEqual(
-                    str(dlg.apply_button.cget("state")), "disabled")
-                self.assertEqual(dlg.recommendation, {})
-                dlg._apply_recommendation()
+                    self.assertEqual(
+                        str(dlg.apply_button.cget("state")), "normal")
+                    dlg.apply_button.invoke()
+                chamadas = [c.args for c in
+                            dlg.on_apply_recommendation.call_args_list]
+                self.assertEqual(chamadas, esperado)
+        # Só o 320 instalado: só ele é aplicado, mesmo com o vencedor sendo
+        # o 560 (válido no benchmark, mas desinstalado agora).
+        dlg.on_apply_recommendation.reset_mock()
+        with patch.object(panel, "installed_model_ids",
+                          return_value={"nemotron_320ms_int8"}):
+            dlg._render_benchmark_result(self._resultado_valido(), None)
+            self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
+            dlg.apply_button.invoke()
+        chamadas = [c.args for c in dlg.on_apply_recommendation.call_args_list]
+        self.assertEqual(chamadas, [("local_nemotron_320ms", 2)])
+
+    def test_sem_modelo_instalado_medido_nao_habilita_aplicar(self):
+        dlg = self.abrir(category="streaming")
+        with patch.object(panel, "installed_model_ids", return_value=set()):
+            dlg._render_benchmark_result(self._resultado_valido(), None)
+        self.assertEqual(str(dlg.apply_button.cget("state")), "disabled")
+        dlg._apply_recommendation()
         dlg.on_apply_recommendation.assert_not_called()
-        # A recusa não apaga mais a tabela (histórico persiste).
+        # A recusa não apaga a tabela (histórico persiste).
         self.assertEqual(len(self._valores(dlg)), 3)
 
     def test_somente_falhas_nao_gera_recomendacao(self):
@@ -1355,7 +1418,7 @@ class CartaoN320Test(BasePainelTest):
         dlg = self.abrir(category="streaming")
         self.assertIn("nemotron_320ms_int8", dlg.cards)
         textos = _card_texts(dlg, "nemotron_320ms_int8")
-        self.assertTrue(any(t.startswith("Disco: ~682 MB") for t in textos))
+        self.assertTrue(any(t.startswith("Em disco: 682 MB, RAM: 800 MB") for t in textos))
         # Descrição exata do Android no lugar de Prós/Contras.
         self.assertTrue(any(
             t == "Atualizações mais frequentes. Mais pesado."
@@ -1608,28 +1671,35 @@ class DeleteDuranteDownloadTest(BasePainelTest):
 
 
 class FormatoTamanhoTest(BasePainelTest):
-    def test_card_qualcomm_em_gb(self):
+    def test_card_qualcomm_em_mb(self):
         dlg = self.abrir()
         textos = _card_texts(dlg, "qualcomm_parakeet_p")
-        linha = next(t for t in textos if t.startswith("Disco:"))
-        self.assertIn("~2,44 GB", linha)
+        linha = next(t for t in textos if t.startswith("Em disco:"))
+        self.assertEqual(linha, "Em disco: 2.444 MB, RAM: 2.600 MB")
         self.assertNotIn("runtime Sherpa", linha)
 
-    def test_card_sherpa_em_mb_com_runtime(self):
+    def test_card_tagarela_em_mb(self):
         dlg = self.abrir()
-        for model_id, esperado in (("tagarela_int8", "~671 MB"),
-                                   ):
-            linha = next(t for t in _card_texts(dlg, model_id)
-                         if t.startswith("Disco:"))
-            self.assertIn(esperado, linha)
-            self.assertIn("(+24 MB runtime Sherpa)", linha)
+        linha = next(t for t in _card_texts(dlg, "tagarela_int8")
+                     if t.startswith("Em disco:"))
+        self.assertEqual(linha, "Em disco: 671 MB, RAM: 1.850 MB")
+
+    def test_card_parakeet_v3_descricao_curta_sem_contras(self):
+        dlg = self.abrir()
+        textos = _card_texts(dlg, "parakeet_v3_int8")
+        self.assertTrue(any(
+            t == "Leve. Áudio inteiro, sem costura de janelas."
+            for t in textos))
+        self.assertFalse(any(t.startswith("Prós:") for t in textos))
+        self.assertFalse(any(t.startswith("Contras:") for t in textos))
+        linha = next(t for t in textos if t.startswith("Em disco:"))
+        self.assertEqual(linha, "Em disco: 671 MB, RAM: 1.850 MB")
 
     def test_card_parakeet_ptbr_30s_sem_runtime_sherpa(self):
         dlg = self.abrir()
         linha = next(t for t in _card_texts(dlg, "parakeet_ptbr_30s_int8")
-                     if t.startswith("Disco:"))
-        self.assertIn("~673 MB", linha)
-        self.assertNotIn("runtime Sherpa", linha)
+                     if t.startswith("Em disco:"))
+        self.assertEqual(linha, "Em disco: 673 MB, RAM: 850 MB")
         textos = _card_texts(dlg, "parakeet_ptbr_30s_int8")
         # Descrição exata do Android, no lugar de Prós/Contras.
         self.assertTrue(any(
@@ -1638,12 +1708,11 @@ class FormatoTamanhoTest(BasePainelTest):
         self.assertFalse(any(t.startswith("Prós:") for t in textos))
         self.assertFalse(any(t.startswith("Contras:") for t in textos))
 
-    def test_card_streaming_em_mb_com_runtime(self):
+    def test_card_streaming_em_mb(self):
         dlg = self.abrir(category="streaming")
         linha = next(t for t in _card_texts(dlg, "nemotron_560ms_int8")
-                     if t.startswith("Disco:"))
-        self.assertIn("~682 MB", linha)
-        self.assertIn("(+24 MB runtime Sherpa)", linha)
+                     if t.startswith("Em disco:"))
+        self.assertEqual(linha, "Em disco: 682 MB, RAM: 800 MB")
 
 
 class BenchmarkHistoricoTest(BasePainelTest):
@@ -1708,7 +1777,7 @@ class BenchmarkHistoricoTest(BasePainelTest):
         self.assertIn("boom no carregamento", textos)
         self.assertIn("Último benchmark executado em",
                       dlg.benchmark_var.get())
-        self.assertIn("Recomendação", dlg.benchmark_var.get())
+        self.assertTrue(_recommendation_rows(dlg))
         self.assertEqual(dlg.benchmark_status_var.get(),
                          "Decorrido 01:15 · concluído")
         self.assertEqual(str(dlg.apply_button.cget("state")), "normal")
@@ -1839,7 +1908,7 @@ class BenchmarkHistoricoTest(BasePainelTest):
                 # Concluído: a tabela volta preenchida com o resultado novo.
                 self.assertTrue(self._esperar(
                     lambda: len(self._valores(dlg)) == 3
-                    and "Recomendação: " in dlg.benchmark_var.get()))
+                    and _recommendation_rows(dlg)))
                 self.assertNotEqual(dlg.recommendation, {})
                 self.assertEqual(str(dlg.apply_button.cget("state")),
                                  "normal")

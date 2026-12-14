@@ -594,7 +594,7 @@ from log_formatting import (  # noqa: F401
 )
 
 
-APP_VERSION = "20261212_002"
+APP_VERSION = "20261214_001"
 
 
 def _diarias_selected_output_path(filename, file_type, default_extension: str) -> Path:
@@ -11906,11 +11906,27 @@ try {
                 if model_id:
                     save_model_threads(model_id, threads)
 
+            def apply_recommendations(aplicacoes):
+                # Thread ideal de CADA modelo instalado medido, gravada de
+                # uma vez (sem selecionar modelo nenhum).
+                per_model = dict(self.settings.get("local_asr_model_threads", {}))
+                changed = False
+                for server_name, threads in aplicacoes:
+                    model_id = local_asr_model_id_for_server(server_name)
+                    if model_id and per_model.get(model_id) != threads:
+                        per_model[model_id] = threads
+                        changed = True
+                if changed:
+                    self.settings = save_settings({
+                        **self.settings, "local_asr_model_threads": per_model,
+                    })
+
             dialogo_modelos = open_local_asr_dialog(
                 win,
                 category=category,
                 on_models_changed=models_changed,
                 on_apply_recommendation=apply_recommendation,
+                on_apply_recommendations=apply_recommendations,
                 get_threads=lambda model_id: local_asr_threads_for(
                     self.settings, model_id, category),
                 on_threads_changed=save_model_threads,

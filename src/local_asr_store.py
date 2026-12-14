@@ -59,6 +59,7 @@ LOCAL_ASR_CATALOG = {
         "engine": "sherpa_offline",
         "display_name": "Parakeet v3",
         "selector_label": "Local (Parakeet v3)",
+        "description": "Leve. Áudio inteiro, sem costura de janelas.",
         "requires_runtime": RUNTIME_KEY,
         "total_bytes": 670576784,
         "ram_gb": 1.85,

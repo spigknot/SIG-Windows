@@ -59,6 +59,8 @@ inteiro. Manutenção: `python scripts/check_module_map.py` (verifica) e
 - Handoff: `prompt_update.txt` e apenas um ponteiro; ele nao duplica o runbook.
 - Localizacao: usar `## Rotas por tarefa` do `MODULE-MAP.md` (bloco curado
   abaixo) antes de varrer `src/`.
+- Skill do projeto: carregar `sig-windows` antes de agir em `build_dev.py`,
+  release de atualização, repo ou DeepSeek/servidor.
 
 ## Gates canonicos
 

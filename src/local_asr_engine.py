@@ -1927,6 +1927,75 @@ def _hardware_info():
     }
 
 
+def _best_threads_for_model(results, model_id, *, limite_pct=99.0, limite_p95=None):
+    """Thread ideal de UM modelo: offline = menos threads dentro de 10% do
+    melhor speed_x; streaming = menos threads que cumprem o prazo (p95)."""
+    candidatos = [r for r in (results or []) if r.get("model_id") == model_id]
+    if not candidatos:
+        return None
+    if limite_p95 is not None:
+        validos = [
+            r for r in candidatos
+            if float(r.get("pct_on_time") or 0.0) >= limite_pct
+            and float(r.get("chunk_p95_ms") or 0.0) <= limite_p95
+        ]
+    else:
+        validos = candidatos
+    if not validos:
+        return None
+    if limite_p95 is not None:
+        return min(int(r.get("threads") or 1) for r in validos)
+    melhor_speed = max(float(r.get("speed_x") or 0.0) for r in validos)
+    folga = [r for r in validos
+             if float(r.get("speed_x") or 0.0) >= melhor_speed / 1.10]
+    escolhido = min(folga or validos, key=lambda r: int(r.get("threads") or 1))
+    return int(escolhido.get("threads") or 1)
+
+
+# Limite de p95 (ms) por modelo streaming, o mesmo do recomendador.
+_STREAMING_P95_LIMITS = {
+    "nemotron_560ms_int8": 450.0,
+    "nemotron_320ms_int8": 320.0,
+    "nemotron_1120ms_int8": 1120.0,
+}
+
+
+def ideal_threads_by_model(category, results):
+    """Thread ideal por modelo medido da categoria: {model_id: threads}.
+
+    Mesma regra de ``recommend_from_benchmark_results``, aplicada modelo a
+    modelo (o botão Aplicar grava o ideal de cada instalado). No streaming,
+    modelo sem ponto que cumpra o prazo cai para o melhor ponto medido
+    (maior % no prazo, depois maior velocidade).
+    """
+    validos = [
+        r for r in (results or [])
+        if r.get("model_id") and r.get("threads") and not r.get("error")
+    ]
+    ideais: dict[str, int] = {}
+    for model_id in sorted({r.get("model_id") for r in validos}):
+        entry = LOCAL_ASR_CATALOG.get(model_id) or {}
+        if entry.get("category") != category:
+            continue
+        if category == "streaming":
+            limite = _STREAMING_P95_LIMITS.get(model_id)
+            melhor = _best_threads_for_model(
+                validos, model_id, limite_pct=99.0, limite_p95=limite)
+            if melhor is None:
+                cand = [r for r in validos if r.get("model_id") == model_id]
+                ponto = max(
+                    cand,
+                    key=lambda r: (float(r.get("pct_on_time") or 0.0),
+                                   float(r.get("speed_x") or 0.0)),
+                )
+                melhor = max(1, int(ponto.get("threads") or 1))
+        else:
+            melhor = _best_threads_for_model(validos, model_id)
+        if melhor:
+            ideais[model_id] = int(melhor)
+    return ideais
+
+
 def recommend_from_benchmark_results(category, hardware, results, failures=None):
     """Regra objetiva de recomendação (testável sem hardware real).
 
@@ -1970,26 +2039,8 @@ def recommend_from_benchmark_results(category, hardware, results, failures=None)
         return melhor.get("model_id"), int(melhor.get("threads") or 1)
 
     def _melhor_threads(model_id, *, limite_pct=99.0, limite_p95=None):
-        candidatos = [r for r in results if r.get("model_id") == model_id]
-        if not candidatos:
-            return None
-        if limite_p95 is not None:
-            validos = [
-                r for r in candidatos
-                if float(r.get("pct_on_time") or 0.0) >= limite_pct
-                and float(r.get("chunk_p95_ms") or 0.0) <= limite_p95
-            ]
-        else:
-            validos = candidatos
-        if not validos:
-            return None
-        if limite_p95 is not None:
-            return min(int(r.get("threads") or 1) for r in validos)
-        melhor_speed = max(float(r.get("speed_x") or 0.0) for r in validos)
-        folga = [r for r in validos
-                 if float(r.get("speed_x") or 0.0) >= melhor_speed / 1.10]
-        escolhido = min(folga or validos, key=lambda r: int(r.get("threads") or 1))
-        return int(escolhido.get("threads") or 1)
+        return _best_threads_for_model(
+            results, model_id, limite_pct=limite_pct, limite_p95=limite_p95)
 
     def _melhor_speed(model_id):
         # Todos os pontos medidos contam, inclusive acima dos núcleos

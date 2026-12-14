@@ -545,7 +545,12 @@ class ModalTest(BaseTkTest):
                 self.assertEqual(
                     str(dialogo.apply_button.cget("state")), "normal")
                 dialogo.apply_button.invoke()
-            aplicar.assert_called_once_with("local_parakeet_ptbr_30s", 4)
+            # Ideal de CADA modelo instalado medido, não só o do vencedor.
+            self.assertEqual(
+                [c.args for c in aplicar.call_args_list],
+                [("local_parakeet_ptbr_30s", 4),
+                 ("local_qualcomm_parakeet", 8),
+                 ("local_tagarela", 8)])
         finally:
             dialogo.destroy()
 
