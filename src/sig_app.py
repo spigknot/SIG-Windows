@@ -2567,12 +2567,12 @@ class SigApp:
         )
 
     def _render_sync_file_line(self, path: str, display: str, tag: str | None) -> None:
-        """Atualiza a linha viva de um arquivo do download (padrão do VAD).
+        """Atualiza a linha viva de um arquivo do download no lugar.
 
-        Cada arquivo tem uma TAG única: a atualização remove TODO o texto
-        anterior da tag (tag.first/tag.last) e insere a linha nova no fim —
-        sem depender da gravidade de marcas, que não segura a linha no
-        início. Ao concluir, recebe a tag verde.
+        Cada arquivo tem uma TAG única: a primeira ocorrência entra no fim do
+        log e as atualizações seguintes reescrevem a linha NO LUGAR via
+        `_replace_live_line`, mantendo a posição fixa enquanto a porcentagem
+        sobe. Ao concluir, recebe a tag verde no mesmo lugar.
         """
         box = getattr(self, "activity_log", None)
         if box is None or not box.winfo_exists():
@@ -2590,11 +2590,9 @@ class SigApp:
         else:
             line = f"{horario}  Baixando {path} - {display}\n"
         follow = self._activity_log_follow_tail(box)
-        try:
-            box.delete(f"{line_tag}.first", f"{line_tag}.last")
-        except tk.TclError:
-            pass
-        box.insert("end", line, (line_tag, tag or ()))
+        if not self._replace_live_line(box, line_tag, line, tag):
+            tags = (line_tag, tag) if tag else (line_tag,)
+            box.insert("end", line, tags)
         if display == "100%" and tag:
             self._sync_file_marks.pop(path, None)
         self._scroll_activity_log_tail(box, follow)

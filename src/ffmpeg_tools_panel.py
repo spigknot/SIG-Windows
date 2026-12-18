@@ -1390,7 +1390,14 @@ class ToolResultCard:
         self.result_stats_var = StringVar(master=self.root, value="")
 
         self.result_pin = ttk.Frame(sidebar)
-        self.result_pin.pack(side=BOTTOM, fill=X)
+        slaves = sidebar.pack_slaves()
+        if slaves:
+            # Reserva espaço logo acima do rodapé de saída (slave 0), antes dos
+            # controles do topo — evita que o quadro verde seja cortado em abas
+            # com muitos controles na lateral (ex.: Juntar com Avançado aberto).
+            self.result_pin.pack(side=BOTTOM, fill=X, after=slaves[0])
+        else:
+            self.result_pin.pack(side=BOTTOM, fill=X)
         self.result_card = self.tk.Frame(
             self.result_pin,
             background="#eef6f1",
@@ -6058,10 +6065,16 @@ class FfmpegToolsPanel:
             elapsed = max(.001, time.monotonic() - self.task_started_at)
             encoder = self.acceleration.encoder if (self.acceleration and tool_uses_video_encoder) else "não aplicável"
             custom_summary = getattr(self, "_worker_custom_summary", None)
-            summary = custom_summary or f"Tempo de processamento: {elapsed:.1f}s\nEncoder: {encoder}"
-            self.task_tracker.success(summary) if self.task_tracker else None
             if worker != self._convert_worker:
-                self._publish_tool_result_card(elapsed, encoder, bool(tool_uses_video_encoder))
+                payload = self._build_tool_completion_stats(
+                    elapsed, encoder, bool(tool_uses_video_encoder),
+                )
+                summary = custom_summary or payload["log_stats"]
+                self.task_tracker.success(summary) if self.task_tracker else None
+                self._apply_tool_result_card(payload)
+            else:
+                summary = custom_summary or f"Tempo de processamento: {elapsed:.1f}s\nEncoder: {encoder}"
+                self.task_tracker.success(summary) if self.task_tracker else None
         except Cancelled:
             if getattr(self, "recovery_job", None): self.recovery_job.finish("cancelled")
             self._set_status("Operação cancelada.")
@@ -6227,6 +6240,271 @@ class FfmpegToolsPanel:
             return None
         return None
 
+    @staticmethod
+    def _format_output_media_summary(profile: MediaProfile | None) -> str:
+        if profile is None:
+            return ""
+        parts: list[str] = []
+        if profile.has_video:
+            if profile.width > 0 and profile.height > 0:
+                parts.append(f"{profile.width} × {profile.height}")
+            if profile.fps:
+                parts.append(f"{profile.fps} FPS")
+            if profile.video_bitrate:
+                parts.append(profile.video_bitrate)
+            if profile.video_codec:
+                parts.append(profile.video_codec.upper())
+            if profile.has_audio:
+                audio_bits = [f"áudio {(profile.audio_codec or 'desconhecido').upper()}"]
+                if profile.audio_bitrate:
+                    audio_bits.append(profile.audio_bitrate)
+                elif profile.audio_rate > 0:
+                    audio_bits.append(f"{profile.audio_rate} Hz")
+                parts.append(" ".join(audio_bits))
+            else:
+                parts.append("sem áudio")
+        elif profile.has_audio:
+            if profile.audio_codec:
+                parts.append(profile.audio_codec.upper())
+            if profile.audio_rate > 0:
+                parts.append(f"{profile.audio_rate} Hz")
+            if profile.audio_channels > 0:
+                parts.append(f"{profile.audio_channels}ch")
+            if profile.audio_bitrate:
+                parts.append(profile.audio_bitrate)
+        return " · ".join(parts)
+
+    @staticmethod
+    def _format_size_change_lines(
+        in_size: int | None,
+        out_size: int | None,
+        *,
+        multiple_inputs: bool = False,
+    ) -> list[str]:
+        lines: list[str] = []
+        orig_label = "Tamanho original (total)" if multiple_inputs else "Tamanho original"
+        if in_size is not None and in_size > 0:
+            lines.append(f"{orig_label}: {_format_bytes_compact(in_size)}")
+        if out_size is not None:
+            lines.append(f"Tamanho final: {_format_bytes_compact(out_size)}")
+        if in_size is not None and in_size > 0 and out_size is not None:
+            diff = in_size - out_size
+            pct = abs(diff * 100.0 / in_size)
+            if diff >= 0:
+                lines.append(f"Redução: {_format_bytes_compact(diff)} (-{pct:.1f}%)")
+            else:
+                lines.append(f"Aumento: {_format_bytes_compact(abs(diff))} (+{pct:.1f}%)")
+        return lines
+
+    def _probe_output_profile_silent(self, path: Path | None) -> MediaProfile | None:
+        if path is None or not path.is_file():
+            return None
+        try:
+            return self._probe_media(path, record_command=False)
+        except Exception:
+            return None
+
+    def _sum_input_sizes(self, paths: list[Path | None]) -> int | None:
+        sizes = [s for p in paths if (s := self._safe_file_size(p)) is not None]
+        return sum(sizes) if sizes else None
+
+    def _format_tool_statistics(
+        self,
+        tool_key: str,
+        outputs: list[Path],
+        elapsed: float,
+        encoder: str,
+        uses_video_encoder: bool,
+        *,
+        output_profile: MediaProfile | None = None,
+    ) -> dict[str, object]:
+        opts = getattr(self, "worker_options", None) or {}
+        primary = outputs[-1] if outputs else None
+        open_label = (
+            "Abrir áudio"
+            if (primary is not None and primary.suffix.lower() in _AUDIO_OUTPUT_EXTENSIONS)
+            else "Abrir vídeo"
+        )
+        card_lines: list[str] = []
+        log_lines: list[str] = []
+
+        if tool_key == "extract" and len(outputs) > 1:
+            extract_inputs = list(getattr(self, "extract_inputs", []) or [])
+            total_inputs = max(len(outputs), len(extract_inputs))
+            in_total = self._sum_input_sizes(extract_inputs)
+            out_total = sum(s for p in outputs if (s := self._safe_file_size(p)) is not None)
+            ext = str(opts.get("extract_extension") or "").upper()
+            rate = str(opts.get("extract_rate") or "")
+            channels = str(opts.get("extract_channels") or "")
+            detail = f" ({rate} Hz, {channels}ch)" if (rate and channels) else ""
+
+            card_lines.append(f"Arquivos: {len(outputs)} de {total_inputs} extraído(s)")
+            card_lines.append(f"Tempo: {elapsed:.1f}s")
+            if out_total > 0:
+                card_lines.append(f"Tamanho total: {_format_bytes_compact(out_total)}")
+            if ext:
+                card_lines.append(f"Formato: {ext}")
+
+            log_lines.append(f"Arquivos: {len(outputs)} de {total_inputs} extraído(s)")
+            log_lines.append(f"Tempo de processamento: {elapsed:.1f}s")
+            log_lines.extend(
+                self._format_size_change_lines(
+                    in_total, out_total if out_total > 0 else None, multiple_inputs=True,
+                )
+            )
+            if ext:
+                log_lines.append(f"Formato: {ext}{detail}")
+            return {
+                "tool_key": tool_key,
+                "is_batch": True,
+                "title": "Concluído — lote",
+                "card_stats": "\n".join(card_lines),
+                "log_stats": "\n".join(log_lines),
+                "primary": primary,
+                "open_label": open_label,
+            }
+
+        card_lines.append(f"Tempo: {elapsed:.1f}s")
+        log_lines.append(f"Tempo de processamento: {elapsed:.1f}s")
+        out_size = self._safe_file_size(primary)
+        if output_profile is not None and output_profile.duration > 0:
+            efficiency = output_profile.duration / max(0.001, elapsed)
+            log_lines.append(f"Mídia processada: {self._clock(output_profile.duration)}")
+            log_lines.append(f"Eficiência: {efficiency:.2f}x")
+
+        in_size: int | None = None
+        multiple_inputs = False
+        extra_log_lines: list[str] = []
+
+        if tool_key == "cut":
+            try:
+                s_val = self._seconds(str(opts.get("cut_start") or ""), "Início", True)
+                e_val = self._seconds(str(opts.get("cut_end") or ""), "Fim", True)
+                if s_val is not None and e_val is not None and e_val > s_val:
+                    trecho = f"Trecho: {self._clock(e_val - s_val)}"
+                    card_lines.append(trecho)
+                    extra_log_lines.append(trecho)
+            except Exception:
+                pass
+            in_size = self._safe_file_size(getattr(self, "cut_input", None))
+            if in_size is not None and out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            cut_mode = str(opts.get("cut_mode") or "").strip()
+            if cut_mode:
+                card_lines.append(f"Modo: {cut_mode}")
+                extra_log_lines.append(f"Modo: {cut_mode}")
+            if uses_video_encoder and encoder and encoder != "não aplicável":
+                card_lines.append(f"Encoder: {encoder}")
+                extra_log_lines.append(f"Encoder: {encoder}")
+
+        elif tool_key == "extract":
+            ext = str(opts.get("extract_extension") or "").upper()
+            rate = str(opts.get("extract_rate") or "")
+            channels = str(opts.get("extract_channels") or "")
+            if ext:
+                detail = f" ({rate} Hz, {channels}ch)" if (rate and channels) else ""
+                card_lines.append(f"Formato: {ext}{detail}")
+                extra_log_lines.append(f"Formato: {ext}{detail}")
+            src = self.extract_inputs[0] if len(getattr(self, "extract_inputs", []) or []) == 1 else None
+            in_size = self._safe_file_size(src)
+            if in_size is not None and out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            open_label = "Abrir áudio"
+
+        elif tool_key == "rotate":
+            in_size = self._safe_file_size(getattr(self, "rotate_input", None))
+            if in_size is not None and out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            if opts.get("rotate_metadata") and not opts.get("rotate_crop"):
+                card_lines.append("Modo: Somente metadados")
+                extra_log_lines.append("Modo: Somente metadados")
+            elif uses_video_encoder and encoder and encoder != "não aplicável":
+                card_lines.append(f"Encoder: {encoder}")
+                extra_log_lines.append(f"Encoder: {encoder}")
+            open_label = "Abrir vídeo"
+
+        elif tool_key == "join":
+            join_inputs = list(getattr(self, "join_inputs", []) or [])
+            clip_count = len(join_inputs)
+            multiple_inputs = clip_count > 1
+            in_size = self._sum_input_sizes(join_inputs)
+            if clip_count:
+                clip_line = f"Clipes: {clip_count} unido(s)"
+                card_lines.insert(0, clip_line)
+                log_lines.insert(0, clip_line)
+            if in_size is not None and out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            if opts.get("join_smart"):
+                mode_line = "Modo: SmartJoin"
+            elif opts.get("join_reencode"):
+                mode_line = "Modo: Reencode Completo"
+            else:
+                mode_line = "Modo: Cópia direta"
+            card_lines.append(mode_line)
+            extra_log_lines.append(mode_line)
+            if uses_video_encoder and encoder and encoder != "não aplicável":
+                card_lines.append(f"Encoder: {encoder}")
+                extra_log_lines.append(f"Encoder: {encoder}")
+
+        elif tool_key == "insert_audio":
+            main_in = getattr(self, "insert_main_input", None)
+            sec_in = getattr(self, "insert_secondary_input", None)
+            in_size = self._sum_input_sizes([main_in, sec_in])
+            multiple_inputs = bool(main_in and sec_in)
+            main_size = self._safe_file_size(main_in)
+            if main_size is not None and out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(main_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            if opts.get("insert_smart"):
+                mode_line = "Modo: Smart Insert"
+            elif opts.get("insert_reencode"):
+                mode_line = "Modo: Reencode Completo"
+            else:
+                mode_line = "Modo: Cópia direta"
+            card_lines.append(mode_line)
+            extra_log_lines.append(mode_line)
+            open_label = "Abrir áudio"
+
+        elif tool_key == "clean":
+            clean_mode = str(opts.get("clean_mode") or "equilibrado").capitalize()
+            card_lines.append(f"Filtro: {clean_mode}")
+            extra_log_lines.append(f"Filtro: {clean_mode}")
+            in_size = self._safe_file_size(getattr(self, "clean_input", None))
+            if in_size is not None and out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
+            elif out_size is not None:
+                card_lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
+            open_label = "Abrir áudio"
+
+        log_lines.extend(
+            self._format_size_change_lines(in_size, out_size, multiple_inputs=multiple_inputs)
+        )
+        media_summary = self._format_output_media_summary(output_profile)
+        if media_summary:
+            log_lines.append(f"Saída real: {media_summary}")
+        log_lines.extend(extra_log_lines)
+        if not any(ln.startswith("Encoder:") for ln in log_lines) and encoder:
+            log_lines.append(f"Encoder: {encoder}")
+
+        return {
+            "tool_key": tool_key,
+            "is_batch": False,
+            "title": None,
+            "card_stats": "\n".join(card_lines),
+            "log_stats": "\n".join(log_lines),
+            "primary": primary,
+            "open_label": open_label,
+        }
+
     def _format_tool_result_card(
         self,
         tool_key: str,
@@ -6235,129 +6513,46 @@ class FfmpegToolsPanel:
         encoder: str,
         uses_video_encoder: bool,
     ) -> tuple[bool, str | None, str, Path | None, str]:
-        opts = getattr(self, "worker_options", None) or {}
-        primary = outputs[-1] if outputs else None
-        open_label = (
-            "Abrir áudio"
-            if (primary is not None and primary.suffix.lower() in _AUDIO_OUTPUT_EXTENSIONS)
-            else "Abrir vídeo"
+        payload = self._format_tool_statistics(
+            tool_key, outputs, elapsed, encoder, uses_video_encoder,
         )
-        lines: list[str] = []
+        return (
+            bool(payload["is_batch"]),
+            payload["title"],  # type: ignore[return-value]
+            str(payload["card_stats"]),
+            payload["primary"],  # type: ignore[return-value]
+            str(payload["open_label"]),
+        )
 
-        if tool_key == "extract" and len(outputs) > 1:
-            total_inputs = max(len(outputs), len(getattr(self, "extract_inputs", []) or []))
-            lines.append(f"Arquivos: {len(outputs)} de {total_inputs} extraído(s)")
-            lines.append(f"Tempo: {elapsed:.1f}s")
-            total_size = sum(s for p in outputs if (s := self._safe_file_size(p)) is not None)
-            if total_size > 0:
-                lines.append(f"Tamanho total: {_format_bytes_compact(total_size)}")
-            ext = str(opts.get("extract_extension") or "").upper()
-            if ext:
-                lines.append(f"Formato: {ext}")
-            return True, "Concluído — lote", "\n".join(lines), primary, open_label
-
-        lines.append(f"Tempo: {elapsed:.1f}s")
-        out_size = self._safe_file_size(primary)
-
-        if tool_key == "cut":
-            try:
-                s_val = self._seconds(str(opts.get("cut_start") or ""), "Início", True)
-                e_val = self._seconds(str(opts.get("cut_end") or ""), "Fim", True)
-                if s_val is not None and e_val is not None and e_val > s_val:
-                    lines.append(f"Trecho: {self._clock(e_val - s_val)}")
-            except Exception:
-                pass
-            in_size = self._safe_file_size(getattr(self, "cut_input", None))
-            if in_size is not None and out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
-            elif out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
-            cut_mode = str(opts.get("cut_mode") or "").strip()
-            if cut_mode:
-                lines.append(f"Modo: {cut_mode}")
-            if uses_video_encoder and encoder and encoder != "não aplicável":
-                lines.append(f"Encoder: {encoder}")
-
-        elif tool_key == "extract":
-            ext = str(opts.get("extract_extension") or "").upper()
-            rate = str(opts.get("extract_rate") or "")
-            channels = str(opts.get("extract_channels") or "")
-            if ext:
-                detail = f" ({rate} Hz, {channels}ch)" if (rate and channels) else ""
-                lines.append(f"Formato: {ext}{detail}")
-            src = self.extract_inputs[0] if len(getattr(self, "extract_inputs", []) or []) == 1 else None
-            in_size = self._safe_file_size(src)
-            if in_size is not None and out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
-            elif out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
-            open_label = "Abrir áudio"
-
-        elif tool_key == "rotate":
-            in_size = self._safe_file_size(getattr(self, "rotate_input", None))
-            if in_size is not None and out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
-            elif out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
-            if opts.get("rotate_metadata") and not opts.get("rotate_crop"):
-                lines.append("Modo: Somente metadados")
-            elif uses_video_encoder and encoder and encoder != "não aplicável":
-                lines.append(f"Encoder: {encoder}")
-            open_label = "Abrir vídeo"
-
-        elif tool_key == "join":
-            clip_count = len(getattr(self, "join_inputs", []) or [])
-            if clip_count:
-                lines.insert(0, f"Clipes: {clip_count} unido(s)")
-            if out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
-            if opts.get("join_smart"):
-                lines.append("Modo: SmartJoin")
-            elif opts.get("join_reencode"):
-                lines.append("Modo: Reencode Completo")
-            else:
-                lines.append("Modo: Cópia direta")
-            if uses_video_encoder and encoder and encoder != "não aplicável":
-                lines.append(f"Encoder: {encoder}")
-
-        elif tool_key == "insert_audio":
-            in_size = self._safe_file_size(getattr(self, "insert_main_input", None))
-            if in_size is not None and out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
-            elif out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
-            if opts.get("insert_smart"):
-                lines.append("Modo: Smart Insert")
-            elif opts.get("insert_reencode"):
-                lines.append("Modo: Reencode Completo")
-            else:
-                lines.append("Modo: Cópia direta")
-            open_label = "Abrir áudio"
-
-        elif tool_key == "clean":
-            clean_mode = str(opts.get("clean_mode") or "equilibrado").capitalize()
-            lines.append(f"Filtro: {clean_mode}")
-            in_size = self._safe_file_size(getattr(self, "clean_input", None))
-            if in_size is not None and out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(in_size)} → {_format_bytes_compact(out_size)}")
-            elif out_size is not None:
-                lines.append(f"Tamanho: {_format_bytes_compact(out_size)}")
-            open_label = "Abrir áudio"
-
-        return False, None, "\n".join(lines), primary, open_label
-
-    def _publish_tool_result_card(self, elapsed: float, encoder: str, uses_video_encoder: bool) -> None:
+    def _build_tool_completion_stats(
+        self, elapsed: float, encoder: str, uses_video_encoder: bool,
+    ) -> dict[str, object]:
         tool_name = getattr(self, "_worker_tool_name", "")
         tool_key = self.PREVIEW_TOOL_KEYS.get(tool_name, "")
-        card = (getattr(self, "tool_result_cards", None) or {}).get(tool_key)
-        if card is None:
-            return
         candidates = list(dict.fromkeys(getattr(self, "_worker_candidate_outputs", []) or []))
         existing = [p for p in candidates if p.is_file()]
         outputs = existing or (candidates[-1:] if candidates else [])
-        is_batch, title, stats_text, primary, open_label = self._format_tool_result_card(
-            tool_key, outputs, elapsed, encoder, uses_video_encoder,
+        primary = outputs[-1] if outputs else None
+        output_profile = (
+            None
+            if (tool_key == "extract" and len(outputs) > 1)
+            else self._probe_output_profile_silent(primary)
         )
+        return self._format_tool_statistics(
+            tool_key, outputs, elapsed, encoder, uses_video_encoder,
+            output_profile=output_profile,
+        )
+
+    def _apply_tool_result_card(self, payload: dict[str, object]) -> None:
+        tool_key = str(payload.get("tool_key") or "")
+        card = (getattr(self, "tool_result_cards", None) or {}).get(tool_key)
+        if card is None:
+            return
+        is_batch = bool(payload["is_batch"])
+        title = payload["title"]
+        stats_text = str(payload["card_stats"])
+        primary = payload["primary"]
+        open_label = str(payload["open_label"])
         def apply():
             if is_batch:
                 card.show_batch(stats_text, primary, title=title or "Concluído — lote")
@@ -6367,6 +6562,10 @@ class FfmpegToolsPanel:
             self.root.after(0, apply)
         except Exception:
             pass
+
+    def _publish_tool_result_card(self, elapsed: float, encoder: str, uses_video_encoder: bool) -> None:
+        payload = self._build_tool_completion_stats(elapsed, encoder, uses_video_encoder)
+        self._apply_tool_result_card(payload)
 
     def _publish_completed_output(self, staged: Path, output: Path) -> None:
         with self._publication_lock:
@@ -8159,9 +8358,10 @@ class FfmpegToolsPanel:
                         pass
         return (stderr or "") + (stdout or "")
 
-    def _probe_media(self, source: Path, *, cancel_check=None) -> MediaProfile:
+    def _probe_media(self, source: Path, *, cancel_check=None, record_command: bool = True) -> MediaProfile:
         command = [str(self._ffmpeg()), "-hide_banner", "-i", str(source)]
-        self._record_ffmpeg_command(command, probe=True)
+        if record_command:
+            self._record_ffmpeg_command(command, probe=True)
         if cancel_check is None:
             try:
                 result = subprocess.run(

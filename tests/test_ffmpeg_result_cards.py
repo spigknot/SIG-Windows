@@ -186,6 +186,110 @@ class FfmpegResultCardsUiTests(unittest.TestCase):
             self.assertEqual(open_label, "Abrir áudio")
             self.assertIn("Filtro: Forte", stats)
 
+    def test_detailed_log_stats_and_join_visibility_in_tight_sidebar(self):
+        from ffmpeg_tools_panel import MediaProfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src_a = tmp_dir / "a.mp4"
+            src_b = tmp_dir / "b.mp4"
+            out_mp4 = tmp_dir / "videos_juntos.mp4"
+            src_a.write_bytes(b"a" * 8192)
+            src_b.write_bytes(b"b" * 4096)
+            out_mp4.write_bytes(b"c" * 10240)
+
+            profile = MediaProfile(
+                duration=42.0, has_audio=True, width=1920, height=1080,
+                fps="30", video_bitrate="4200 kb/s", audio_bitrate="128 kb/s",
+                audio_rate=48000, audio_channels=2, audio_layout="stereo",
+                has_video=True, video_codec="h264", audio_codec="aac",
+            )
+
+            # Juntar: estatísticas detalhadas para o log + quadro compacto na lateral
+            self.panel.join_inputs = [src_a, src_b]
+            self.panel.worker_options = {"join_smart": True, "join_reencode": False}
+            payload = self.panel._format_tool_statistics(
+                "join", [out_mp4], 4.2, "h264_nvenc", True, output_profile=profile,
+            )
+            log_stats = str(payload["log_stats"])
+            card_stats = str(payload["card_stats"])
+            self.assertIn("Clipes: 2 unido(s)", log_stats)
+            self.assertIn("Tempo de processamento: 4.2s", log_stats)
+            self.assertIn("Mídia processada:", log_stats)
+            self.assertIn("Eficiência: 10.00x", log_stats)
+            self.assertIn("Tamanho original (total): 12 KB", log_stats)
+            self.assertIn("Tamanho final: 10 KB", log_stats)
+            self.assertIn("Redução: 2 KB (-16.7%)", log_stats)
+            self.assertIn("Saída real: 1920 × 1080", log_stats)
+            self.assertIn("Modo: SmartJoin", log_stats)
+            self.assertIn("Encoder: h264_nvenc", log_stats)
+            self.assertIn("Tamanho: 12 KB → 10 KB", card_stats)
+
+            # Todas as 6 ferramentas (incluindo Juntar com Avançado aberto) mantêm
+            # o quadro verde visível mesmo com janela mais baixa.
+            self.root.geometry("960x540+20+20")
+            self.panel._select_ffmpeg_tool("Juntar áudios/vídeos")
+            self.panel.join_advanced_var.set(True)
+            self.panel._update_join_controls()
+            self.panel._apply_tool_result_card(payload)
+            self.pump()
+            card = self.panel.tool_result_cards["join"]
+            self.assertTrue(card.result_card.winfo_ismapped())
+            self.assertGreater(card.result_card.winfo_height(), 40)
+
+    def test_worker_wrapper_publishes_detailed_stats_to_log_and_card_for_all_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            src = tmp_dir / "in.mp4"
+            src.write_bytes(b"x" * 4096)
+            out = tmp_dir / "out.mp4"
+            out.write_bytes(b"y" * 2048)
+
+            self.panel.cut_input = src
+            self.panel.extract_inputs = [src]
+            self.panel.rotate_input = src
+            self.panel.join_inputs = [src, src]
+            self.panel.insert_main_input = src
+            self.panel.clean_input = src
+            self.panel.worker_options = {
+                "cut_start": "0", "cut_end": "10", "cut_mode": "SmartCut",
+                "extract_extension": "wav", "extract_rate": "16000", "extract_channels": "1",
+                "rotate_metadata": True, "rotate_crop": None,
+                "join_smart": False, "join_reencode": True,
+                "insert_smart": True, "insert_reencode": False,
+                "clean_mode": "equilibrado",
+            }
+
+            expected_markers = {
+                "Cortar": ("cut", "Modo: SmartCut"),
+                "Extrair áudio": ("extract", "Formato: WAV"),
+                "Girar vídeo": ("rotate", "Modo: Somente metadados"),
+                "Juntar áudios/vídeos": ("join", "Clipes: 2 unido(s)"),
+                "Inserir áudio": ("insert_audio", "Modo: Smart Insert"),
+                "Limpar áudio": ("clean", "Filtro: Equilibrado"),
+            }
+            for tool_name, (tool_key, marker) in expected_markers.items():
+                recorded: list[str] = []
+                self.panel._worker_tool_name = tool_name
+                self.panel._worker_candidate_outputs = [out]
+                self.panel._worker_custom_summary = None
+                self.panel.task_started_at = 0.0
+                self.panel.worker_acceleration = VideoAcceleration("cpu", "CPU", "libx264")
+                self.panel.worker_tool_uses_video_encoder = tool_key in ("cut", "join")
+                self.panel.task_tracker = SimpleNamespace(success=lambda s, r=recorded: r.append(s), fail=lambda _e: None)
+                with (
+                    patch.object(self.panel, "_probe_output_profile_silent", return_value=None),
+                    patch.object(self.panel, "_log_saved_output"),
+                    patch.object(self.panel, "_set_status"),
+                ):
+                    self.panel._worker_wrapper(lambda: None)
+                self.pump()
+                self.assertEqual(len(recorded), 1, tool_name)
+                self.assertIn(marker, recorded[0], tool_name)
+                self.assertIn("Tamanho final:", recorded[0], tool_name)
+                card = self.panel.tool_result_cards[tool_key]
+                self.assertIn(marker, card.last_stats_text, tool_name)
+
 
 if __name__ == "__main__":
     unittest.main()

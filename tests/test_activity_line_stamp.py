@@ -252,6 +252,45 @@ class EscopoPorExecucaoTest(unittest.TestCase):
             self.caixa.linhas.get("phase:r702:transcribe"),
         )
 
+    def test_download_atualizacao_mantem_ordem_fixa_das_linhas_no_tk_text(self):
+        """Durante o download paralelo, cada arquivo fica FIXO na sua linha."""
+        import tkinter as tk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        try:
+            box = tk.Text(root, height=10, width=80, state="disabled")
+            box.pack()
+            self.app.activity_log = box
+            self.app._sync_file_marks = {}
+            with mock.patch("time.strftime", self._relogio("08:00:01", "08:00:02", "08:00:03", "08:00:10")):
+                self.app._render_sync_file_line("sig.exe", "5%", None)
+                self.app._render_sync_file_line("_internal/a.pyd", "10%", None)
+                self.app._render_sync_file_line("_internal/b.dll", "15%", None)
+                # Atualizações fora de ordem não podem embaralhar as linhas.
+                self.app._render_sync_file_line("sig.exe", "48%", None)
+                self.app._render_sync_file_line("_internal/b.dll", "100%", "vad_total")
+                self.app._render_sync_file_line("_internal/a.pyd", "72%", None)
+                self.app._render_sync_file_line("sig.exe", "100%", "vad_total")
+                self.app._render_sync_file_line("_internal/a.pyd", "100%", "vad_total")
+            lines = [ln for ln in box.get("1.0", "end-1c").splitlines() if ln.strip()]
+            self.assertEqual(
+                lines,
+                [
+                    "08:00:01  Baixando sig.exe",
+                    "08:00:02  Baixando _internal/a.pyd",
+                    "08:00:03  Baixando _internal/b.dll",
+                ],
+            )
+            for path in ("sig.exe", "_internal/a.pyd", "_internal/b.dll"):
+                ranges = box.tag_ranges(f"syncfile:{path}")
+                self.assertGreaterEqual(len(ranges), 2)
+                self.assertIn("vad_total", box.tag_names(str(ranges[0])))
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
