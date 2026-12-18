@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -56,6 +57,21 @@ class VideoConversionRulesTests(unittest.TestCase):
             video_bps=8_000_000, audio_bps=128_000, fps=60.0,
         )
 
+    def test_validate_faststart_requires_moov_before_mdat(self):
+        def box(kind: bytes, payload: bytes = b"") -> bytes:
+            return (8 + len(payload)).to_bytes(4, "big") + kind + payload
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fast = root / "fast.mp4"
+            fast.write_bytes(box(b"ftyp", b"isom\x00\x00\x02\x00") + box(b"moov", b"meta") + box(b"mdat", b"data"))
+            vc.validate_faststart(fast)
+
+            slow = root / "slow.mp4"
+            slow.write_bytes(box(b"ftyp") + box(b"mdat", b"data") + box(b"moov", b"meta"))
+            with self.assertRaisesRegex(RuntimeError, "moov|faststart"):
+                vc.validate_faststart(slow)
+
     def test_resolve_caps_prefers_windows_hw_with_cpu_fallback_and_respects_path(self):
         caps = _caps("h264_nvenc", "hevc_nvenc", "h264_qsv", "libx264", "libx265")
         self.assertEqual(caps.encoder(vc.Codec.H264, duration_s=10), "h264_nvenc")
@@ -82,6 +98,40 @@ class VideoConversionRulesTests(unittest.TestCase):
         self.assertIsNotNone(tiny_choice)
         self.assertEqual(tiny_choice.option.encoder, "libx264")
         self.assertIn("NVENC", tiny_choice.reason)
+
+        # Sem CPU de reserva, NVENC abaixo de 160 px nao pode ser escolhido em silencio
+        nvenc_only = _caps("h264_nvenc")
+        self.assertIsNone(nvenc_only.resolve_choice(vc.Codec.H264, duration_s=10, width=128, height=128))
+
+    def test_tiny_nvenc_only_falls_back_to_copy_or_errors_on_reencode(self):
+        tiny = replace(self.hd60, width=128, height=128, video_codec="h264")
+        nvenc_only = _caps("h264_nvenc")
+        self.assertTrue(vc.copies_video(tiny, vc.build_preset(tiny, nvenc_only, vc.Preset.CURRENT)))
+        self.assertTrue(vc.copies_video(tiny, vc.build_preset(tiny, nvenc_only, vc.Preset.BALANCED)))
+
+        cfg = vc.ConversionConfig(codec=vc.Codec.H264, fps=24, audio=vc.AudioMode.NONE)
+        with self.assertRaisesRegex(ValueError, "Recodifica"):
+            vc.conversion_arguments(tiny, nvenc_only, cfg, "in.mp4", "out.mp4")
+        mixed = _caps("h264_nvenc", "libx264")
+        args = vc.conversion_arguments(tiny, mixed, cfg, "in.mp4", "out.mp4")
+        self.assertTrue(_has_pair(args, "-c:v", "libx264"))
+
+    def test_batch_adaptation_and_plan_follow_item_dimensions_and_duration(self):
+        tiny = replace(self.hd60, width=128, height=128)
+        nvenc_only = _caps("h264_nvenc")
+        shared = vc.ConversionConfig(codec=vc.Codec.H264, fps=30, audio=vc.AudioMode.NONE)
+        adapted, notes = vc.adapt_config_for_video(tiny, nvenc_only, shared)
+        self.assertTrue(vc.copies_video(tiny, adapted))
+        self.assertIn("cópia direta (sem encoder)", notes)
+        batch_tiny = vc.plan_batch([tiny], nvenc_only, shared)
+        self.assertTrue(batch_tiny.items[0].is_copy)
+        self.assertEqual(batch_tiny.items[0].encoder_name, "copy")
+
+        short = replace(self.hd60, duration_ms=2_000)
+        long = replace(self.hd60, duration_ms=10_000)
+        caps = _caps("h264_nvenc", "libx264")
+        batch = vc.plan_batch([short, long], caps, shared)
+        self.assertEqual([item.encoder_name for item in batch.items], ["libx264", "h264_nvenc"])
 
     def test_presets_never_select_hevc_automatically_while_advanced_offers_hevc(self):
         full_caps = _caps("h264_nvenc", "hevc_nvenc", "libx264", "libx265")
@@ -598,11 +648,13 @@ class VideoConversionRulesTests(unittest.TestCase):
         self.assertTrue(_has_pair(planned[2].arguments, "-b:a", "128000"))
         self.assertTrue(_has_pair(planned[2].arguments, "-movflags", "+faststart"))
 
-        # Sem audio nao inclui segunda entrada na etapa 3
+        # Mesmo sem áudio, a segunda entrada é a fonte de tags e capítulos.
         concat_no_audio = vc.parallel_concat_arguments(
-            rotated, caps_cpu, replace(cfg, audio=vc.AudioMode.NONE), "list.txt", None, "out.mp4",
+            rotated, caps_cpu, replace(cfg, audio=vc.AudioMode.NONE), "list.txt", "in.mp4", "out.mp4",
         )
-        self.assertEqual(concat_no_audio.count("-i"), 1)
+        self.assertEqual(concat_no_audio.count("-i"), 2)
+        self.assertTrue(_has_pair(concat_no_audio, "-map_metadata", "1"))
+        self.assertTrue(_has_pair(concat_no_audio, "-map_chapters", "1"))
         self.assertIn("-an", concat_no_audio)
 
     def test_formatters_statistics_and_json_roundtrip(self):

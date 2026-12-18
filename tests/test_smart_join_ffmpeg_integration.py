@@ -70,14 +70,15 @@ class SmartJoinFfmpegIntegrationTests(unittest.TestCase):
         return path
 
     def join(self, inputs, transition="Fade in/out", seconds=.5,
-             profile="Primeiro clipe", audio="Preservar áudio e preencher silêncio", runtime=None):
+             profile="Primeiro clipe", audio="Preservar áudio e preencher silêncio", runtime=None,
+             reencode_hevc=False):
         directory = self.directory / f"case_{len(list(self.directory.glob('case_*')))}"
         directory.mkdir()
         p = object.__new__(FfmpegToolsPanel)
         p.output_dir = directory
         p.join_inputs = inputs
         p.cancel_event = threading.Event()
-        p.acceleration = VideoAcceleration("cpu", "CPU", "libx264")
+        p.acceleration = VideoAcceleration("cpu", "CPU", "libx265" if reencode_hevc else "libx264")
         p.selected_video_quality = "Alta"
         p.selected_video_speed = "Equilibrada"
         p._ffmpeg = lambda: Path(FFMPEG) if runtime is None else runtime / "ffmpeg.exe"
@@ -85,12 +86,12 @@ class SmartJoinFfmpegIntegrationTests(unittest.TestCase):
             p._get_ffprobe = lambda: Path(FFPROBE)
         p._record_ffmpeg_command = lambda *a, **k: None
         p._append_log = lambda text: None
-        p.worker_options = dict(join_reencode=False, join_smart=True, join_transition=transition,
+        p.worker_options = dict(join_reencode=reencode_hevc, join_smart=not reencode_hevc, join_transition=transition,
                                 join_seconds=str(seconds), join_profile=profile, join_audio_policy=audio,
                                 join_stream_policy="Primeira faixa (MP4)")
         for key, value in p.worker_options.items(): setattr(p, key + "_var", Var(value))
         commands = []
-        def execute(command, *args):
+        def execute(command, *args, **kwargs):
             commands.append(command)
             result = self.run_command(command)
             self.assertNotIn("Non-monotonic DTS", result.stderr.decode("utf-8", "replace"))
@@ -199,6 +200,22 @@ class SmartJoinFfmpegIntegrationTests(unittest.TestCase):
                   if "-c:v" in command and command[command.index("-c:v") + 1] == "copy"
                   and command[-1].endswith(".ts")]
         self.assertEqual(2, len(copies))
+
+    def test_full_hevc_reencode_signals_hvc1(self):
+        _, info, _ = self.join([self.red, self.green], reencode_hevc=True)
+        video = info['streams'][0]
+        self.assertEqual((video['codec_name'], video['codec_tag_string']), ('hevc', 'hvc1'))
+
+    def test_rotated_silent_join_preserves_first_title_and_exact_matrix(self):
+        source = self.directory / 'portrait.mp4'
+        self.run_command([FFMPEG, '-v', 'error', '-y', '-display_rotation:v:0', '-90',
+                          '-i', str(self.red), '-c', 'copy', '-metadata', 'title=Primeiro', str(source)])
+        _, info, _ = self.join([source, source], audio='Gerar saída sem áudio')
+        self.assert_timeline(info, 12, 300, has_audio=False)
+        video = info['streams'][0]
+        self.assertEqual((video['width'], video['height']), (128, 72))
+        self.assertEqual([s['rotation'] for s in video.get('side_data_list', []) if 'rotation' in s], [-90])
+        self.assertEqual(info['format']['tags'].get('title'), 'Primeiro')
 
     def test_output_without_audio(self):
         _, info, _ = self.join([self.red, self.green, self.blue], audio="Gerar saída sem áudio")

@@ -212,6 +212,7 @@ class EncoderCaps:
                     f"resolucao {width}x{height} abaixo do minimo suportado pelo NVENC; "
                     f"usando CPU ({fallback.encoder})",
                 )
+            return None
         return choice
 
     def encoder_option(
@@ -428,6 +429,64 @@ def physical_rotation_filters(counter_clockwise_degrees: int) -> list[str]:
     return []
 
 
+def validate_faststart(path: Path) -> None:
+    """Exige MP4 com faststart: caixa moov antes de mdat no topo do arquivo."""
+    arquivo = Path(path)
+    try:
+        tamanho = arquivo.stat().st_size
+    except OSError as exc:
+        raise RuntimeError(f"Não foi possível verificar o faststart de '{arquivo.name}': {exc}") from exc
+    if tamanho <= 0:
+        raise RuntimeError(f"O arquivo '{arquivo.name}' está vazio; faststart indisponível.")
+    moov_offset: int | None = None
+    mdat_offset: int | None = None
+    try:
+        with arquivo.open("rb") as fh:
+            offset = 0
+            while offset < tamanho:
+                fh.seek(offset)
+                cabecalho = fh.read(8)
+                if len(cabecalho) < 8:
+                    raise RuntimeError(f"MP4 truncado em '{arquivo.name}': cabeçalho de caixa incompleto.")
+                box_size = int.from_bytes(cabecalho[:4], "big")
+                box_type = cabecalho[4:8]
+                header_size = 8
+                if box_size == 1:
+                    estendido = fh.read(8)
+                    if len(estendido) < 8:
+                        raise RuntimeError(f"MP4 truncado em '{arquivo.name}': caixa de 64 bits incompleta.")
+                    box_size = int.from_bytes(estendido, "big")
+                    header_size = 16
+                    if box_size < header_size:
+                        raise RuntimeError(f"MP4 inválido em '{arquivo.name}': tamanho de caixa menor que o cabeçalho.")
+                elif box_size == 0:
+                    box_size = tamanho - offset
+                elif box_size < 8:
+                    raise RuntimeError(f"MP4 inválido em '{arquivo.name}': tamanho de caixa inválido ({box_size}).")
+                if box_size > tamanho - offset:
+                    raise RuntimeError(f"MP4 truncado em '{arquivo.name}': caixa {box_type.decode('latin-1', 'replace')} além do fim do arquivo.")
+                if box_type == b"moov" and moov_offset is None:
+                    moov_offset = offset
+                elif box_type == b"mdat" and mdat_offset is None:
+                    mdat_offset = offset
+                if moov_offset is not None and mdat_offset is not None:
+                    break
+                offset += box_size
+    except RuntimeError:
+        raise
+    except OSError as exc:
+        raise RuntimeError(f"Não foi possível ler '{arquivo.name}' para validar faststart: {exc}") from exc
+    if moov_offset is None:
+        raise RuntimeError(f"MP4 sem moov atom em '{arquivo.name}': arquivo incompleto ou corrompido.")
+    if mdat_offset is None:
+        raise RuntimeError(f"MP4 sem mdat em '{arquivo.name}': arquivo incompleto ou sem mídia.")
+    if moov_offset > mdat_offset:
+        raise RuntimeError(
+            f"MP4 sem faststart em '{arquivo.name}': o moov atom está depois do mdat; "
+            "o arquivo não inicia a reprodução antes do download completo."
+        )
+
+
 def parse_ffprobe_metadata(data: dict[str, Any], *, fallback_size_bytes: int | None = None) -> VideoMeta:
     """Interpreta o JSON do FFprobe sem confundir capa anexada (attached_pic) com o video."""
     streams = data.get("streams") or []
@@ -557,12 +616,18 @@ def meta_from_media_profile(
     sar = _parse_ratio(getattr(media, "sar", "")) or 1.0
     rotation = ((int(getattr(media, "rotation", 0) or 0) % 360) + 360) % 360
     has_audio = bool(getattr(media, "has_audio", False))
+    video_index = getattr(media, "video_index", None)
+    if video_index is None:
+        video_index = 0
+    audio_index = getattr(media, "audio_index", None) if has_audio else None
+    if has_audio and audio_index is None:
+        audio_index = 1
     return VideoMeta(
         width=width,
         height=height,
-        video_index=0,
+        video_index=video_index,
         video_codec=str(getattr(media, "video_codec", "") or "").strip().lower(),
-        audio_index=1 if has_audio else None,
+        audio_index=audio_index,
         audio_codec=(str(getattr(media, "audio_codec", "") or "").strip().lower() or None) if has_audio else None,
         duration_ms=duration_ms,
         size_bytes=size_bytes if (size_bytes and size_bytes > 0) else None,
@@ -625,12 +690,14 @@ def target_resolution(meta: VideoMeta, config: ConversionConfig) -> Resolution:
 
 def codecs(meta: VideoMeta, caps: EncoderCaps) -> list[Codec]:
     duration_s = (meta.duration_ms or 0) / 1000.0
-    return [
-        codec
-        for codec in Codec
-        if caps.encoder(codec, duration_s=duration_s) is not None
-        or normalize_codec(meta.video_codec) == codec.stream
-    ]
+    original = resolutions(meta)[0]
+    result: list[Codec] = []
+    for codec in Codec:
+        if normalize_codec(meta.video_codec) == codec.stream or caps.encoder(
+            codec, duration_s=duration_s, width=original.width, height=original.height,
+        ) is not None:
+            result.append(codec)
+    return result
 
 
 def audio_options(meta: VideoMeta, caps: EncoderCaps) -> list[AudioMode]:
@@ -650,7 +717,10 @@ def audio_options(meta: VideoMeta, caps: EncoderCaps) -> list[AudioMode]:
 def default_codec(meta: VideoMeta, caps: EncoderCaps) -> Codec:
     """Mantem H.264 como padrao absoluto; jamais escolhe HEVC automaticamente."""
     duration_s = (meta.duration_ms or 0) / 1000.0
-    if caps.encoder(Codec.H264, duration_s=duration_s) is not None:
+    original = resolutions(meta)[0]
+    if caps.encoder(
+        Codec.H264, duration_s=duration_s, width=original.width, height=original.height,
+    ) is not None:
         return Codec.H264
     norm = normalize_codec(meta.video_codec)
     if norm == Codec.H264.stream:
@@ -775,9 +845,6 @@ def build_preset(meta: VideoMeta, caps: EncoderCaps, preset: Preset) -> Conversi
         audio = base_audio
 
     copy_only = ConversionConfig(codec=codec, audio=base_audio, auto_profile=AutoProfile.ORIGINAL)
-    duration_s = (meta.duration_ms or 0) / 1000.0
-    if caps.encoder(codec, duration_s=duration_s) is None:
-        return copy_only
     if preset == Preset.CURRENT:
         return copy_only
 
@@ -798,7 +865,7 @@ def build_preset(meta: VideoMeta, caps: EncoderCaps, preset: Preset) -> Conversi
     else:
         fps = next((f for f in frame_rates(meta) if f is not None and f <= max_fps), None)
 
-    return ConversionConfig(
+    candidate = ConversionConfig(
         codec=codec,
         short_edge=edge,
         fps=fps,
@@ -806,6 +873,11 @@ def build_preset(meta: VideoMeta, caps: EncoderCaps, preset: Preset) -> Conversi
         audio=audio,
         auto_profile=auto_profile,
     )
+    duration_s = (meta.duration_ms or 0) / 1000.0
+    size = target_resolution(meta, candidate)
+    if caps.encoder(codec, duration_s=duration_s, width=size.width, height=size.height) is None:
+        return copy_only
+    return candidate
 
 
 def estimate(meta: VideoMeta, config: ConversionConfig, caps: EncoderCaps | None = None) -> SizeEstimate:
@@ -1341,7 +1413,7 @@ def conversion_arguments(
     else:
         args += ["-c:a", "aac", "-b:a", str(config.audio.bps)]
 
-    args += ["-map_chapters", "-1", "-movflags", "+faststart", "-f", "mp4", str(output_path)]
+    args += ["-map_chapters", "0", "-movflags", "+faststart", "-f", "mp4", str(output_path)]
     return args
 
 
@@ -1476,18 +1548,20 @@ def parallel_concat_arguments(
     caps: EncoderCaps,
     config: ConversionConfig,
     concat_list_path: str,
-    audio_source_input: str | None,
+    audio_source_input: str,
     output_path: str,
     *,
     ffmpeg_bin: str = "ffmpeg",
 ) -> list[str]:
-    """Etapa 3 do modo paralelo: concatena trechos convertidos e muxa o audio continuo da origem."""
+    """Etapa 3: concatena vídeo e restaura tags, capítulos e áudio opcional da origem."""
     if not str(concat_list_path).strip() or not str(output_path).strip():
         raise ValueError("Lista de trechos e saida sao obrigatorias.")
     if config.audio not in audio_options(meta, caps):
         raise ValueError("Modo de audio indisponivel.")
     include_audio = config.audio != AudioMode.NONE
-    if include_audio and (meta.audio_index is None or not str(audio_source_input or "").strip()):
+    if not str(audio_source_input or "").strip():
+        raise ValueError("Origem necessária para preservar metadados e capítulos.")
+    if include_audio and meta.audio_index is None:
         raise ValueError("Fonte de audio indisponivel para a juncao final.")
 
     args: list[str] = [
@@ -1499,9 +1573,8 @@ def parallel_concat_arguments(
         "-safe", "0",
         "-i", str(concat_list_path),
     ]
-    if include_audio:
-        args += ["-i", str(audio_source_input)]
-    args += ["-map", "0:v:0"]
+    # O manifesto não carrega os metadados da mídia original.
+    args += ["-i", str(audio_source_input), "-map", "0:v:0"]
     if include_audio:
         args += ["-map", f"1:{meta.audio_index}"]
     args += ["-c:v", "copy"]
@@ -1516,7 +1589,7 @@ def parallel_concat_arguments(
     args += [
         "-video_track_timescale", str(PARALLEL_VIDEO_TIMESCALE),
         "-avoid_negative_ts", "make_zero",
-        "-map_chapters", "-1",
+        "-map_metadata", "1", "-map_chapters", "1",
         "-movflags", "+faststart",
         "-f", "mp4",
         str(output_path),
@@ -1573,7 +1646,7 @@ def plan_commands(
                 caps=caps,
                 config=config,
                 concat_list_path="convert_list.txt",
-                audio_source_input=input_path if config.audio != AudioMode.NONE else None,
+                audio_source_input=input_path,
                 output_path=output_path,
                 ffmpeg_bin=ffmpeg_bin,
             )
@@ -1947,13 +2020,19 @@ def batch_frame_rates(metas: list[VideoMeta]) -> list[int | None]:
 def batch_codecs(metas: list[VideoMeta], caps: EncoderCaps) -> list[Codec]:
     if not metas:
         return [Codec.H264]
-    max_dur = max(((m.duration_ms or 0) / 1000.0 for m in metas), default=0.0)
     present = {normalize_codec(m.video_codec) for m in metas}
-    result = [
-        codec
-        for codec in Codec
-        if caps.encoder(codec, duration_s=max_dur) is not None or codec.stream in present
-    ]
+    result: list[Codec] = []
+    for codec in Codec:
+        if codec.stream in present or any(
+            caps.encoder(
+                codec,
+                duration_s=(meta.duration_ms or 0) / 1000.0,
+                width=resolutions(meta)[0].width,
+                height=resolutions(meta)[0].height,
+            ) is not None
+            for meta in metas
+        ):
+            result.append(codec)
     return result or [Codec.H264]
 
 
@@ -2010,9 +2089,9 @@ def build_batch_preset(metas: list[VideoMeta], caps: EncoderCaps, preset: Preset
     else:
         audio = AudioMode.COPY if AudioMode.COPY in audio_opts else (AudioMode.AAC128 if AudioMode.AAC128 in audio_opts else AudioMode.NONE)
 
-    max_dur = max(((m.duration_ms or 0) / 1000.0 for m in metas), default=0.0)
-    if preset == Preset.CURRENT or caps.encoder(codec, duration_s=max_dur) is None:
-        return ConversionConfig(codec=codec, audio=audio, auto_profile=AutoProfile.ORIGINAL)
+    copy_shared = ConversionConfig(codec=codec, audio=audio, auto_profile=AutoProfile.ORIGINAL)
+    if preset == Preset.CURRENT:
+        return copy_shared
 
     short_map = {Preset.MAXIMUM: 240, Preset.SHARE: 480, Preset.BALANCED: 720}
     fps_map = {Preset.MAXIMUM: 15, Preset.SHARE: 24, Preset.BALANCED: 30}
@@ -2025,7 +2104,7 @@ def build_batch_preset(metas: list[VideoMeta], caps: EncoderCaps, preset: Preset
     max_fps = fps_map[preset]
     edge = next((e for e in batch_resolutions(metas) if e is not None and e <= target_short), None)
     fps = next((f for f in batch_frame_rates(metas) if f is not None and f <= max_fps), None)
-    return ConversionConfig(
+    candidate = ConversionConfig(
         codec=codec,
         short_edge=edge,
         fps=fps,
@@ -2033,6 +2112,18 @@ def build_batch_preset(metas: list[VideoMeta], caps: EncoderCaps, preset: Preset
         audio=audio,
         auto_profile=profile_map[preset],
     )
+    viable = any(
+        caps.encoder(
+            codec,
+            duration_s=(meta.duration_ms or 0) / 1000.0,
+            width=resolutions(meta)[0].width,
+            height=resolutions(meta)[0].height,
+        ) is not None
+        for meta in metas
+    )
+    if not viable:
+        return copy_shared
+    return candidate
 
 
 def _fit_custom_box_preserving_aspect(orig: Resolution, cw: int, ch: int) -> tuple[int | None, int | None, bool]:
@@ -2108,19 +2199,6 @@ def adapt_config_for_video(
         if audio != shared.audio:
             notes.append(f"áudio → {format_audio_label(audio)}")
 
-    # Sem encoder disponivel para o codec escolhido -> copia direta apenas
-    if caps.encoder(codec, duration_s=duration_s) is None:
-        notes.append("cópia direta (sem encoder)")
-        return (
-            ConversionConfig(
-                codec=codec,
-                audio=audio,
-                speed=shared.speed,
-                auto_profile=AutoProfile.ORIGINAL,
-            ),
-            tuple(notes),
-        )
-
     # 3. Resolucao (nunca amplia e preserva proporcao/orientacao)
     short_edge: int | None = None
     custom_w: int | None = None
@@ -2182,6 +2260,21 @@ def adapt_config_for_video(
         custom_height=custom_h,
         custom_values=custom_values,
     )
+    # Sem encoder disponivel para o codec escolhido -> copia direta apenas.
+    # Dimensoes e duracao do proprio item entram na decisao (NVENC < 160 px).
+    if not copies_video(meta, adapted):
+        size = target_resolution(meta, adapted)
+        if caps.encoder(adapted.codec, duration_s=duration_s, width=size.width, height=size.height) is None:
+            notes.append("cópia direta (sem encoder)")
+            return (
+                ConversionConfig(
+                    codec=codec,
+                    audio=audio,
+                    speed=shared.speed,
+                    auto_profile=AutoProfile.ORIGINAL,
+                ),
+                tuple(notes),
+            )
     return adapted, tuple(notes)
 
 

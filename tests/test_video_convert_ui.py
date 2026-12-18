@@ -205,6 +205,54 @@ class VideoConvertTabUiTests(unittest.TestCase):
                          {"decoder": None, "encoder": None, "filters": None})
         self.assertNotIn("Ativo:", self.ctrl.parallel_summary_var.get())
 
+    def test_batch_encoder_label_and_log_consider_each_item_duration_and_dimensions(self):
+        self.panel._select_ffmpeg_tool("Converter Vídeos")
+        self.panel.available_encoder_options = [
+            option for option in catalog_options()
+            if option.encoder in ("h264_nvenc", "hevc_nvenc", "libx264", "libx265")
+        ]
+        short = vc.VideoMeta(1920, 1080, 0, "h264", 1, "aac", 2_000, 10_000_000, 4_000_000, 128_000, 60.0)
+        long = vc.VideoMeta(1920, 1080, 0, "h264", 1, "aac", 10_000, 50_000_000, 4_000_000, 128_000, 60.0)
+        self._inject_batch([("curto.mp4", short), ("longo.mp4", long)])
+        self.ctrl.apply_preset(vc.Preset.BALANCED)
+        self.pump()
+
+        choices = self.ctrl.task_encoder_choices()
+        self.assertEqual([choice.option.encoder for choice in choices], ["libx264", "h264_nvenc"])
+
+        logs: list[str] = []
+        self.panel._log_encoder_choice = logs.append
+        resolved = self.panel._resolve_task_encoder("Converter Vídeos")
+        self.assertIsNotNone(resolved)
+        joined = "\n".join(logs)
+        self.assertIn("libx264", joined)
+        self.assertIn("h264_nvenc", joined)
+
+        self.panel._refresh_effective_encoder_label()
+        self.pump()
+        label_text = self.panel.encoder_effective_var.get()
+        self.assertIn("libx264", label_text)
+        self.assertIn("h264_nvenc", label_text)
+
+    def test_tiny_video_with_only_nvenc_does_not_crash_and_reports_unavailable(self):
+        self.panel._select_ffmpeg_tool("Converter Vídeos")
+        self.panel.available_encoder_options = [
+            option for option in catalog_options()
+            if option.encoder in ("h264_nvenc", "hevc_nvenc")
+        ]
+        meta = vc.VideoMeta(128, 128, 0, "h264", 1, "aac", 10_000, 1_000_000, 500_000, 128_000, 30.0)
+        self._inject_meta(meta, "minimo.mp4")
+        self.ctrl._set_custom_config(vc.ConversionConfig(codec=vc.Codec.H264, fps=24, audio=vc.AudioMode.NONE))
+        self.pump()
+
+        self.assertEqual(self.ctrl.task_encoder_choices(), [])
+        self.panel._refresh_effective_encoder_label()
+        self.pump()
+        logs: list[str] = []
+        self.panel._log_encoder_choice = logs.append
+        self.assertIsNone(self.panel._resolve_task_encoder("Converter Vídeos"))
+        self.assertTrue(any("Nenhum encoder" in line for line in logs), logs)
+
     def test_tab_exists_and_switches_encoder_bar_cleanly(self):
         self.assertIn("Converter Vídeos", self.panel.ffmpeg_tab_buttons)
         self.assertEqual(self.panel.ffmpeg_tab_buttons["Converter Vídeos"].cget("text"), "Converter")
@@ -508,6 +556,19 @@ class VideoConvertTabUiTests(unittest.TestCase):
         for err in self.ctrl.probe_errors.values():
             self.assertIn("falha pool", err)
         self.assertEqual(self.ctrl.batch_progress_text_var.get(), "")
+
+    def test_recovery_offer_runs_when_tab_maps_not_at_startup(self):
+        offer = self.panel._offer_ffmpeg_recovery
+        offer.reset_mock()
+        self.root.update()
+        offer.assert_not_called()
+        self.panel.parent.pack_forget()
+        self.root.update()
+        self.panel.parent.pack(fill="both", expand=True)
+        self.root.update()
+        offer.assert_called_once_with()
+        self.panel._on_ffmpeg_tab_opened()
+        offer.assert_called_once_with()
 
 
 if __name__ == "__main__":

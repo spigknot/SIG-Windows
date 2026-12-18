@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -203,6 +204,36 @@ class VideoConvertFfmpegIntegrationTests(unittest.TestCase):
         self.assertTrue(self.ctrl.last_output_path.is_file())
         return self.ctrl.last_output_path
 
+    def test_chapters_and_title_survive_sequential_and_parallel_without_audio(self):
+        import json
+
+        metadata = self.work / 'chapters.ffmeta'
+        metadata.write_text(';FFMETADATA1\ntitle=Origem\n[CHAPTER]\nTIMEBASE=1/1000\n'
+                            'START=0\nEND=4000\ntitle=Abertura\n', encoding='utf-8')
+        source = self.work / 'chapters.mp4'
+        _run_ffmpeg('-i', str(self.hd_video), '-i', str(metadata), '-map', '0:v:0',
+                    '-c', 'copy', '-map_metadata', '1', '-map_chapters', '1', '-y', str(source))
+        self._load_sync(source)
+        self.panel.acceleration_var.set(PATH_LABELS[ENCODER_PATH_CPU])
+        self.panel._on_encoder_path_changed()
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                self.ctrl._set_custom_config(vc.ConversionConfig(
+                    codec=vc.Codec.H264, short_edge=240, fps=24, audio=vc.AudioMode.NONE, speed=vc.Speed.FAST,
+                ))
+                self.ctrl.parallel_var.set(parallel)
+                self.ctrl.parallel_segments_var.set('2')
+                output = self._run_conversion_sync()
+                if parallel:
+                    self.assertIn('Paralelo:', self.panel._worker_custom_summary)
+                data = json.loads(subprocess.check_output([
+                    str(FFPROBE), '-v', 'error', '-show_chapters', '-show_format', '-show_streams',
+                    '-of', 'json', str(output),
+                ], timeout=30, creationflags=FLAGS))
+                self.assertEqual(data['format']['tags'].get('title'), 'Origem')
+                self.assertEqual([ch['tags']['title'] for ch in data['chapters']], ['Abertura'])
+                self.assertNotIn('audio', [s['codec_type'] for s in data['streams']])
+
     def test_unicode_path_remux_and_hw_default_presets_reduce_size(self):
         meta = self._load_sync(self.hd_video)
         self.assertEqual((meta.width, meta.height), (1280, 720))
@@ -280,6 +311,18 @@ class VideoConvertFfmpegIntegrationTests(unittest.TestCase):
         pic_out_meta = self.ctrl.probe_video_metadata(out_pic)
         self.assertEqual((pic_out_meta.width, pic_out_meta.height), (640, 360))
 
+    @staticmethod
+    def _first_frame_rgb(path: Path, seconds: float = 0.5, *, vf: str | None = None) -> bytes:
+        command = [
+            str(FFMPEG), "-hide_banner", "-loglevel", "error", "-ss", f"{seconds:.3f}", "-i", str(path),
+        ]
+        if vf:
+            command += ["-vf", vf]
+        command += ["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        return subprocess.run(
+            command, check=True, capture_output=True, timeout=60, creationflags=FLAGS,
+        ).stdout
+
     def test_rotated_video_parallel_keyframes_preserves_portrait_orientation_and_audio(self):
         meta = self._load_sync(self.rotated_video)
         self.assertEqual(meta.rotation, 270)
@@ -295,11 +338,29 @@ class VideoConvertFfmpegIntegrationTests(unittest.TestCase):
         self.ctrl.parallel_segments_var.set("2")
         out_parallel = self._run_conversion_sync()
         out_meta = self.ctrl.probe_video_metadata(out_parallel)
-        # Retrato preservado (largura 240 < altura ~426) com audio continuo presente
-        self.assertLess(out_meta.width, out_meta.height)
-        self.assertEqual(out_meta.width, 240)
+        # Retrato exato 240x426, sem matriz residual e com audio continuo presente
+        self.assertEqual((out_meta.width, out_meta.height), (240, 426))
+        self.assertEqual(out_meta.rotation, 0)
         self.assertIsNotNone(out_meta.audio_index)
         self.assertIn("Paralelo:", self.panel._worker_custom_summary)
+        raw_info = json.loads(subprocess.run(
+            [str(FFPROBE), "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json",
+             str(out_parallel)],
+            check=True, capture_output=True, text=True, timeout=30, creationflags=FLAGS,
+        ).stdout)
+        residual = [
+            side.get("rotation") for side in raw_info["streams"][0].get("side_data_list", [])
+            if "rotation" in side
+        ]
+        self.assertEqual(residual, [])
+        # Orientacao exata pelos pixels: fonte autorrotacionada (padrao do FFmpeg) vs saida paralela.
+        # O padrao testsrc2 e assimetrico; um giro de 180 tem a mesma geometria/matriz zerada e falharia aqui.
+        reference = self._first_frame_rgb(self.rotated_video, vf="scale=240:426,setsar=1")
+        actual = self._first_frame_rgb(out_parallel)
+        self.assertEqual(len(actual), 240 * 426 * 3)
+        self.assertEqual(len(reference), len(actual))
+        diff = sum(abs(a - b) for a, b in zip(reference, actual)) / len(reference)
+        self.assertLess(diff, 12.0, f"Quadros divergentes (diferença média {diff:.2f})")
 
     def test_hardware_runtime_failure_falls_back_automatically_to_cpu(self):
         has_hw = any(opt.path == ENCODER_PATH_GPU and opt.codec == "h264" for opt in self.panel.available_encoder_options)
@@ -441,6 +502,45 @@ class VideoConvertFfmpegIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(output_meta.audio_index)
         self.assertIn("Recuperação", self.panel._worker_custom_summary)
 
+    def test_cancel_wins_before_commit_and_command_log_includes_progress(self):
+        from ffmpeg_tools_panel import Cancelled
+
+        self._load_sync(self.silent_video)
+        publish = self.panel._publish_completed_output
+        def cancel_at_commit(staged, output):
+            self.panel.cancel()
+            publish(staged, output)
+
+        before = set(self.panel.output_dir.iterdir())
+        with patch.object(self.panel, '_publish_completed_output', cancel_at_commit):
+            with self.assertRaises(Cancelled):
+                self._run_conversion_sync()
+        self.assertEqual(set(self.panel.output_dir.iterdir()), before)
+        self.panel.task_tracker._render()
+        self.assertIn('-stats_period 0.1 -progress pipe:1 -nostats', self.log_box.get('1.0', 'end'))
+
+    def test_batch_cancel_at_second_commit_preserves_first_output_only(self):
+        from ffmpeg_tools_panel import Cancelled
+
+        self._load_batch_sync([self.silent_video, self.hd_video])
+        self.ctrl.parallel_var.set(False)
+        publish = self.panel._publish_completed_output
+        destinations = []
+
+        def cancel_second(staged, output):
+            destinations.append(output)
+            if len(destinations) == 2:
+                self.panel.cancel()
+            publish(staged, output)
+
+        with patch.object(self.panel, '_publish_completed_output', cancel_second):
+            with self.assertRaises(Cancelled):
+                self._run_conversion_sync()
+        self.assertEqual(len(destinations), 2)
+        self.assertTrue(destinations[0].is_file())
+        self.assertFalse(destinations[1].exists())
+        self.assertEqual(list(self.ctrl._batch_outputs.values()), destinations[:1])
+
     def test_tracker_marks_completed_commands_green_while_keeping_copy_block_tag(self):
         tracker = FfmpegTaskTracker(self.app, ["Convertendo vídeo"])
         cmd = [str(FFMPEG), "-hide_banner", "-y", "-i", str(self.hd_video), "-c:v", "copy", str(self.panel.output_dir / "ok.mp4")]
@@ -507,9 +607,8 @@ class VideoConvertFfmpegIntegrationTests(unittest.TestCase):
 
         # 2. rotated_video (retrato 360x640 30fps) -> mantem retrato 360x640 (nao amplia!) e reduz para 24fps
         m_rot = self.ctrl.probe_video_metadata(self.ctrl._batch_outputs[str(self.rotated_video)])
-        rot_disp = vc.resolutions(m_rot)[0]
-        self.assertEqual((rot_disp.width, rot_disp.height), (360, 640))
-        self.assertLess(rot_disp.width, rot_disp.height)
+        self.assertEqual((m_rot.width, m_rot.height), (360, 640))
+        self.assertEqual(m_rot.rotation, 0)
         self.assertAlmostEqual(m_rot.fps, 24.0, delta=0.5)
         self.assertIsNotNone(m_rot.audio_index)
 

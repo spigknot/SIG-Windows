@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from ffmpeg_tools_panel import FfmpegToolsPanel, VideoAcceleration, CUT_MODE_SMART, CUT_MODE_REENCODE
+from ffmpeg_tools_panel import FfmpegToolsPanel, VideoAcceleration, CUT_MODE_SMART, CUT_MODE_REENCODE, CUT_MODE_COPY
 
 def _resolve_tool(name: str) -> str | None:
     """Prefere o ffmpeg/ffprobe que o app distribui (dist/) para os testes usarem a mesma build do produto."""
@@ -202,8 +202,51 @@ class SmartCutFfmpegIntegrationTests(unittest.TestCase):
                           self.sources["libx264", 2], "-map", "0", "-c", "copy", source])
         output, info, _ = self.cut(source, 1.4, 4.6)
         rotation = next(s["rotation"] for s in info["streams"][0].get("side_data_list", []) if "rotation" in s)
-        self.assertEqual(abs(rotation), 90)
+        self.assertEqual(rotation, 90)
+        _, baked, _ = self.cut(source, 1.4, 4.6, CUT_MODE_REENCODE)
+        video = baked['streams'][0]
+        self.assertEqual((video['codec_name'], video['width'], video['height']), ('h264', 72, 128))
+        self.assertFalse(any('rotation' in side for side in video.get('side_data_list', [])))
         self.assert_content(source, output, 1.4, 4.6)
+
+    def test_parallel_rotation_keeps_two_audio_tracks_and_chapter(self):
+        source = self.directory / 'two-tracks.mp4'
+        metadata = self.directory / 'rotation.ffmeta'
+        metadata.write_text(';FFMETADATA1\ntitle=Teste\n[CHAPTER]\nTIMEBASE=1/1000\n'
+                            'START=0\nEND=6000\ntitle=Inicio\n', encoding='utf-8')
+        self.run_command([FFMPEG, '-v', 'error', '-y', '-i', self.sources['libx264', 2],
+                          '-i', metadata, '-map', '0:v:0', '-map', '0:a:0', '-map', '0:a:0',
+                          '-map_metadata', '1', '-map_chapters', '1', '-c', 'copy', source])
+        panel = object.__new__(FfmpegToolsPanel)
+        panel.output_dir = self.directory
+        panel.cancel_event = threading.Event()
+        panel.acceleration = VideoAcceleration('cpu', 'CPU', 'libx264')
+        panel.selected_video_quality = 'Alta'
+        panel.selected_video_speed = 'Equilibrada'
+        panel.task_tracker = None
+        panel._ffmpeg = lambda: Path(FFMPEG)
+        panel._append_log = lambda text: None
+        panel._record_ffmpeg_command = lambda *args, **kwargs: None
+        panel._execute = lambda command, *args, **kw: self.run_command(command)
+        output = self.directory / 'rotated-two.mp4'
+        panel._rotate_video_parallel(source, output, 'transpose=1', 6, [2, 4], '1M', 2,
+                                     panel._probe_media(source))
+        info = json.loads(self.run_command([FFPROBE, '-v', 'error', '-of', 'json', '-show_streams',
+                                            '-show_chapters', '-show_format', output]).stdout)
+        self.assertEqual(info['format']['tags'].get('title'), 'Teste')
+        self.assertEqual([c['tags']['title'] for c in info['chapters']], ['Inicio'])
+        self.assertEqual(sum(s['codec_type'] == 'audio' for s in info['streams']), 2)
+        self.assertEqual((info['streams'][0]['width'], info['streams'][0]['height']), (72, 128))
+
+    def test_fast_cut_keeps_avi_and_both_audio_tracks(self):
+        source = self.directory / 'two-tracks.avi'
+        self.run_command([FFMPEG, '-v', 'error', '-y', '-i', self.sources['libx264', 2],
+                          '-map', '0:v:0', '-map', '0:a:0', '-map', '0:a:0',
+                          '-c:v', 'mpeg4', '-c:a', 'libmp3lame', source])
+        output, info, _ = self.cut(source, 1, 4, CUT_MODE_COPY)
+        self.assertEqual(output.suffix, '.avi')
+        self.assertEqual(info['format']['format_name'], 'avi')
+        self.assertEqual([s['codec_name'] for s in info['streams']], ['mpeg4', 'mp3', 'mp3'])
 
     def test_copy_audio_policy_is_honored(self):
         output, info, commands = self.cut(self.sources["libx264", 2], 1.4, 4.6, copy_audio=True)

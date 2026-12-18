@@ -16,6 +16,7 @@ import concurrent.futures
 import errno
 import json
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -45,6 +46,7 @@ from typing import TYPE_CHECKING, Any
 
 from app_env import physical_cpu_count
 from domain_models import Cancelled
+from media_probe import stop_process
 from ui_widgets import create_info_marker, create_tooltip
 import video_conversion as vc
 from video_conversion_queue import run_adaptive_queue
@@ -74,6 +76,11 @@ FFPROBE_METADATA_ENTRIES = (
     "stream_tags=rotate:"
     "stream_side_data=rotation"
 )
+
+# Limites de sondas de metadados/keyframes (o cancelamento por geração atua antes).
+MEDIA_PROBE_TIMEOUT_SECONDS = 30.0
+KEYFRAME_SCAN_TIMEOUT_SECONDS = 120.0
+UI_QUEUE_POLL_MS = 30
 
 _CUSTOM_BITRATE_OPTION = "Digitar valor em kbps…"
 _LABEL_COL_WIDTH = 64
@@ -236,11 +243,17 @@ class VideoConvertTab:
         self.probing = False
         self._closed = False
         self._probe_generation = 0
+        self._probe_lock = threading.Lock()
+        self._probe_processes: set[subprocess.Popen] = set()
+        self._batch_probe_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._batch_probe_futures: list[concurrent.futures.Future] = []
         self._keyframe_generation = 0
         self._cached_keyframes_ms: list[int] | None = None
         self._keyframes_scanned = False
         self._keyframe_process: subprocess.Popen | None = None
         self._keyframe_lock = threading.Lock()
+        self._ui_queue: queue.Queue = queue.Queue()
+        self._ui_poll_after_id = None
 
         self.last_output_path: Path | None = None
         self.last_stats_text: str = ""
@@ -249,6 +262,7 @@ class VideoConvertTab:
         self._batch_row_by_key: dict[str, str] = {}
         self._batch_item_meta_text: dict[str, str] = {}
         self._batch_plan: vc.BatchEstimate | None = None
+        self._config_error: str | None = None
         self._syncing_combos = False
         self._active_view_mode: str = ""  # "single" ou "batch"
 
@@ -295,6 +309,7 @@ class VideoConvertTab:
         self._build_sidebar()
         self._build_workspace()
         self.render()
+        self._ensure_ui_poll()
 
     @property
     def is_batch_mode(self) -> bool:
@@ -905,13 +920,13 @@ class VideoConvertTab:
 
     def parallel_count_error(self) -> str | None:
         """Retorna a mensagem que deve bloquear Executar quando o campo se aplica."""
-        if (
-            self.parallel_var.get()
-            and self.parallel_segments_var.get().strip()
-            and self._requested_parallel_count() is None
-            and self._parallel_eligible(self._parallel_candidates(), self.current_caps())
-        ):
-            return f"Processos: use um inteiro de 1–{vc.MAX_CONVERSION_PROCESSES} ou deixe em branco."
+        if self.parallel_var.get() and self.parallel_segments_var.get().strip() and self._requested_parallel_count() is None:
+            try:
+                eligible = self._parallel_eligible(self._parallel_candidates(), self.current_caps())
+            except (RuntimeError, ValueError):
+                eligible = False
+            if eligible:
+                return f"Processos: use um inteiro de 1–{vc.MAX_CONVERSION_PROCESSES} ou deixe em branco."
         return None
 
     def current_parallel_config(self) -> vc.ParallelConfig:
@@ -963,6 +978,40 @@ class VideoConvertTab:
         seconds = ((self.source_meta.duration_ms or 0) / 1000.0) if self.source_meta is not None else 0.0
         return codec, seconds
 
+    def _task_encoder_items(self) -> list[tuple[vc.VideoMeta, vc.ConversionConfig]]:
+        if self.is_batch_mode:
+            if self._batch_plan is not None and self._batch_plan.items:
+                return [(item.meta, item.config) for item in self._batch_plan.items]
+            if self.config is None:
+                return []
+            caps = self.current_caps()
+            pairs: list[tuple[vc.VideoMeta, vc.ConversionConfig]] = []
+            for meta in (m for _, m in self._valid_batch_items()):
+                cfg, _ = vc.adapt_config_for_video(meta, caps, self.config, preset=self.active_preset)
+                pairs.append((meta, cfg))
+            return pairs
+        if self.source_meta is None or self.config is None:
+            return []
+        return [(self.source_meta, self.config)]
+
+    def task_encoder_choices(self) -> list[vc.EncoderChoice]:
+        """Escolha de encoder por item, com dimensoes e duracao de cada video."""
+        caps = self.current_caps()
+        choices: list[vc.EncoderChoice] = []
+        for meta, cfg in self._task_encoder_items():
+            if vc.copies_video(meta, cfg):
+                continue
+            size = vc.target_resolution(meta, cfg)
+            choice = caps.resolve_choice(
+                cfg.codec,
+                duration_s=(meta.duration_ms or 0) / 1000.0,
+                width=size.width,
+                height=size.height,
+            )
+            if choice is not None:
+                choices.append(choice)
+        return choices
+
     def is_busy(self) -> bool:
         return bool(self.panel.running or self.probing)
 
@@ -978,12 +1027,12 @@ class VideoConvertTab:
             if metas and self.config is not None and self.active_preset is not None:
                 try:
                     self.config = vc.build_batch_preset(metas, caps, self.active_preset)
-                except ValueError:
+                except (ValueError, RuntimeError):
                     pass
         elif self.source_meta is not None and self.config is not None and self.active_preset is not None:
             try:
                 self.config = vc.build_preset(self.source_meta, caps, self.active_preset)
-            except ValueError:
+            except (ValueError, RuntimeError):
                 pass
         self.render()
 
@@ -1053,7 +1102,7 @@ class VideoConvertTab:
         self._apply_remaining_paths([])
 
     def _apply_remaining_paths(self, remaining: list[Path]) -> None:
-        self._probe_generation += 1
+        self._invalidate_probes()
         self._cancel_keyframe_scan()
         self._clear_result()
         self._batch_outputs.clear()
@@ -1091,7 +1140,7 @@ class VideoConvertTab:
                 try:
                     self.config = vc.build_preset(known, caps, preset_to_use)
                     self.active_preset = preset_to_use
-                except ValueError:
+                except (ValueError, RuntimeError):
                     self.config = None
                 self._activate_single_player(only, known)
                 self.render()
@@ -1113,8 +1162,10 @@ class VideoConvertTab:
             try:
                 self.config = vc.build_batch_preset(metas, caps, preset_to_use)
                 self.active_preset = preset_to_use
-            except ValueError:
+                self._config_error = None
+            except (ValueError, RuntimeError) as exc:
                 self.config = None
+                self._config_error = str(exc)
         self._set_workspace_mode("batch")
         self.render()
         self.panel._refresh_encoder_control_state()
@@ -1123,7 +1174,7 @@ class VideoConvertTab:
     def load_video(self, path: Path) -> None:
         if self.panel.running:
             return
-        self._probe_generation += 1
+        self._invalidate_probes()
         generation = self._probe_generation
         self._cancel_keyframe_scan()
         self._cached_keyframes_ms = None
@@ -1172,7 +1223,7 @@ class VideoConvertTab:
             self.load_video(unique_paths[0])
             return
 
-        self._probe_generation += 1
+        self._invalidate_probes()
         generation = self._probe_generation
         self._cancel_keyframe_scan()
         self._cached_keyframes_ms = None
@@ -1216,12 +1267,29 @@ class VideoConvertTab:
                     return target, None, str(exc)
 
             done_count = 0
+            pool = None
+            futures: list[concurrent.futures.Future] = []
             try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futures = [pool.submit(probe_one, p) for p in to_probe]
-                    for fut in concurrent.futures.as_completed(futures):
-                        if generation != self._probe_generation:
-                            return
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+                with self._probe_lock:
+                    if generation != self._probe_generation:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return
+                    self._batch_probe_pool = pool
+                futures = [pool.submit(probe_one, p) for p in to_probe]
+                with self._probe_lock:
+                    if generation == self._probe_generation:
+                        self._batch_probe_futures = futures
+                pending = set(futures)
+                while pending:
+                    if generation != self._probe_generation:
+                        return
+                    done, pending = concurrent.futures.wait(
+                        pending, timeout=0.2, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    if generation != self._probe_generation:
+                        return
+                    for fut in done:
                         target, meta, err = fut.result()
                         done_count += 1
                         if meta is not None:
@@ -1238,6 +1306,22 @@ class VideoConvertTab:
                 for target in to_probe:
                     if target not in probed_metas and target not in probed_errs:
                         probed_errs[target] = str(exc) or "Erro inesperado ao ler metadados"
+            finally:
+                if pool is not None:
+                    stale = generation != self._probe_generation
+                    for future in futures:
+                        future.cancel()
+                    try:
+                        pool.shutdown(wait=not stale, cancel_futures=stale)
+                    except Exception:
+                        pass
+                with self._probe_lock:
+                    if self._batch_probe_pool is pool:
+                        self._batch_probe_pool = None
+                    if self._batch_probe_futures is futures:
+                        self._batch_probe_futures = []
+            if generation != self._probe_generation:
+                return
             self._post_ui(lambda: self._on_batch_probe_done(generation, probed_metas, probed_errs))
 
         threading.Thread(target=worker, name="sig-convert-batch-probe", daemon=True).start()
@@ -1275,21 +1359,105 @@ class VideoConvertTab:
             try:
                 self.config = vc.build_batch_preset(metas, caps, preset_to_use)
                 self.active_preset = preset_to_use
-            except ValueError:
+                self._config_error = None
+            except (ValueError, RuntimeError) as exc:
                 self.config = None
+                self._config_error = str(exc)
         else:
             self.config = None
+            self._config_error = None
         self.render()
         self.panel._refresh_encoder_control_state()
         self.panel._refresh_effective_encoder_label()
+
+    _stop_process = staticmethod(stop_process)
+
+    def _register_probe_process(self, process: subprocess.Popen) -> None:
+        with self._probe_lock:
+            self._probe_processes.add(process)
+
+    def _unregister_probe_process(self, process: subprocess.Popen) -> None:
+        with self._probe_lock:
+            self._probe_processes.discard(process)
+
+    def _invalidate_probes(self) -> None:
+        """Invalida a geração e cancela sondas/pendências sem esperar na UI."""
+        self._probe_generation += 1
+        with self._probe_lock:
+            processes = list(self._probe_processes)
+        for process in processes:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        with self._probe_lock:
+            futures = list(self._batch_probe_futures)
+            pool = self._batch_probe_pool
+            self._batch_probe_futures = []
+            self._batch_probe_pool = None
+        for future in futures:
+            future.cancel()
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+
+    def _run_probe_process(
+        self, cmd: list[str], *, timeout: float = MEDIA_PROBE_TIMEOUT_SECONDS, cancel_check=None,
+    ) -> tuple[int, str, str]:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=flags,
+        )
+        self._register_probe_process(process)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                if cancel_check is not None and cancel_check():
+                    self._stop_process(process)
+                    raise Cancelled()
+                if time.monotonic() >= deadline:
+                    self._stop_process(process)
+                    raise RuntimeError("Tempo excedido ao ler as informações do vídeo.")
+                try:
+                    stdout, stderr = process.communicate(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+                if cancel_check is not None and cancel_check():
+                    raise Cancelled()
+                return process.returncode, stdout or "", stderr or ""
+        finally:
+            self._unregister_probe_process(process)
+            for stream in (process.stdout, process.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
 
     def probe_video_metadata(self, path: Path) -> vc.VideoMeta:
         """Sonda metadados completos com ffprobe (JSON) ou fallback via ffmpeg -i."""
         if not path.is_file():
             raise RuntimeError(f"Arquivo não encontrado: {path.name}")
         file_size = path.stat().st_size
+        generation = self._probe_generation
+        panel_running = bool(getattr(self.panel, "running", False))
+        cancel_event = getattr(self.panel, "cancel_event", None)
+
+        def cancel_check() -> bool:
+            if generation != self._probe_generation:
+                return True
+            return bool(panel_running and cancel_event is not None and cancel_event.is_set())
+
         ffprobe = self.panel._get_ffprobe()
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         if ffprobe is not None:
             cmd = [
                 str(ffprobe),
@@ -1298,23 +1466,17 @@ class VideoConvertTab:
                 "-show_entries", FFPROBE_METADATA_ENTRIES,
                 "-i", str(path),
             ]
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=flags,
-                timeout=30,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                data = json.loads(result.stdout)
+            returncode, stdout, stderr = self._run_probe_process(cmd, cancel_check=cancel_check)
+            if returncode == 0 and stdout.strip():
+                data = json.loads(stdout)
                 return vc.parse_ffprobe_metadata(data, fallback_size_bytes=file_size)
-            detail = (result.stderr or result.stdout or "").strip().splitlines()
-            tail = detail[-1][:200] if detail else f"código {result.returncode}"
+            detail = (stderr or stdout or "").strip().splitlines()
+            tail = detail[-1][:200] if detail else f"código {returncode}"
             raise RuntimeError(f"Não foi possível ler as informações do vídeo: {tail}")
 
-        media = self.panel._probe_media(path)
+        media = self.panel._probe_media(path, cancel_check=cancel_check)
+        if cancel_check():
+            raise Cancelled()
         return vc.meta_from_media_profile(media, size_bytes=file_size, format_name=path.suffix.lstrip("."))
 
     def _on_probe_success(self, generation: int, path: Path, meta: vc.VideoMeta) -> None:
@@ -1324,7 +1486,7 @@ class VideoConvertTab:
         caps = self.current_caps()
         try:
             initial = vc.build_preset(meta, caps, vc.Preset.CURRENT)
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             self.source_meta = None
             self.config = None
             self.source_info_var.set(f"Erro: {exc}")
@@ -1380,6 +1542,10 @@ class VideoConvertTab:
             return
         if self._keyframes_scanned and self._cached_keyframes_ms is not None:
             return
+        if not self.panel.running:
+            cancel_event = getattr(self.panel, "cancel_event", None)
+            if cancel_event is not None:
+                cancel_event.clear()
         self._cancel_keyframe_scan()
         generation = self._keyframe_generation
 
@@ -1418,7 +1584,7 @@ class VideoConvertTab:
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -1426,36 +1592,47 @@ class VideoConvertTab:
             )
             with self._keyframe_lock:
                 self._keyframe_process = proc
+            deadline = time.monotonic() + KEYFRAME_SCAN_TIMEOUT_SECONDS
             try:
-                keyframes: list[int] = []
-                assert proc.stdout is not None
-                for line in proc.stdout:
+                while True:
                     if cancel_check():
-                        proc.terminate()
+                        self._stop_process(proc)
                         return [], False
-                    parts = [p.strip() for p in line.strip().split(",")]
-                    if len(parts) < 2:
-                        continue
-                    pkt_flags = parts[-1]
-                    if "K" not in pkt_flags:
-                        continue
-                    raw_ts = parts[0] if parts[0] and parts[0] != "N/A" else (parts[1] if len(parts) >= 3 else "")
+                    if time.monotonic() >= deadline:
+                        self._stop_process(proc)
+                        return [], False
                     try:
-                        sec = float(raw_ts)
-                    except ValueError:
+                        output_text, _ = proc.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
                         continue
-                    if sec >= 0.0:
-                        keyframes.append(int(round(sec * 1000.0)))
-                proc.wait(timeout=5)
-                if proc.returncode == 0 and keyframes:
-                    return sorted(set(keyframes)), True
+                if cancel_check():
+                    return [], False
+                if proc.returncode == 0 and output_text:
+                    keyframes: list[int] = []
+                    for line in output_text.splitlines():
+                        parts = [p.strip() for p in line.strip().split(",")]
+                        if len(parts) < 2:
+                            continue
+                        pkt_flags = parts[-1]
+                        if "K" not in pkt_flags:
+                            continue
+                        raw_ts = parts[0] if parts[0] and parts[0] != "N/A" else (parts[1] if len(parts) >= 3 else "")
+                        try:
+                            sec = float(raw_ts)
+                        except ValueError:
+                            continue
+                        if sec >= 0.0:
+                            keyframes.append(int(round(sec * 1000.0)))
+                    if keyframes:
+                        return sorted(set(keyframes)), True
             except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                if proc.poll() is None:
+                    self._stop_process(proc)
                 return [], False
             finally:
+                if proc.poll() is None:
+                    self._stop_process(proc)
                 with self._keyframe_lock:
                     if self._keyframe_process is proc:
                         self._keyframe_process = None
@@ -1465,7 +1642,7 @@ class VideoConvertTab:
                     proc.stderr.close()
 
         try:
-            seconds_list = self.panel._extract_keyframes(path)
+            seconds_list = self.panel._extract_keyframes(path, cancel_check=cancel_check)
             kfs = sorted({int(round(s * 1000.0)) for s in seconds_list if s >= 0.0})
             return kfs, bool(kfs)
         except Exception:
@@ -1485,7 +1662,7 @@ class VideoConvertTab:
                 return
             try:
                 self.config = vc.build_batch_preset(metas, caps, preset)
-            except ValueError as exc:
+            except (ValueError, RuntimeError) as exc:
                 messagebox.showerror("Converter Vídeos", str(exc))
                 return
             self.active_preset = preset
@@ -1495,7 +1672,7 @@ class VideoConvertTab:
             return
         try:
             self.config = vc.build_preset(self.source_meta, caps, preset)
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             messagebox.showerror("Converter Vídeos", str(exc))
             return
         self.active_preset = preset
@@ -1557,6 +1734,54 @@ class VideoConvertTab:
             chosen_bps = self._bitrate_choices[idx]
             self._set_custom_config(replace(self.config, video_bps=chosen_bps))
 
+    def _codec_available_for_current(self, codec: vc.Codec) -> bool:
+        caps = self.current_caps()
+        if self.config is None:
+            return False
+        if self.is_batch_mode:
+            metas = [m for _, m in self._valid_batch_items()]
+            if not metas:
+                return False
+            shared = replace(self.config, codec=codec)
+            for meta in metas:
+                try:
+                    cfg, _ = vc.adapt_config_for_video(meta, caps, shared, preset=self.active_preset)
+                except (ValueError, RuntimeError):
+                    return False
+                if cfg.codec != codec:
+                    return False
+                if vc.copies_video(meta, cfg):
+                    continue
+                size = vc.target_resolution(meta, cfg)
+                try:
+                    choice = caps.resolve_choice(
+                        codec,
+                        duration_s=(meta.duration_ms or 0) / 1000.0,
+                        width=size.width,
+                        height=size.height,
+                    )
+                except (ValueError, RuntimeError):
+                    return False
+                if choice is None:
+                    return False
+            return True
+        if self.source_meta is None:
+            return False
+        candidate = replace(self.config, codec=codec)
+        if vc.copies_video(self.source_meta, candidate):
+            return True
+        try:
+            size = vc.target_resolution(self.source_meta, candidate)
+            choice = caps.resolve_choice(
+                codec,
+                duration_s=(self.source_meta.duration_ms or 0) / 1000.0,
+                width=size.width,
+                height=size.height,
+            )
+        except (ValueError, RuntimeError):
+            return False
+        return choice is not None
+
     def _on_codec_selected(self) -> None:
         if self._syncing_combos or self.is_busy() or self.config is None:
             return
@@ -1564,31 +1789,7 @@ class VideoConvertTab:
         if not (0 <= idx < len(self._codec_choices)):
             return
         next_codec = self._codec_choices[idx]
-        caps = self.current_caps()
-        if self.is_batch_mode:
-            metas = [m for _, m in self._valid_batch_items()]
-            max_dur = max(((m.duration_ms or 0) / 1000.0 for m in metas), default=0.0)
-            if caps.encoder(next_codec, duration_s=max_dur) is None:
-                self._set_custom_config(
-                    replace(
-                        self.config,
-                        codec=next_codec,
-                        short_edge=None,
-                        custom_width=None,
-                        custom_height=None,
-                        fps=None,
-                        video_bps=None,
-                        custom_values=False,
-                        auto_profile=vc.AutoProfile.ORIGINAL,
-                    )
-                )
-            else:
-                self._set_custom_config(replace(self.config, codec=next_codec))
-            return
-        if self.source_meta is None:
-            return
-        duration_s = (self.source_meta.duration_ms or 0) / 1000.0
-        if caps.encoder(next_codec, duration_s=duration_s) is None:
+        if not self._codec_available_for_current(next_codec):
             self._set_custom_config(
                 replace(
                     self.config,
@@ -1757,20 +1958,49 @@ class VideoConvertTab:
             metas = [m for _, m in self._valid_batch_items()]
             if not metas:
                 return
-            max_dur = max(((m.duration_ms or 0) / 1000.0 for m in metas), default=0.0)
-            if caps.encoder(cfg.codec, duration_s=max_dur) is None:
-                messagebox.showinfo("Converter Vídeos", "Recodificação indisponível para o codec selecionado.")
-                return
+            for meta in metas:
+                try:
+                    cfg_item, _ = vc.adapt_config_for_video(meta, caps, cfg, preset=self.active_preset)
+                except (ValueError, RuntimeError) as exc:
+                    messagebox.showinfo("Converter Vídeos", str(exc))
+                    return
+                if vc.copies_video(meta, cfg_item):
+                    continue
+                size = vc.target_resolution(meta, cfg_item)
+                try:
+                    choice = caps.resolve_choice(
+                        cfg_item.codec,
+                        duration_s=(meta.duration_ms or 0) / 1000.0,
+                        width=size.width,
+                        height=size.height,
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    messagebox.showinfo("Converter Vídeos", str(exc))
+                    return
+                if choice is None:
+                    messagebox.showinfo("Converter Vídeos", "Recodificação indisponível para o codec selecionado.")
+                    return
             original = None
             selected = None
         else:
             if self.source_meta is None:
                 return
             meta = self.source_meta
-            duration_s = (meta.duration_ms or 0) / 1000.0
-            if caps.encoder(cfg.codec, duration_s=duration_s) is None:
-                messagebox.showinfo("Converter Vídeos", "Recodificação indisponível para o codec selecionado.")
-                return
+            if not vc.copies_video(meta, cfg):
+                try:
+                    size = vc.target_resolution(meta, cfg)
+                    choice = caps.resolve_choice(
+                        cfg.codec,
+                        duration_s=(meta.duration_ms or 0) / 1000.0,
+                        width=size.width,
+                        height=size.height,
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    messagebox.showinfo("Converter Vídeos", str(exc))
+                    return
+                if choice is None:
+                    messagebox.showinfo("Converter Vídeos", "Recodificação indisponível para o codec selecionado.")
+                    return
             original = vc.resolutions(meta)[0]
             selected = vc.target_resolution(meta, cfg)
 
@@ -2000,8 +2230,17 @@ class VideoConvertTab:
         selected = vc.target_resolution(meta, cfg)
         copy = vc.copies_video(meta, cfg)
         duration_s = (meta.duration_ms or 0) / 1000.0
-        active_enc = caps.encoder(cfg.codec, duration_s=duration_s, width=selected.width, height=selected.height)
-        enc_available = active_enc is not None
+        active_enc = None
+        if copy:
+            enc_available = True
+        else:
+            try:
+                active_enc = caps.encoder(
+                    cfg.codec, duration_s=duration_s, width=selected.width, height=selected.height,
+                )
+            except (RuntimeError, ValueError):
+                active_enc = None
+            enc_available = active_enc is not None
 
         file_name = self.input_path.name if self.input_path else "Vídeo"
         self.source_title_var.set(file_name)
@@ -2082,22 +2321,31 @@ class VideoConvertTab:
             return
 
         if not metas or self.config is None:
-            self.source_info_var.set(f"Vídeos selecionados: {total_selected}\nNenhum vídeo válido lido.")
-            self._disable_all_controls("Nenhum vídeo válido para converter.")
+            if self._config_error:
+                self.source_info_var.set(f"Vídeos selecionados: {total_selected}\nErro: {self._config_error}")
+                self._disable_all_controls(f"Conversão indisponível: {self._config_error}")
+            else:
+                self.source_info_var.set(f"Vídeos selecionados: {total_selected}\nNenhum vídeo válido lido.")
+                self._disable_all_controls("Nenhum vídeo válido para converter.")
             self._refresh_batch_tree(plan_by_path={})
             return
 
         cfg = self.config
         caps = self.current_caps()
-        batch_est = vc.plan_batch(metas, caps, cfg, preset=self.active_preset)
+        try:
+            batch_est = vc.plan_batch(metas, caps, cfg, preset=self.active_preset)
+        except (RuntimeError, ValueError) as exc:
+            self._batch_plan = None
+            self._refresh_batch_tree(plan_by_path={})
+            self._disable_all_controls(f"Conversão indisponível: {exc}")
+            return
         self._batch_plan = batch_est
 
         self.source_info_var.set(vc.format_batch_info(metas))
 
-        max_dur = max(((m.duration_ms or 0) / 1000.0 for m in metas), default=0.0)
-        active_enc = caps.encoder(cfg.codec, duration_s=max_dur)
-        enc_available = active_enc is not None
+        item_encoders = [item.encoder_name for item in batch_est.items if not item.is_copy]
         any_recode = any(not item.is_copy for item in batch_est.items)
+        enc_available = all(bool(enc) for enc in item_encoders)
 
         self._style_presets(enabled=not busy, enc_available=enc_available)
 
@@ -2143,7 +2391,9 @@ class VideoConvertTab:
             self.audio_var.set(vc.format_audio_label(cfg.audio))
 
             speed_labels = [vc.format_speed_label(item) for item in self._speed_choices]
-            speed_ok = not busy and any_recode and vc.encoder_supports_speed(active_enc)
+            speed_ok = not busy and any_recode and all(
+                vc.encoder_supports_speed(enc) for enc in item_encoders if enc
+            )
             self.speed_combo.configure(values=speed_labels, state="readonly" if speed_ok else "disabled")
             self.speed_var.set(vc.format_speed_label(cfg.speed))
         finally:
@@ -2341,10 +2591,15 @@ class VideoConvertTab:
         caps = self.current_caps()
         candidates = self._parallel_candidates()
         can_use_files = len(candidates) >= 2
-        eligible = self._parallel_eligible(candidates, caps)
         cores = physical_cpu_count()
         logical = os.cpu_count() or cores
-        recommended = self._recommended_parallel(caps, cores)
+        eligible = False
+        recommended = vc.ParallelConfig()
+        try:
+            eligible = self._parallel_eligible(candidates, caps)
+            recommended = self._recommended_parallel(caps, cores)
+        except (RuntimeError, ValueError):
+            pass
         if choose_automatically and self.parallel_auto_var.get() and not busy:
             self.parallel_var.set(recommended.enabled)
             self.parallel_by_files_var.set(recommended.by_files)
@@ -2379,8 +2634,12 @@ class VideoConvertTab:
         else:
             self.parallel_feedback_label.grid_remove()
 
-        default = self._parallel_profile(caps, recommended, cores, logical)
-        active = self._parallel_profile(caps, self.current_parallel_config(), cores, logical)
+        try:
+            default = self._parallel_profile(caps, recommended, cores, logical)
+            active = self._parallel_profile(caps, self.current_parallel_config(), cores, logical)
+        except (RuntimeError, ValueError):
+            default = ("Indisponível", [])
+            active = ("Indisponível", [])
         if active[1]:
             self.threads_button.pack(side=RIGHT)
             self.threads_button.configure(state="disabled" if busy else "normal")
@@ -2498,10 +2757,22 @@ class VideoConvertTab:
         """Aloca destino unico na pasta de saida sem sobrescrever nem colidir no lote."""
         base_stem = vc.build_output_stem(source.name)
         output_dir = self.panel.output_dir
+        job = getattr(self.panel, "recovery_job", None)
         stem = base_stem
         index = 2
         while True:
             candidate = output_dir / f"{stem}.mp4"
+            if job is not None:
+                allocation_key = "output:" + str(output_dir) + stem + ".mp4"
+                if allocation_key in (job.state.get("paths") or {}):
+                    candidate = job.allocate(allocation_key, lambda: candidate)
+                    key = str(candidate).lower()
+                    if key not in reserved_lower:
+                        reserved_lower.add(key)
+                        return candidate
+                    stem = f"{base_stem}_{index}"
+                    index += 1
+                    continue
             key = str(candidate).lower()
             if key not in reserved_lower and not candidate.exists():
                 reserved_lower.add(key)
@@ -2708,7 +2979,7 @@ class VideoConvertTab:
                     item_speeds.pop(key, None)
                 return min(99, sum(item_percents.values()) // total), len(completed), sum(item_speeds.values())
 
-        def fail(source: Path, task_label: str, error: Exception) -> None:
+        def fail(source: Path, task_label: str, error: Exception, item: _BatchConversionItem | None = None) -> None:
             key = str(source)
             reason = _conversion_error_line(error)
             self._batch_errors[key] = reason
@@ -2718,6 +2989,8 @@ class VideoConvertTab:
             overall, _, _ = progress(key, 100)
             tracker.fail_task(task_label, reason)
             self.panel._append_log(f"Converter (lote) — erro em '{source.name}': {reason}")
+            if item is not None:
+                self.panel._discard_work_directory(item.staged.parent)
             self._post_ui(lambda: (
                 self._update_batch_row(key, status=f"Erro: {reason[:55]}", tag="failed",
                                        detail=f"{source.name} — Erro: {reason}"),
@@ -2729,14 +3002,21 @@ class VideoConvertTab:
             nonlocal segment_retries, segment_worker_limit, cpu_fallbacks
             if cancel_check():
                 raise Cancelled()
+            already_published = bool(result.get("already_published"))
             try:
-                out_bytes = item.staged.stat().st_size
-                self.panel._publish_completed_output(item.staged, item.output)
+                if already_published:
+                    if not item.output.is_file() or item.output.stat().st_size <= 0:
+                        raise RuntimeError("A saída publicada anteriormente não está mais disponível.")
+                    out_bytes = item.output.stat().st_size
+                else:
+                    out_bytes = item.staged.stat().st_size
+                    self.panel._publish_completed_output(item.staged, item.output)
             except Exception as exc:
                 if cancel_check():
                     raise Cancelled() from exc
-                fail(item.source, item.task_label, exc)
+                fail(item.source, item.task_label, exc, item)
                 return
+            self.panel._discard_work_directory(item.staged.parent)
             self._batch_outputs[item.key] = last_output = item.output
             total_orig_bytes += item.meta.size_bytes or 0
             total_out_bytes += out_bytes
@@ -2785,6 +3065,16 @@ class VideoConvertTab:
         def convert(item: _BatchConversionItem, workers: int, attempt: int) -> dict[str, Any]:
             if cancel_check():
                 raise Cancelled()
+            job = getattr(self.panel, "recovery_job", None)
+            if job is not None and job.is_published(item.output):
+                tracker.start(item.task_label, 100, "já publicado")
+                return {
+                    "encoder_used": item.encoder, "used_cpu_fallback": False,
+                    "used_seq_fallback": False, "ffmpeg_speed": None,
+                    "parallel_segments": None, "parallel_workers": None,
+                    "worker_limit": None, "retry_count": 0,
+                    "output_meta": item.meta, "already_published": True,
+                }
             item.staged.parent.mkdir(parents=True, exist_ok=True)
             detail = f"Tentativa {attempt}" if attempt > 1 else ""
             tracker.start(item.task_label, 0, detail)
@@ -2837,6 +3127,7 @@ class VideoConvertTab:
             for idx, (source, label) in enumerate(zip(sources, task_labels), start=1):
                 if cancel_check():
                     raise Cancelled()
+                work = None
                 try:
                     if not source.is_file():
                         raise FileNotFoundError(f"Arquivo não encontrado: {source.name}")
@@ -2858,6 +3149,8 @@ class VideoConvertTab:
                 except Exception as exc:
                     if cancel_check():
                         raise Cancelled() from exc
+                    if work is not None:
+                        self.panel._discard_work_directory(work)
                     fail(source, label, exc)
 
             batch_hw = next((item.encoder for item in prepared if vc.is_hardware_encoder(item.encoder)), None)
@@ -2874,7 +3167,7 @@ class VideoConvertTab:
                     retryable=lambda item, error: (_is_retryable_conversion_failure(error)
                                                    or _is_hardware_conversion_failure(error, item.encoder)),
                     on_retry=requeue,
-                    on_done=finish, on_failed=lambda item, exc: fail(item.source, item.task_label, exc),
+                    on_done=finish, on_failed=lambda item, exc: fail(item.source, item.task_label, exc, item),
                 )
             else:
                 for item in prepared:
@@ -2885,7 +3178,7 @@ class VideoConvertTab:
                     except Exception as exc:
                         if cancel_check():
                             raise Cancelled() from exc
-                        fail(item.source, item.task_label, exc)
+                        fail(item.source, item.task_label, exc, item)
             if cancel_check():
                 raise Cancelled()
         except Cancelled:
@@ -2897,7 +3190,6 @@ class VideoConvertTab:
         finally:
             tracker.live("")
             for item in prepared:
-                self._discard_partial(item.staged)
                 self.panel._remove_work_directory(item.staged.parent)
 
         succeeded = len(self._batch_outputs)
@@ -2998,6 +3290,7 @@ class VideoConvertTab:
                 if self.panel.cancel_event.is_set():
                     raise Cancelled() from exc
                 self._discard_partial(staged_output)
+                self._discard_parallel_parts(work_dir)
                 queue_failure = exc if isinstance(exc, _SegmentQueueFailure) else None
                 cause = queue_failure.cause if queue_failure else exc
                 if _is_terminal_conversion_failure(cause):
@@ -3087,6 +3380,20 @@ class VideoConvertTab:
         except OSError:
             pass
 
+    def _discard_parallel_parts(self, work_dir: Path) -> None:
+        try:
+            candidates = list(work_dir.glob("trechos_*"))
+        except OSError:
+            return
+        for parts_dir in candidates:
+            if parts_dir.is_symlink():
+                continue
+            is_junction = getattr(parts_dir, "is_junction", None)
+            if is_junction is not None and is_junction():
+                continue
+            if parts_dir.is_dir():
+                self.panel._discard_work_directory(parts_dir)
+
     def _run_sequential_with_cpu_fallback(
         self,
         *,
@@ -3130,7 +3437,9 @@ class VideoConvertTab:
                 progress_callback=progress_callback, speed_callback=speed_callback,
                 concurrent_process=concurrent_process, finalize_task=False,
             )
-            output_meta = self._validate_mp4_output(staged_output, config, tracker, validate_label=validate_label)
+            output_meta = self._validate_mp4_output(
+                staged_output, config, tracker, validate_label=validate_label, meta=meta,
+            )
             tracker.complete(task_label)
             return {"encoder_used": encoder, "used_cpu_fallback": selected_caps is not caps,
                     "ffmpeg_speed": speed, "output_meta": output_meta}
@@ -3335,13 +3644,15 @@ class VideoConvertTab:
         self._run_single_ffmpeg(
             command=vc.parallel_concat_arguments(
                 meta=meta, caps=caps, config=config, concat_list_path=str(list_file),
-                audio_source_input=str(source) if config.audio != vc.AudioMode.NONE else None,
+                audio_source_input=str(source),
                 output_path=str(staged_output), ffmpeg_bin=str(self.panel._ffmpeg()),
             ),
             tracker=tracker, task_label=concat_label, duration_s=duration_s, detail="",
             progress_callback=(lambda p: progress_callback(90 + int(p * 0.09))) if progress_callback else None,
         )
-        output_meta = self._validate_mp4_output(staged_output, config, tracker, validate_label=validate_label)
+        output_meta = self._validate_mp4_output(
+            staged_output, config, tracker, validate_label=validate_label, meta=meta, parallel=True,
+        )
         return {"encoder_used": encoder, "segments": len(segments), "workers": worker_count,
                 "worker_limit": worker_limit, "retry_count": retry_count, "output_meta": output_meta}
 
@@ -3361,11 +3672,11 @@ class VideoConvertTab:
         if self.panel.cancel_event.is_set():
             raise Cancelled()
         tracker.start(task_label, 0, detail)
-        cmd_index = tracker.command(command, probe=False, track_state=True)
+        progress_cmd = [command[0], "-stats_period", "0.1", "-progress", "pipe:1", "-nostats", *command[1:]]
+        cmd_index = tracker.command(progress_cmd, probe=False, track_state=True)
         if not progress_callback:
             self.panel._set_status(f"{task_label}...", 0)
 
-        progress_cmd = [command[0], "-stats_period", "0.1", "-progress", "pipe:1", "-nostats", *command[1:]]
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
             process = subprocess.Popen(
@@ -3485,6 +3796,8 @@ class VideoConvertTab:
         tracker: Any,
         *,
         validate_label: str | None = "Validando arquivo MP4",
+        meta: vc.VideoMeta | None = None,
+        parallel: bool = False,
     ) -> vc.VideoMeta:
         if validate_label:
             tracker.start(validate_label, 0)
@@ -3492,6 +3805,7 @@ class VideoConvertTab:
             raise Cancelled()
         if not staged_output.is_file() or staged_output.stat().st_size <= 0:
             raise RuntimeError("A conversão não produziu um arquivo válido.")
+        vc.validate_faststart(staged_output)
         result = self.probe_video_metadata(staged_output)
         tokens = [t.strip().lower() for t in (result.format_name or "").split(",") if t.strip()]
         if tokens and "mp4" not in tokens:
@@ -3500,6 +3814,38 @@ class VideoConvertTab:
             raise RuntimeError("A saída não possui duração válida.")
         if config.audio != vc.AudioMode.NONE and result.audio_index is None:
             raise RuntimeError("A saída não contém a faixa de áudio esperada.")
+        copy_video = bool(meta is not None and vc.copies_video(meta, config))
+        expected_codec = (meta.video_codec if copy_video else config.codec.stream).strip().lower()
+        actual_codec = (result.video_codec or "").strip().lower()
+        normalizado_real = vc.normalize_codec(actual_codec)
+        normalizado_esperado = vc.normalize_codec(expected_codec)
+        mesmo_codec = (
+            normalizado_real == normalizado_esperado
+            if normalizado_real and normalizado_esperado
+            else actual_codec == expected_codec
+        )
+        if expected_codec and not mesmo_codec:
+            raise RuntimeError(
+                f"O codec da saída ({actual_codec or 'desconhecido'}) diverge do esperado ({expected_codec})."
+            )
+        if meta is not None:
+            expected_rotation = meta.rotation % 360 if copy_video else 0
+            if result.rotation % 360 != expected_rotation:
+                detail = (
+                    "matriz de rotação residual no paralelo"
+                    if parallel and not copy_video
+                    else "rotação divergente"
+                )
+                raise RuntimeError(
+                    f"Saída com {detail}: side_data.rotation={result.rotation}, esperado {expected_rotation}."
+                )
+            expected_size = vc.resolutions(meta)[0] if copy_video else vc.target_resolution(meta, config)
+            actual_display = vc.resolutions(result)[0]
+            if (actual_display.width, actual_display.height) != (expected_size.width, expected_size.height):
+                raise RuntimeError(
+                    f"As dimensões exibidas da saída ({actual_display.width}x{actual_display.height}) "
+                    f"divergem do esperado ({expected_size.width}x{expected_size.height})."
+                )
         if validate_label:
             tracker.complete(validate_label)
         return result
@@ -3532,15 +3878,46 @@ class VideoConvertTab:
         except ValueError:
             return None
 
-    def _post_ui(self, callback) -> None:
-        if self._closed:
+    def _ensure_ui_poll(self) -> None:
+        if self._closed or getattr(self, "_ui_poll_after_id", None) is not None:
             return
         try:
-            self.root.after(0, callback)
+            self._ui_poll_after_id = self.root.after(UI_QUEUE_POLL_MS, self._poll_ui_queue)
         except Exception:
-            pass
+            self._ui_poll_after_id = None
+
+    def _poll_ui_queue(self) -> None:
+        self._ui_poll_after_id = None
+        if self._closed:
+            return
+        while True:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception as exc:
+                report = getattr(self.root, "report_callback_exception", None)
+                if report is not None:
+                    report(type(exc), exc, exc.__traceback__)
+        self._ensure_ui_poll()
+
+    def _post_ui(self, callback) -> None:
+        """Enfileira para a UI thread; NUNCA chama Tk no worker."""
+        if self._closed:
+            return
+        self._ui_queue.put(callback)
 
     def shutdown(self) -> None:
         self._closed = True
+        self._invalidate_probes()
         self._cancel_keyframe_scan()
         self._release_player()
+        after_id = getattr(self, "_ui_poll_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+            self._ui_poll_after_id = None

@@ -67,8 +67,6 @@ CATALOG: tuple[EncoderOption, ...] = (
     EncoderOption("amf", "AMF (AMD)", ENCODER_PATH_GPU, "hevc", "hevc_amf", 30),
     EncoderOption("cpu", "CPU", ENCODER_PATH_CPU, "h264", "libx264", 100),
     EncoderOption("cpu", "CPU", ENCODER_PATH_CPU, "hevc", "libx265", 100),
-    # Ultimo recurso: MPEG-4 Part 2 quando nao ha libx264 (compatibilidade).
-    EncoderOption("cpu-mpeg4", "CPU (compativel)", ENCODER_PATH_CPU, "h264", "mpeg4", 200),
 )
 
 CODEC_ALIASES = {

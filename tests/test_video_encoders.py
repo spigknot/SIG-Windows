@@ -44,7 +44,6 @@ GPU_HEVC = EncoderOption("nvenc", "NVENC (NVIDIA)", ENCODER_PATH_GPU, "hevc", "h
 GPU2_H264 = EncoderOption("qsv", "QSV (Intel)", ENCODER_PATH_GPU, "h264", "h264_qsv", 20)
 CPU_H264 = EncoderOption("cpu", "CPU", ENCODER_PATH_CPU, "h264", "libx264", 100)
 CPU_HEVC = EncoderOption("cpu", "CPU", ENCODER_PATH_CPU, "hevc", "libx265", 100)
-CPU_MPEG4 = EncoderOption("cpu-mpeg4", "CPU (compativel)", ENCODER_PATH_CPU, "h264", "mpeg4", 200)
 
 
 def method_source(name: str) -> str:
@@ -69,6 +68,9 @@ class CatalogTests(unittest.TestCase):
             self.assertIn(option.path, (ENCODER_PATH_GPU, ENCODER_PATH_CPU), option)
         chaves = [(option.key, option.codec) for option in CATALOG]
         self.assertEqual(len(chaves), len(set(chaves)), "catalogo com par repetido")
+
+    def test_catalogo_nao_anuncia_h264_com_encoder_mpeg4(self):
+        self.assertFalse(any(option.encoder == "mpeg4" or option.key == "cpu-mpeg4" for option in CATALOG))
 
     def test_gpu_preferida_na_ordem_de_prioridade(self):
         gpus = catalog_options(codec="h264", path=ENCODER_PATH_GPU)
@@ -147,10 +149,6 @@ class ResolveEncoderTests(unittest.TestCase):
 
     def test_sem_opcao_viavel_devolve_none(self):
         self.assertIsNone(resolve_encoder(codec="h264", path=ENCODER_PATH_CPU, available=[]))
-
-    def test_ultimo_recurso_mpeg4_so_quando_nao_ha_libx264(self):
-        escolha = resolve_encoder(codec="h264", path=ENCODER_PATH_CPU, available=[CPU_MPEG4])
-        self.assertEqual(escolha.option.encoder, "mpeg4")
 
 
 class HevcTagTests(unittest.TestCase):

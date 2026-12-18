@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,8 +12,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from sig_app import FfmpegToolsPanel, MediaProfile, VideoAcceleration  # noqa: E402
-from ffmpeg_tools_panel import CUT_MODE_COPY, CUT_MODE_REENCODE  # noqa: E402
+from ffmpeg_tools_panel import (  # noqa: E402
+    CUT_MODE_COPY,
+    CUT_MODE_REENCODE,
+    PreviewSelection,
+    selection_crop_filter,
+    selection_crop_pixels,
+)
+from video_conversion import meta_from_media_profile  # noqa: E402
 from video_encoders import EncoderOption  # noqa: E402
+
+FFMPEG = ROOT / "dist" / "ffmpeg.exe"
+FFMPEG_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 class FfmpegToolsLogicTests(unittest.TestCase):
@@ -93,7 +105,9 @@ class FfmpegToolsLogicTests(unittest.TestCase):
         self.assertTrue(profile.has_video)
         self.assertEqual(profile.width, 1920)
         self.assertEqual(profile.height, 1080)
-        self.assertEqual(profile.rotation, 90)
+        # Tag legado `rotate` é horário; a convenção interna (matriz de exibição)
+        # é anti-horária, então 90° horário vira 270° anti-horário.
+        self.assertEqual(profile.rotation, 270)
         # Bitrate total 6000k - 192k audio = 5808k (muito superior a 1M)
         self.assertEqual(profile.video_bitrate, "5808k")
 
@@ -1086,7 +1100,8 @@ class FfmpegToolsLogicTests(unittest.TestCase):
             "  Stream #0:1: Audio: aac, 48000 Hz, stereo, 128 kb/s\n"
             "  Stream #0:2: Audio: aac, 48000 Hz, stereo, 128 kb/s\n"
             "  Stream #0:3: Subtitle: subrip\n"
-            "  Stream #0:4: Attachment: ttf\n"
+            "  Stream #0:4: Data: bin_data\n"
+            "  Stream #0:5: Attachment: ttf\n"
         )
         panel = object.__new__(FfmpegToolsPanel)
         panel._ffmpeg = lambda: Path("ffmpeg.exe")
@@ -1094,9 +1109,13 @@ class FfmpegToolsLogicTests(unittest.TestCase):
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="", stderr=fake_output)
             profile = panel._probe_media(Path("video.mkv"))
+        self.assertEqual(profile.video_streams, 1)
         self.assertEqual(profile.audio_streams, 2)
         self.assertEqual(profile.subtitle_streams, 1)
         self.assertEqual(profile.data_streams, 1)
+        self.assertEqual(profile.attachment_streams, 1)
+        self.assertEqual(profile.video_index, 0)
+        self.assertEqual(profile.audio_index, 1)
 
     def test_probe_media_prefers_display_matrix_over_legacy_rotate_tag(self):
         fake_output = (
@@ -1456,6 +1475,131 @@ class FfmpegToolsLogicTests(unittest.TestCase):
         command = panel._execute.call_args[0][0]
         self.assertIn("-an", command)
         self.assertIn("copy", command)
+
+    def test_rotated_media_size_applies_display_matrix_before_ui_filters(self):
+        def profile(rotation: int) -> MediaProfile:
+            return MediaProfile(
+                10.0, False, 1920, 1080, "30", "1M", "128k", 48000, 2, "stereo",
+                rotation=rotation,
+            )
+
+        self.assertEqual(FfmpegToolsPanel._rotated_media_size(profile(90), ""), (1080, 1920))
+        self.assertEqual(FfmpegToolsPanel._rotated_media_size(profile(270), "hflip"), (1080, 1920))
+        self.assertEqual(FfmpegToolsPanel._rotated_media_size(profile(90), "transpose=1"), (1920, 1080))
+        self.assertEqual(FfmpegToolsPanel._rotated_media_size(profile(270), "transpose=2"), (1920, 1080))
+        self.assertEqual(FfmpegToolsPanel._rotated_media_size(profile(180), "transpose=1"), (1080, 1920))
+        self.assertEqual(FfmpegToolsPanel._rotated_media_size(profile(0), "transpose=1"), (1080, 1920))
+
+    def test_probe_media_extracts_real_stream_indices_ignoring_attached_pic(self):
+        fake_output = (
+            "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'amostra.mp4':\n"
+            "  Duration: 00:00:10.00, start: 0.000000, bitrate: 1500 kb/s\n"
+            "  Stream #0:0[0x1](und): Video: mjpeg (Baseline), yuvj420p(pc), 500x500 [SAR 1:1 DAR 1:1], 90k tbr, 90k tbn (attached pic)\n"
+            "  Stream #0:1[0x2](und): Video: h264 (High), yuv420p(progressive), 1920x1080, 30 fps, 30 tbr, 15360 tbn (default)\n"
+            "  Stream #0:2[0x3](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 192 kb/s (default)\n"
+            "  Stream #0:3[0x4](und): Subtitle: mov_text (tx3g), 0 kb/s (default)\n"
+            "  Stream #0:4[0x5](und): Data: bin_data (text/plain), 5 kb/s\n"
+            "  Stream #0:5[0x6]: Attachment: ttf\n"
+        )
+        panel = object.__new__(FfmpegToolsPanel)
+        panel._ffmpeg = lambda: Path("ffmpeg.exe")
+        panel._record_ffmpeg_command = lambda _command, **_kwargs: None
+        with patch("subprocess.run", return_value=MagicMock(stdout="", stderr=fake_output, returncode=0)):
+            profile = panel._probe_media(Path("amostra.mp4"))
+
+        self.assertTrue(profile.has_video)
+        self.assertEqual(profile.video_index, 1)
+        self.assertEqual(profile.audio_index, 2)
+        self.assertEqual(profile.video_streams, 1)
+        self.assertEqual(profile.audio_streams, 1)
+        self.assertEqual(profile.subtitle_streams, 1)
+        self.assertEqual(profile.data_streams, 1)
+        self.assertEqual(profile.attachment_streams, 1)
+
+        meta = meta_from_media_profile(profile, size_bytes=2048, format_name="mp4")
+        self.assertEqual(meta.video_index, 1)
+        self.assertEqual(meta.audio_index, 2)
+
+    def test_join_rotation_question_uses_selected_base_and_shows_direction(self):
+        panel = object.__new__(FfmpegToolsPanel)
+        rotated = MediaProfile(
+            5.0, True, 1920, 1080, "30", "1M", "128k", 48000, 2, "stereo",
+            rotation=90, video_codec="h264",
+        )
+        straight = MediaProfile(
+            10.0, True, 1920, 1080, "30", "1M", "128k", 48000, 2, "stereo",
+            video_codec="h264",
+        )
+        paths = [Path("girado.mp4"), Path("reto.mp4")]
+
+        question = panel._join_rotation_question(paths, [rotated, straight], reencode_mp4=True)
+
+        self.assertIsNotNone(question)
+        # "Automático" escolhe o clipe mais longo (reto): a saída anunciada
+        # precisa ser a dimensão exibida da base real, não a do primeiro clipe.
+        self.assertIn("1920x1080", question["options"][0]["detail"])
+        self.assertNotIn("1080x1920", question["options"][0]["detail"])
+        self.assertIn("sentido anti-horário", question["message"])
+        self.assertIn("90° no sentido anti-horário", question["options"][1]["label"])
+
+        first = panel._join_rotation_question(
+            paths, [rotated, straight], reencode_mp4=True, profile_choice="Primeiro clipe",
+        )
+        self.assertIn("1080x1920", first["options"][0]["detail"])
+
+    @unittest.skipUnless(FFMPEG.is_file(), "dist/ffmpeg.exe indisponível")
+    def test_rotated_source_real_crop_uses_display_geometry(self):
+        def run_ffmpeg(*args: str, capture: bool = False):
+            return subprocess.run(
+                [str(FFMPEG), "-hide_banner", "-loglevel", "error", "-y", *args],
+                check=True,
+                capture_output=capture,
+                creationflags=FFMPEG_FLAGS,
+                timeout=60,
+            )
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            work = Path(directory)
+            base = work / "base.mp4"
+            rotated = work / "rotated.mp4"
+            # Quadrantes: esquerda/top vermelho, direita/top verde,
+            # esquerda/baixo azul, direita/baixo amarelo.
+            run_ffmpeg(
+                "-f", "lavfi", "-i", "color=c=red:s=160x120:r=10:d=1",
+                "-f", "lavfi", "-i", "color=c=lime:s=160x120:r=10:d=1",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x120:r=10:d=1",
+                "-f", "lavfi", "-i", "color=c=yellow:s=160x120:r=10:d=1",
+                "-filter_complex",
+                "[0:v][1:v]hstack[top];[2:v][3:v]hstack[bottom];"
+                "[top][bottom]vstack,format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", str(base),
+            )
+            # Giro de 90° horário na matriz: o quadro decodificado vira 240x320.
+            run_ffmpeg("-display_rotation:v:0", "-90", "-i", str(base), "-c", "copy", str(rotated))
+
+            panel = object.__new__(FfmpegToolsPanel)
+            panel._ffmpeg = lambda: FFMPEG
+            panel._record_ffmpeg_command = lambda *_args, **_kwargs: None
+            media = panel._probe_media(rotated)
+
+            self.assertEqual(media.rotation, 270)
+            width, height = FfmpegToolsPanel._rotated_media_size(media, "")
+            self.assertEqual((width, height), (240, 320))
+            selection = PreviewSelection(0.5, 0.0, 1.0, 0.5)
+            crop = selection_crop_pixels(selection, width, height)
+            self.assertEqual(crop, (120, 0, 120, 160))
+
+            decoded = run_ffmpeg(
+                "-i", str(rotated), "-vf", selection_crop_filter(crop),
+                "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                capture=True,
+            ).stdout
+            # 120x160 RGB: o quadrante superior direito EXIBIDO é o vermelho.
+            self.assertEqual(len(decoded), 120 * 160 * 3)
+            red, green, blue = decoded[:3]
+            self.assertGreater(red, 180)
+            self.assertLess(green, 80)
+            self.assertLess(blue, 80)
 
 
 if __name__ == "__main__":

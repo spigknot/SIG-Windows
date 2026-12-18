@@ -16,6 +16,37 @@ import subprocess
 import wave
 from pathlib import Path
 
+# Sonda nunca pode prender o worker para sempre (arquivo em rede/corrompido).
+PROBE_TIMEOUT_SECONDS = 20.0
+
+
+def stop_process(process: subprocess.Popen, *, grace: float = 2.0) -> None:
+    """Encerra e AGUARDA o filho: terminate -> wait -> kill -> wait.
+
+    Chamar apenas em threads de trabalho (nunca no thread do Tk). O
+    `subprocess.run(timeout=...)` já faz isso internamente; este helper é para
+    os Popen com leitura/espera em loop (keyframes, sondas canceláveis).
+    """
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+
 
 def wav_duration_seconds(path: Path) -> float | None:
     """Duracao de um WAV pelo CABECALHO (nao abre/decodifica o audio).
@@ -33,15 +64,21 @@ def wav_duration_seconds(path: Path) -> float | None:
         return None
 
 
-def _run(command: list[str]) -> str:
-    resultado = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+def _run(command: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS) -> str:
+    try:
+        resultado = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired:
+        # subprocess.run já mata e aguarda o filho ao estourar o timeout.
+        # Devolver vazio mantém o contrato de "não medido" (0.0/None).
+        return ""
     return (resultado.stderr or "") + (resultado.stdout or "")
 
 

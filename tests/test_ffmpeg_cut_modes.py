@@ -71,14 +71,15 @@ def painel_smartcut():
     panel.keyframes = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     panel._get_ffprobe = lambda: Path("ffprobe.exe")
     def execute(command, *_args, **_kwargs):
-        Path(command[-1]).write_bytes(b"staged")
+        Path(command[-1]).write_bytes(b'\0\0\0\x08moov\0\0\0\x0emdatstaged')
     panel._execute = MagicMock(side_effect=execute)
     panel._smart_join_validate_piece = MagicMock()
     panel._smart_join_encoded_delay = lambda _p: 0.0
     panel._smart_join_validate_decoded_junction = MagicMock()
     panel._smartcut_validate_audio = MagicMock()
     def probe(path, packets=False, **_kwargs):
-        stream = {"codec_name": "h264", "r_frame_rate": "25", "start_time": "0", "has_b_frames": 0}
+        stream = {"codec_type": "video", "width": 1920, "height": 1080, "codec_name": "h264",
+                  "r_frame_rate": "25", "start_time": "0", "has_b_frames": 0}
         if str(path) == "entrada.mp4":
             times = [i / 25 for i in range(250)]
         else:
@@ -242,7 +243,7 @@ class SmartCutFlowTests(unittest.TestCase):
         output.write_bytes(b"previous valid export")
         panel._smartcut_validate_audio.side_effect = RuntimeError("invalid audio")
         panel._cut_video_smartcut(Path("entrada.mp4"), output, 1.4, 4.6, midia())
-        self.assertEqual(output.read_bytes(), b"staged")
+        self.assertEqual(output.read_bytes(), b'\0\0\0\x08moov\0\0\0\x0emdatstaged')
         self.assertTrue(
             any("Arquivo concluído com aviso" in str(chamada) and "invalid audio" in str(chamada)
                 for chamada in panel._append_log.call_args_list)
@@ -255,6 +256,41 @@ class SmartCutFlowTests(unittest.TestCase):
         showwarning.assert_called_once()
         self.assertIn("invalid audio", showwarning.call_args[0][1])
         self.assertEqual(list(panel.output_dir.iterdir()), [output])
+
+    def test_final_profile_divergence_is_reported_even_with_correct_timestamps(self):
+        for field, value in [('codec_name', 'mpeg4'), ('width', 1080),
+                             ('side_data_list', [{'rotation': 180}])]:
+            with self.subTest(field=field):
+                panel = painel_smartcut()
+                panel.root = _RootStub()
+                probe = panel._smart_join_probe
+                def changed(path, **options):
+                    info = probe(path, **options)
+                    if not options.get('packets'):
+                        info['streams'][0].update(codec_type='video', width=1920, height=1080)
+                        info['streams'][0][field] = value
+                    return info
+                panel._smart_join_probe = changed
+                output = panel.output_dir / 'saida.mp4'
+                panel._cut_video_smartcut(Path('entrada.mp4'), output, 1.4, 4.6, midia())
+                self.assertTrue(output.exists())
+                self.assertIn('Perfil de vídeo divergente', str(panel._append_log.call_args_list))
+
+    def test_reencode_validates_crop_and_zero_rotation(self):
+        panel = painel_smartcut()
+        panel.root = _RootStub()
+        panel._execute_video = lambda _, build, **kw: panel._execute(build(panel.acceleration))
+        probe = panel._smart_join_probe
+        def changed(path, **options):
+            if str(path) == 'entrada.mp4':
+                return probe(path, **options)
+            return {'streams': [{'codec_type': 'video', 'codec_name': 'h264', 'width': 320,
+                                 'height': 480, 'side_data_list': [{'rotation': 180}]}],
+                    'packets': [{'pts_time': str(i / 25)} for i in range(80)]}
+        panel._smart_join_probe = changed
+        panel._cut_video_precise(Path('entrada.mp4'), panel.output_dir / 'saida.mp4', 1.4, 4.6,
+                                 midia(rotation=90), crop=(0, 0, 320, 480))
+        self.assertIn('esperado h264 320x480 giro 0°', str(panel._append_log.call_args_list))
 
     def test_cancel_after_mux_preserves_existing_output(self):
         panel = painel_smartcut()

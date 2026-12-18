@@ -136,7 +136,7 @@ repositório.
 
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
-| `src/video_conversion.py` | ~2,5k | Regras puras do Converter (metadados, presets, estimativas, comandos FFmpeg, concorrência/threads, estatísticas). |
+| `src/video_conversion.py` | ~2,5k | Regras do Converter (metadados, presets, estimativas, comandos FFmpeg, concorrência/threads, estatísticas) e verificação de faststart. [Contratos de mídia](docs/agents/design-ffmpeg-auditoria.md). |
 | `src/smart_join_planner.py` | 361 | Plano puro do SmartJoin (porta do `SmartJoinPlanner.kt`): perfis, junções, alvo e compatibilidade. |
 | `src/video_encoders.py` | 185 | Catálogo de encoders e escolha GPU/CPU → encoder concreto, com motivo. |
 | `src/ffmpeg_recovery.py` | 145 | Checkpoints locais de retomada das ferramentas FFmpeg (reusa só etapas concluídas). |

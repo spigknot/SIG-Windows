@@ -115,8 +115,9 @@ class JoinRotationQuestionTests(unittest.TestCase):
         self.assertIsNotNone(question)
         preserve_keys = [option["key"] for option in question["options"] if option["key"].startswith("preserve:")]
         self.assertEqual(preserve_keys, ["preserve:0", "preserve:1"])
-        self.assertIn("-90°", question["options"][1]["label"])
-        self.assertIn("90°", question["options"][2]["label"])
+        self.assertIn("90° no sentido horário", question["options"][1]["label"])
+        self.assertIn("90° no sentido anti-horário", question["options"][2]["label"])
+        self.assertNotIn("-90°", question["message"])
         self.assertFalse(question["mixed_display"])
 
     def test_mixed_display_flags_warning(self):

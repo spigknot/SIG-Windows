@@ -61,6 +61,8 @@ import smart_insert_planner
 import smart_insert_flac
 import smart_insert_wave
 from ffmpeg_recovery import RecoveryJob
+from media_probe import stop_process as _stop_process
+import video_conversion as vc
 from video_convert_tab import VideoConvertTab
 from video_encoders import (
     CATALOG,
@@ -118,6 +120,11 @@ PREVIEW_SPEED_VALUES = (0.25, 0.5, 1.0, 2.0, 4.0)
 FFMPEG_SIDEBAR_WIDTH = 252
 WAVEFORM_POINTS = 1200
 WAVEFORM_SAMPLE_RATE = 8000
+
+# Limites de sondas: arquivo lento/corrompido não pode prender o worker para sempre.
+MEDIA_PROBE_TIMEOUT_SECONDS = 30.0
+KEYFRAME_SCAN_TIMEOUT_SECONDS = 120.0
+SMART_JOIN_PROBE_TIMEOUT_SECONDS = 120.0
 
 # Modos de corte da aba Cortar (na ordem exibida; SmartCut é o padrão).
 CUT_MODE_SMART = "SmartCut"
@@ -770,6 +777,12 @@ class MediaProfile:
     container_start_seconds: float = 0.0
     audio_sample_fmt: str = ""
     audio_bits_per_raw_sample: int = 0
+    # Contagens e índices reais dos streams lidos por `_probe_media` (ffmpeg -i).
+    # `video_streams` ignora capas `(attached pic)`; `data_streams` não soma anexos.
+    video_streams: int = 0
+    attachment_streams: int = 0
+    video_index: int | None = None
+    audio_index: int | None = None
 
     # Mantém compatibilidade com as rotinas existentes que tratam o perfil como tupla.
     def __iter__(self):
@@ -1506,6 +1519,9 @@ class ToolResultCard:
 class FfmpegToolsPanel:
     """Ferramentas locais do FFmpeg, independentes da fila de transcricao."""
 
+    # Serializa apenas a última operação de filesystem com o pedido de cancelamento.
+    _publication_lock = threading.Lock()
+
     TRANSITIONS = (
         "Fade in/out",
         "Fundir",
@@ -1784,9 +1800,19 @@ class FfmpegToolsPanel:
         self.preview_generation = 0
         self.preview_shutting_down = False
         self.preview_poll_after_id = None
+        # Sondas de seleção: o worker só enfileira; a UI faz o poll via after.
+        self._media_probe_queue: queue.Queue = queue.Queue()
+        self._media_probe_generation = 0
+        self._media_probe_pending = 0
+        self._media_probe_after_id = None
+        self._media_probe_pending_tool: str | None = None
 
         self._build(parent)
         self.recovery_job = None
+        self._ffmpeg_tab_visible = False
+        self._recovery_offer_callback = self._offer_ffmpeg_recovery
+        self.parent.bind("<Map>", self._on_ffmpeg_tab_opened, add="+")
+        self.parent.bind("<Unmap>", self._on_ffmpeg_tab_closed, add="+")
         self.preview_poll_after_id = self.root.after(PREVIEW_FRAME_INTERVAL_MS, self._poll_preview_frames)
         threading.Thread(target=self._load_available_accelerations, daemon=True).start()
 
@@ -2748,9 +2774,16 @@ class FfmpegToolsPanel:
         )
         self.cut_stream_policy_combo.pack(fill=X)
         create_tooltip(self.cut_stream_policy_combo, self.cut_stream_policy_var.get)
+        self.cut_stream_policy_combo.bind("<<ComboboxSelected>>", lambda _event: self._update_cut_controls())
         self.cut_audio_hint_var = StringVar(master=self.root, value="")
         ttk.Label(sidebar, textvariable=self.cut_audio_hint_var, style="Muted.TLabel",
                   wraplength=FFMPEG_SIDEBAR_WIDTH - 16).pack(fill=X, pady=(4, 0))
+        self.cut_stream_hint_var = StringVar(master=self.root, value="")
+        self.cut_stream_hint_label = ttk.Label(
+            sidebar, textvariable=self.cut_stream_hint_var, style="Muted.TLabel",
+            wraplength=FFMPEG_SIDEBAR_WIDTH - 16, foreground="#a65300",
+        )
+        self.cut_stream_hint_label.pack(fill=X, pady=(4, 0))
         self._attach_tool_result_card("cut", sidebar, default_open_label="Abrir vídeo")
         self._output_buttons(output)
         self._output_path_row(output)
@@ -2846,6 +2879,12 @@ class FfmpegToolsPanel:
         self.rotate_device_limit_var = StringVar(value="")
         self.rotate_device_limit_label = ttk.Label(sidebar, textvariable=self.rotate_device_limit_var,
                                                    foreground="#b3261e", wraplength=FFMPEG_SIDEBAR_WIDTH - 16)
+        self.rotate_stream_hint_var = StringVar(master=self.root, value="")
+        self.rotate_stream_hint_label = ttk.Label(
+            sidebar, textvariable=self.rotate_stream_hint_var, style="Muted.TLabel",
+            wraplength=FFMPEG_SIDEBAR_WIDTH - 16, foreground="#a65300",
+        )
+        self.rotate_stream_hint_label.pack(fill=X, pady=(4, 0))
         self._attach_tool_result_card("rotate", sidebar, default_open_label="Abrir vídeo")
         self._output_buttons(output)
         self._output_path_row(output)
@@ -2949,6 +2988,12 @@ class FfmpegToolsPanel:
             (self.join_audio_policy_combo, self.join_audio_policy_var),
         ):
             create_tooltip(combo, variable.get)
+        self.join_stream_hint_var = StringVar(master=self.root, value="")
+        self.join_stream_hint_label = ttk.Label(
+            sidebar, textvariable=self.join_stream_hint_var, style="Muted.TLabel",
+            wraplength=FFMPEG_SIDEBAR_WIDTH - 16, foreground="#a65300",
+        )
+        self.join_stream_hint_label.pack(fill=X, pady=(4, 0))
         self._attach_tool_result_card(
             "join", sidebar, default_open_label="Abrir vídeo", on_layout_change=self._fit_join_list,
         )
@@ -3117,6 +3162,9 @@ class FfmpegToolsPanel:
             self.cut_stream_policy_var.set("Vídeo e áudio")
         self._refresh_encoder_control_state()
         self._refresh_effective_encoder_label()
+        stream_hint = getattr(self, "cut_stream_hint_var", None)
+        if stream_hint is not None:
+            stream_hint.set(self._cut_stream_summary())
 
     def _current_tool_uses_video_encoder(self) -> bool:
         tool = self.active_tool_var.get()
@@ -3266,6 +3314,30 @@ class FfmpegToolsPanel:
 
     def _resolve_task_encoder(self, tool: str) -> VideoAcceleration | None:
         """Escolhe o encoder da tarefa (GPU/CPU + codec + duração) e explica no log."""
+        if tool == "Converter Vídeos":
+            ctrl = getattr(self, "convert_tab_controller", None)
+            if ctrl is not None and ctrl.uses_video_encoder():
+                try:
+                    escolhas = ctrl.task_encoder_choices()
+                except (RuntimeError, ValueError) as error:
+                    self._log_encoder_choice(f"Encoder de vídeo indisponível: {error}")
+                    return None
+                if not escolhas:
+                    self._log_encoder_choice(
+                        "Nenhum encoder de vídeo disponível para esta tarefa; mantendo a escolha anterior."
+                    )
+                    return None
+                vistos: set[tuple[str, str, str]] = set()
+                for escolha in escolhas:
+                    chave = (escolha.option.key, escolha.option.encoder, escolha.reason)
+                    if chave in vistos:
+                        continue
+                    vistos.add(chave)
+                    self._log_encoder_choice(
+                        f"Encoder de vídeo: {escolha.option.label} ({escolha.option.encoder}) — {escolha.reason}"
+                    )
+                primeira = escolhas[0].option
+                return VideoAcceleration(primeira.key, primeira.label, primeira.encoder)
         codec, segundos = self._task_codec_and_seconds(tool)
         escolha = resolve_encoder(
             codec=codec,
@@ -3284,6 +3356,19 @@ class FfmpegToolsPanel:
         )
         return VideoAcceleration(escolha.option.key, escolha.option.label, escolha.option.encoder)
 
+    def _show_effective_encoder_choices(self, etiqueta, escolhas) -> None:
+        if not escolhas or all(escolha.option.path == ENCODER_PATH_GPU for escolha in escolhas):
+            etiqueta.pack_forget()
+            return
+        textos: list[str] = []
+        for escolha in escolhas:
+            texto = f"{escolha.option.label} ({escolha.option.encoder}): {escolha.reason}"
+            if texto not in textos:
+                textos.append(texto)
+        self.encoder_effective_var.set("→ " + " · ".join(textos))
+        if not etiqueta.winfo_ismapped():
+            etiqueta.pack(side=RIGHT, padx=(12, 4), pady=(4, 0))
+
     def _refresh_effective_encoder_label(self) -> None:
         """Mostra no topo quando a escolha automática não é a "esperada" (ex.: CPU no modo GPU)."""
         if not hasattr(self, "encoder_effective_label"):
@@ -3294,6 +3379,18 @@ class FfmpegToolsPanel:
         if self._encoder_path() != ENCODER_PATH_GPU:
             etiqueta.pack_forget()
             return
+        if self.active_tool_var.get() == "Converter Vídeos":
+            ctrl = getattr(self, "convert_tab_controller", None)
+            if ctrl is not None:
+                try:
+                    escolhas = ctrl.task_encoder_choices()
+                except (RuntimeError, ValueError) as error:
+                    self.encoder_effective_var.set(f"→ {error}")
+                    if not etiqueta.winfo_ismapped():
+                        etiqueta.pack(side=RIGHT, padx=(12, 4), pady=(4, 0))
+                    return
+                self._show_effective_encoder_choices(etiqueta, escolhas)
+                return
         codec, segundos = self._task_codec_and_seconds(self.active_tool_var.get())
         escolha = resolve_encoder(
             codec=codec,
@@ -3302,12 +3399,7 @@ class FfmpegToolsPanel:
             advanced=self._advanced_key(),
             seconds=segundos,
         )
-        if escolha is None or escolha.option.path == ENCODER_PATH_GPU:
-            etiqueta.pack_forget()
-            return
-        self.encoder_effective_var.set(f"→ {escolha.option.label} ({escolha.option.encoder}): {escolha.reason}")
-        if not etiqueta.winfo_ismapped():
-            etiqueta.pack(side=RIGHT, padx=(12, 4), pady=(4, 0))
+        self._show_effective_encoder_choices(etiqueta, [escolha] if escolha is not None else [])
 
     def _refresh_encoder_control_state(self) -> None:
         uses_video_encoder = self._current_tool_uses_video_encoder()
@@ -3533,10 +3625,16 @@ class FfmpegToolsPanel:
         self._refresh_rotate_device_limit()
         self._refresh_rotate_thumbnail()
         self._refresh_encoder_control_state()
+        stream_hint = getattr(self, "rotate_stream_hint_var", None)
+        if stream_hint is not None:
+            stream_hint.set(self._rotate_stream_summary())
 
     def _on_rotate_transform_changed(self) -> None:
         self._refresh_rotate_thumbnail()
         self._refresh_encoder_control_state()
+        stream_hint = getattr(self, "rotate_stream_hint_var", None)
+        if stream_hint is not None:
+            stream_hint.set(self._rotate_stream_summary())
 
     def _refresh_rotate_device_limit(self) -> None:
         # FFmpeg não expõe uma API confiável de sessões simultâneas para NVENC,
@@ -3628,6 +3726,9 @@ class FfmpegToolsPanel:
 
         self._update_join_advanced_controls(known_profiles, is_audio_only)
         self._update_join_transition_markers()
+        stream_hint = getattr(self, "join_stream_hint_var", None)
+        if stream_hint is not None:
+            stream_hint.set(self._join_stream_summary())
         if hasattr(self, "join_sidebar"):
             self.root.after_idle(self._fit_join_list)
 
@@ -3670,6 +3771,7 @@ class FfmpegToolsPanel:
         )
         multiple_tracks = any(
             profile.audio_streams > 1 or profile.subtitle_streams or profile.data_streams
+            or profile.attachment_streams
             for profile in profiles
         )
         rows = (
@@ -3923,8 +4025,17 @@ class FfmpegToolsPanel:
 
     def _activate_preview(self, source: Path, canvas: Canvas, timeline: RangeTimeline,
                           current_var: StringVar, button, tool: str, media: MediaProfile | None = None) -> None:
+        if media is None:
+            # A sonda NUNCA roda no thread do Tk: quem chamou deve passar o
+            # perfil; se não passou, ele chega pelo mesmo canal assíncrono.
+            def ready(profile: MediaProfile) -> None:
+                active_key = self.PREVIEW_TOOL_KEYS.get(self._active_tool_label())
+                if active_key is not None and active_key != tool:
+                    return
+                self._activate_preview(source, canvas, timeline, current_var, button, tool, profile)
+            self._start_media_probe(source, ready)
+            return
         self._stop_preview()
-        media = media or self._probe_media(source)
         duration = media.duration
         timeline.set_media(duration)
         current_var.set(self._clock(0))
@@ -3952,10 +4063,16 @@ class FfmpegToolsPanel:
 
     @staticmethod
     def _rotated_media_size(media: MediaProfile, filters: str) -> tuple[int, int]:
-        """Proporção EXIBIDA da mídia: 90/270 giram o quadro (largura <-> altura)."""
+        """Proporção EXIBIDA: matriz de exibição e depois filtros da UI.
+
+        O FFmpeg autorrota o quadro pela display matrix antes dos filtros; por
+        isso a base é o tamanho exibido (`_cut_display_size`) e só então o
+        transpose da UI troca largura e altura.
+        """
+        width, height = FfmpegToolsPanel._cut_display_size(media)
         if "transpose=1" in filters or "transpose=2" in filters:
-            return media.height, media.width
-        return media.width, media.height
+            return height, width
+        return width, height
 
     @staticmethod
     def _cut_display_size(media: MediaProfile) -> tuple[int, int]:
@@ -5015,55 +5132,172 @@ class FfmpegToolsPanel:
         except queue.Empty:
             pass
 
+    # --- Sondas de mídia assíncronas (o thread do Tk nunca espera FFmpeg) -----
+
+    def _invalidate_media_probes(self) -> None:
+        self._media_probe_generation = getattr(self, "_media_probe_generation", 0) + 1
+        self._media_probe_pending_tool = None
+
+    def _ensure_media_probe_poll(self) -> None:
+        if getattr(self, "_media_probe_after_id", None) is not None:
+            return
+        try:
+            self._media_probe_after_id = self.root.after(25, self._poll_media_probes)
+        except Exception:
+            self._media_probe_after_id = None
+
+    def _handle_media_probe_error(self, source: Path, error: Exception) -> None:
+        if isinstance(error, Cancelled):
+            return
+        self._append_log(f"Não foi possível ler '{source.name}': {error}")
+        messagebox.showerror("sig", f"Não foi possível ler '{source.name}':\n{error}")
+
+    def _poll_media_probes(self) -> None:
+        self._media_probe_after_id = None
+        queue_ = getattr(self, "_media_probe_queue", None)
+        if queue_ is None:
+            return
+        while True:
+            try:
+                generation, source, result, error, on_ready, on_error = queue_.get_nowait()
+            except queue.Empty:
+                break
+            self._media_probe_pending = max(0, getattr(self, "_media_probe_pending", 0) - 1)
+            if generation != getattr(self, "_media_probe_generation", 0):
+                continue
+            self._media_probe_pending_tool = None
+            try:
+                if error is not None:
+                    if on_error is not None:
+                        on_error(error)
+                    else:
+                        self._handle_media_probe_error(source, error)
+                elif on_ready is not None:
+                    on_ready(result)
+            except Exception as exc:
+                self._handle_media_probe_error(source, exc)
+        if getattr(self, "_media_probe_pending", 0) > 0:
+            self._ensure_media_probe_poll()
+
+    def _start_media_probe(self, source: Path, on_ready, *, probe=None, on_error=None) -> int:
+        """Roda `probe(source)` fora da UI; o resultado é aplicado em `_poll_media_probes`."""
+        self._media_probe_generation = getattr(self, "_media_probe_generation", 0) + 1
+        generation = self._media_probe_generation
+        self._media_probe_pending = getattr(self, "_media_probe_pending", 0) + 1
+        self._media_probe_pending_tool = self._active_tool_label()
+        # Um cancelamento da execução anterior não pode invalidar a sonda nova.
+        if not getattr(self, "running", False):
+            cancel_event = getattr(self, "cancel_event", None)
+            if cancel_event is not None:
+                cancel_event.clear()
+        queue_ = getattr(self, "_media_probe_queue", None)
+        if queue_ is None:
+            queue_ = queue.Queue()
+            self._media_probe_queue = queue_
+        runner = probe or self._probe_media
+
+        def worker() -> None:
+            # Worker NÃO toca em Tk: somente enfileira o resultado.
+            try:
+                result = runner(source)
+            except Exception as exc:
+                queue_.put((generation, source, None, exc, on_ready, on_error))
+            else:
+                queue_.put((generation, source, result, None, on_ready, on_error))
+
+        threading.Thread(target=worker, name="sig-media-probe", daemon=True).start()
+        self._ensure_media_probe_poll()
+        return generation
+
+    def _active_tool_label(self) -> str:
+        active = getattr(self, "active_tool_var", None)
+        return active.get() if active is not None else ""
+
+    def _active_tool_is(self, label: str) -> bool:
+        active = getattr(self, "active_tool_var", None)
+        return active is None or active.get() == label
+
     def select_cut_input(self) -> None:
         selected = filedialog.askopenfilename(title="Selecionar mídia para cortar", filetypes=self._filetypes())
-        if selected:
-            self.cut_input = Path(selected)
-            self.cut_media_profile = self._probe_media(self.cut_input)
-            self.cut_input_var.set(self.cut_input.name)
-            self._activate_preview(self.cut_input, self.cut_preview, self.cut_timeline, self.cut_current_var, self.cut_play_button, "cut", self.cut_media_profile)
+        if not selected:
+            return
+        source = Path(selected)
+
+        def ready(media: MediaProfile) -> None:
+            if not self._active_tool_is("Cortar"):
+                return
+            # Só agora fonte, rótulo e perfil passam a formar um par consistente.
+            self.cut_input = source
+            self.cut_input_var.set(source.name)
+            self.cut_media_profile = media
+            self._activate_preview(source, self.cut_preview, self.cut_timeline, self.cut_current_var, self.cut_play_button, "cut", media)
             self.cut_start_var.set("0")
             self.cut_end_var.set(self._fmt_seconds(self.cut_timeline.duration))
             self._update_cut_controls()
 
+        self._start_media_probe(source, ready)
+
     def select_extract_inputs(self) -> None:
         selected = filedialog.askopenfilenames(title="Selecionar mídias", filetypes=self._filetypes())
-        if selected:
-            self.extract_inputs = [Path(item) for item in selected]
-            self.extract_summary_var.set(f"{len(self.extract_inputs)} arquivo(s): {self.extract_inputs[0].name}")
-            if len(self.extract_inputs) == 1:
-                source = self.extract_inputs[0]
-                self._activate_preview(source, self.extract_preview, self.extract_timeline, self.extract_current_var, self.extract_play_button, "extract")
+        if not selected:
+            return
+        chosen_paths = [Path(item) for item in selected]
+        if len(chosen_paths) == 1:
+            source = chosen_paths[0]
+
+            def ready(media: MediaProfile, expected: Path = source) -> None:
+                if not self._active_tool_is("Extrair áudio"):
+                    return
+                self.extract_inputs = [expected]
+                self.extract_summary_var.set(f"1 arquivo(s): {expected.name}")
+                self._activate_preview(expected, self.extract_preview, self.extract_timeline, self.extract_current_var, self.extract_play_button, "extract", media)
                 self.extract_start_var.set("0")
                 self.extract_end_var.set(self._fmt_seconds(self.extract_timeline.duration))
-            else:
-                self._stop_preview()
-                self.tool_preview_contexts.pop("extract", None)
-                self.preview_context = None
-                self.extract_timeline.set_media(0)
-                self._reset_preview_view(self.extract_preview, 0, 0)
-                self._preview_show_hint(
-                    self.extract_preview,
-                    "O recorte com marcadores fica disponível ao selecionar um único arquivo.",
-                )
-                self.extract_start_var.set("")
-                self.extract_end_var.set("")
+
+            self._start_media_probe(source, ready)
+        else:
+            self.extract_inputs = chosen_paths
+            self.extract_summary_var.set(f"{len(self.extract_inputs)} arquivo(s): {self.extract_inputs[0].name}")
+            self._invalidate_media_probes()
+            self._stop_preview()
+            self.tool_preview_contexts.pop("extract", None)
+            self.preview_context = None
+            self.extract_timeline.set_media(0)
+            self._reset_preview_view(self.extract_preview, 0, 0)
+            self._preview_show_hint(
+                self.extract_preview,
+                "O recorte com marcadores fica disponível ao selecionar um único arquivo.",
+            )
+            self.extract_start_var.set("")
+            self.extract_end_var.set("")
 
     def select_rotate_input(self) -> None:
         selected = filedialog.askopenfilename(title="Selecionar vídeo", filetypes=[("Vídeos", "*.mp4 *.mov *.mkv *.avi *.webm"), ("Todos os arquivos", "*.*")])
-        if selected:
-            self.rotate_input = Path(selected)
-            self.rotate_input_var.set(self.rotate_input.name)
-            self._activate_preview(self.rotate_input, self.rotate_preview, self.rotate_timeline, self.rotate_current_var, self.rotate_play_button, "rotate")
+        if not selected:
+            return
+        source = Path(selected)
+
+        def ready(media: MediaProfile) -> None:
+            if not self._active_tool_is("Girar vídeo"):
+                return
+            self.rotate_input = source
+            self.rotate_input_var.set(source.name)
+            self._activate_preview(source, self.rotate_preview, self.rotate_timeline, self.rotate_current_var, self.rotate_play_button, "rotate", media)
             self.rotate_start_var.set("0")
             self.rotate_end_var.set(self._fmt_seconds(self.rotate_timeline.duration))
             self._update_rotate_control_state()
 
+        self._start_media_probe(source, ready)
+
     def select_clean_input(self) -> None:
         selected = filedialog.askopenfilename(title="Selecionar áudio", filetypes=self._filetypes())
-        if selected:
-            source = Path(selected)
-            media = self._probe_media(source)
+        if not selected:
+            return
+        source = Path(selected)
+
+        def ready(media: MediaProfile) -> None:
+            if not self._active_tool_is("Limpar áudio"):
+                return
             if not media.has_audio:
                 messagebox.showerror("sig", "O arquivo selecionado não contém uma faixa de áudio.")
                 return
@@ -5071,6 +5305,8 @@ class FfmpegToolsPanel:
             self.clean_input_var.set(source.name)
             self._activate_preview(source, self.clean_preview, self.clean_timeline,
                                    self.clean_current_var, self.clean_play_button, "clean", media)
+
+        self._start_media_probe(source, ready)
 
     def select_insert_main_input(self) -> None:
         selected = filedialog.askopenfilename(
@@ -5080,27 +5316,32 @@ class FfmpegToolsPanel:
         if not selected:
             return
         source = Path(selected)
-        media = self._insert_probe_profile(source)
-        if not media.has_audio:
-            messagebox.showerror("sig", "O arquivo selecionado não contém uma faixa de áudio.")
-            return
-        self._stop_preview()
-        self.insert_main_input = source
-        self._insert_main_profile = media
-        self.insert_secondary_input = None
-        self.insert_main_var.set(source.name)
-        self.insert_secondary_var.set("Nenhum áudio para inserir")
-        self.insert_timeline.main_levels = ()
-        self.insert_timeline.inserted_levels = ()
-        self.waveform_requests.pop("insert_secondary", None)
-        self.insert_timeline.configure_media(source.name, media.duration)
-        self._request_waveform("insert_main", source, media.duration)
-        self.insert_timeline.configure(state="normal")
-        self.insert_current_var.set(self._clock(0.0))
-        self.insert_time_var.set(self._clock(0.0))
-        self.insert_secondary_button.configure(state="normal")
-        self._show_insert_options(False)
-        self._set_insert_preview_context()
+
+        def ready(media: MediaProfile) -> None:
+            if not self._active_tool_is("Inserir áudio"):
+                return
+            if not media.has_audio:
+                messagebox.showerror("sig", "O arquivo selecionado não contém uma faixa de áudio.")
+                return
+            self._stop_preview()
+            self.insert_main_input = source
+            self._insert_main_profile = media
+            self.insert_secondary_input = None
+            self.insert_main_var.set(source.name)
+            self.insert_secondary_var.set("Nenhum áudio para inserir")
+            self.insert_timeline.main_levels = ()
+            self.insert_timeline.inserted_levels = ()
+            self.waveform_requests.pop("insert_secondary", None)
+            self.insert_timeline.configure_media(source.name, media.duration)
+            self._request_waveform("insert_main", source, media.duration)
+            self.insert_timeline.configure(state="normal")
+            self.insert_current_var.set(self._clock(0.0))
+            self.insert_time_var.set(self._clock(0.0))
+            self.insert_secondary_button.configure(state="normal")
+            self._show_insert_options(False)
+            self._set_insert_preview_context()
+
+        self._start_media_probe(source, ready, probe=self._insert_probe_profile)
 
     def select_insert_secondary_input(self) -> None:
         if not self.insert_main_input:
@@ -5112,23 +5353,34 @@ class FfmpegToolsPanel:
         if not selected:
             return
         source = Path(selected)
-        media = self._insert_probe_profile(source)
-        if not media.has_audio:
-            messagebox.showerror("sig", "O arquivo selecionado não contém uma faixa de áudio.")
-            return
-        insertion = self.insert_timeline.composite_to_main(self.insert_timeline.position)
-        self._stop_preview()
-        self.insert_secondary_input = source
-        self.insert_timeline.inserted_levels = ()
-        self._request_waveform("insert_secondary", source, media.duration)
-        self.insert_secondary_var.set(f"Inserir: {source.name}")
-        main_media = self._insert_probe_profile(self.insert_main_input)
-        self.insert_timeline.configure_media(self.insert_main_input.name, main_media.duration, source.name, media.duration, insertion)
-        self.insert_timeline.set_position(insertion)
-        self.insert_current_var.set(self._clock(insertion))
-        self.insert_time_var.set(self._clock(insertion))
-        self._show_insert_options(True)
-        self._set_insert_preview_context()
+        main = self.insert_main_input
+
+        def probe_both(_source: Path):
+            return self._insert_probe_profile(source), self._insert_probe_profile(main)
+
+        def ready(result) -> None:
+            if not self._active_tool_is("Inserir áudio"):
+                return
+            if self.insert_main_input != main:
+                return
+            media, main_media = result
+            if not media.has_audio:
+                messagebox.showerror("sig", "O arquivo selecionado não contém uma faixa de áudio.")
+                return
+            insertion = self.insert_timeline.composite_to_main(self.insert_timeline.position)
+            self._stop_preview()
+            self.insert_secondary_input = source
+            self.insert_timeline.inserted_levels = ()
+            self._request_waveform("insert_secondary", source, media.duration)
+            self.insert_secondary_var.set(f"Inserir: {source.name}")
+            self.insert_timeline.configure_media(main.name, main_media.duration, source.name, media.duration, insertion)
+            self.insert_timeline.set_position(insertion)
+            self.insert_current_var.set(self._clock(insertion))
+            self.insert_time_var.set(self._clock(insertion))
+            self._show_insert_options(True)
+            self._set_insert_preview_context()
+
+        self._start_media_probe(source, ready, probe=probe_both)
 
     def _set_insert_preview_context(self) -> None:
         if not self.insert_main_input:
@@ -5217,7 +5469,14 @@ class FfmpegToolsPanel:
         # stream copy e não oferece o modo de preservar formato.
         reencode = bool(self.join_reencode_var.get())
         mp4_output = not str(self.join_stream_policy_var.get()).startswith("Todas")
-        question = self._join_rotation_question(inputs, clips, bool(reencode) and mp4_output)
+        profile_choice = (
+            str(self.join_profile_var.get())
+            if getattr(self, "join_profile_var", None) is not None
+            else "Automático (preservar mais vídeo)"
+        )
+        question = self._join_rotation_question(
+            inputs, clips, bool(reencode) and mp4_output, profile_choice,
+        )
         if question is None:
             return True
         return self._show_join_rotation_dialog(inputs, question)
@@ -5279,12 +5538,21 @@ class FfmpegToolsPanel:
 
     def add_join_inputs(self) -> None:
         selected = filedialog.askopenfilenames(title="Selecionar áudios ou vídeos", filetypes=self._filetypes())
-        if selected:
-            new_paths = [Path(item) for item in selected]
+        if not selected:
+            return
+        new_paths = [Path(item) for item in selected]
+
+        def probe_many(_source: Path):
+            return [(path, self._probe_media(path)) for path in new_paths]
+
+        def ready(profiles) -> None:
+            if not self._active_tool_is("Juntar áudios/vídeos"):
+                return
             self.join_inputs.extend(new_paths)
-            for path in new_paths:
-                self.join_media_profiles[path] = self._probe_media(path)
+            self.join_media_profiles.update(dict(profiles))
             self._refresh_join_list()
+
+        self._start_media_probe(new_paths[0], ready, probe=probe_many)
 
     def remove_join_input(self) -> None:
         selection = self.join_list.curselection()
@@ -5639,6 +5907,9 @@ class FfmpegToolsPanel:
             messagebox.showinfo("sig", "Aguarde a tarefa atual de transcrição terminar antes de usar o FFmpeg.")
             return
         tool = self.active_tool_var.get()
+        if getattr(self, "_media_probe_pending_tool", None) == tool:
+            messagebox.showinfo("sig", "Aguarde a leitura da mídia terminar.")
+            return
         if tool == "Inserir áudio" and not self._apply_insert_time():
             return
         if tool == "Juntar áudios/vídeos" and not self._ask_join_rotation():
@@ -5778,18 +6049,19 @@ class FfmpegToolsPanel:
             else:
                 self._set_status("Preparando processamento.", 0)
             worker()
-            if not self.cancel_event.is_set():
-                if getattr(self, "recovery_job", None): self.recovery_job.finish("complete")
-                # Regra do usuário: a barra de status não repete "arquivo salvo";
-                # a conclusão (verde) vai para o log de atividade.
-                self._log_saved_output()
-                elapsed = max(.001, time.monotonic() - self.task_started_at)
-                encoder = self.acceleration.encoder if (self.acceleration and tool_uses_video_encoder) else "não aplicável"
-                custom_summary = getattr(self, "_worker_custom_summary", None)
-                summary = custom_summary or f"Tempo de processamento: {elapsed:.1f}s\nEncoder: {encoder}"
-                self.task_tracker.success(summary) if self.task_tracker else None
-                if worker != self._convert_worker:
-                    self._publish_tool_result_card(elapsed, encoder, bool(tool_uses_video_encoder))
+            if self.cancel_event.is_set():
+                raise Cancelled()
+            if getattr(self, "recovery_job", None): self.recovery_job.finish("complete")
+            # Regra do usuário: a barra de status não repete "arquivo salvo";
+            # a conclusão (verde) vai para o log de atividade.
+            self._log_saved_output()
+            elapsed = max(.001, time.monotonic() - self.task_started_at)
+            encoder = self.acceleration.encoder if (self.acceleration and tool_uses_video_encoder) else "não aplicável"
+            custom_summary = getattr(self, "_worker_custom_summary", None)
+            summary = custom_summary or f"Tempo de processamento: {elapsed:.1f}s\nEncoder: {encoder}"
+            self.task_tracker.success(summary) if self.task_tracker else None
+            if worker != self._convert_worker:
+                self._publish_tool_result_card(elapsed, encoder, bool(tool_uses_video_encoder))
         except Cancelled:
             if getattr(self, "recovery_job", None): self.recovery_job.finish("cancelled")
             self._set_status("Operação cancelada.")
@@ -5802,42 +6074,114 @@ class FfmpegToolsPanel:
             self.root.after(0, lambda: self._set_running_ui(False))
             self.recovery_job = None
 
+    def _recovery_request_details(self, job: RecoveryJob):
+        request = job.state["request"]
+        fields = request["fields"]
+        if not isinstance(fields, dict) or not isinstance(request.get("options"), dict):
+            raise ValueError("Campos do checkpoint inválidos.")
+        workers = {"Cortar": self._cut_worker, "Extrair áudio": self._extract_worker, "Girar vídeo": self._rotate_worker,
+                   "Juntar áudios/vídeos": self._join_worker, "Inserir áudio": self._insert_worker, "Limpar áudio": self._clean_worker,
+                   "Converter Vídeos": self._convert_worker}
+        tool = request["tool"]
+        worker = workers[tool]
+        selected_fields = {
+            "Cortar": ("cut_input",), "Extrair áudio": ("extract_inputs",),
+            "Girar vídeo": ("rotate_input",), "Juntar áudios/vídeos": ("join_inputs",),
+            "Inserir áudio": ("insert_main_input", "insert_secondary_input"),
+            "Limpar áudio": ("clean_input",), "Converter Vídeos": ("convert_inputs", "convert_input"),
+        }[tool]
+        if tool == "Converter Vídeos" and fields.get("convert_inputs"):
+            selected_fields = ("convert_inputs",)
+        recorded_inputs = set(job.state.get("inputs", {}))
+        for name in selected_fields:
+            raw = fields.get(name)
+            values = raw if isinstance(raw, list) else ([raw] if raw else [])
+            for value in values:
+                if not isinstance(value, str) or str(Path(value).resolve()) not in recorded_inputs:
+                    raise ValueError("Arquivos de entrada do checkpoint não correspondem à tarefa.")
+        for name in ("extract_inputs", "join_inputs", "convert_inputs"):
+            raw = fields.get(name, [])
+            if not isinstance(raw, list) or any(not isinstance(value, str) for value in raw):
+                raise ValueError("Campos do checkpoint inválidos.")
+        scalar_fields = ("cut_input", "rotate_input", "insert_main_input",
+                         "insert_secondary_input", "clean_input", "convert_input")
+        if any(fields.get(name) is not None and not isinstance(fields.get(name), str) for name in scalar_fields):
+            raise ValueError("Campos do checkpoint inválidos.")
+        acceleration_raw = request.get("acceleration")
+        acceleration = VideoAcceleration(**acceleration_raw) if acceleration_raw else None
+        return request, fields, worker, tool, scalar_fields, acceleration
+
     def _offer_ffmpeg_recovery(self) -> None:
         from app_env import settings_path
-        pending = RecoveryJob.pending(settings_path().parent / "ffmpeg_recovery")
+        registry = settings_path().parent / "ffmpeg_recovery"
+        pending = RecoveryJob.pending(registry)
         if self.running or not pending:
             return
-        if not messagebox.askyesno("Retomar FFmpeg", "Há uma tarefa interrompida. Retomar reutiliza as etapas concluídas "
-                                  "e refaz somente a etapa interrompida. Deseja retomar?"):
+        chosen = None
+        for journal in pending:
+            try:
+                job = RecoveryJob.load(journal)
+                details = self._recovery_request_details(job)
+                chosen = (journal, job, details)
+                break
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                continue
+        if chosen is None:
+            return
+        journal, job, details = chosen
+        request, fields, worker, tool, scalar_fields, acceleration = details
+        inputs = sorted(job.state.get("inputs", {}))
+        origin = Path(inputs[0]).name if inputs else "origem desconhecida"
+        if len(inputs) > 1:
+            origin += f" (+{len(inputs) - 1})"
+        answer = messagebox.askyesnocancel(
+            "Retomar FFmpeg",
+            f"Tarefa interrompida: {tool} — {origin}\n"
+            "Sim: retomar esta tarefa reutilizando as etapas concluídas.\n"
+            "Não: descartar esta tarefa e apagar somente os temporários próprios.\n"
+            "Cancelar: adiar a decisão e preservar os dados.",
+        )
+        if answer is None:
+            return
+        if answer is False:
+            RecoveryJob.discard(journal)
             return
         try:
-            job = RecoveryJob.load(pending[0])
-            request = job.state["request"]
-            workers = {"Cortar": self._cut_worker, "Extrair áudio": self._extract_worker, "Girar vídeo": self._rotate_worker,
-                       "Juntar áudios/vídeos": self._join_worker, "Inserir áudio": self._insert_worker, "Limpar áudio": self._clean_worker,
-                       "Converter Vídeos": self._convert_worker}
-            worker = workers[request["tool"]]
-            for name in ("cut_input", "rotate_input", "insert_main_input", "insert_secondary_input", "clean_input", "convert_input"):
-                raw = request["fields"].get(name)
+            for name in scalar_fields:
+                raw = fields.get(name)
                 setattr(self, name, Path(raw) if raw else None)
-            self.extract_inputs = [Path(p) for p in request["fields"].get("extract_inputs", [])]
-            self.join_inputs = [Path(p) for p in request["fields"].get("join_inputs", [])]
-            self.convert_inputs = [Path(p) for p in request["fields"].get("convert_inputs", [])]
+            self.extract_inputs = [Path(p) for p in fields.get("extract_inputs", [])]
+            self.join_inputs = [Path(p) for p in fields.get("join_inputs", [])]
+            self.convert_inputs = [Path(p) for p in fields.get("convert_inputs", [])]
             self.join_media_profiles = {}
             self.cut_media_profile = self.rotate_media_profile = None
             self.worker_options = request["options"]
             self.insert_timeline.insertion = request["insertion"]
             self.selected_video_quality, self.selected_video_speed = request["quality"], request["speed"]
             self.selected_acceleration_label = request["encoder_label"]
-            self.worker_acceleration = VideoAcceleration(**request["acceleration"]) if request.get("acceleration") else None
+            self.worker_acceleration = acceleration
             self.worker_tool_uses_video_encoder = request["uses_encoder"]
             self.output_dir = Path(request["output_dir"])
-            self.active_tool_var.set(request["tool"])
+            self.active_tool_var.set(tool)
             self.output_dir_var.set(str(self.output_dir))
+            job.activate()
             self.recovery_job = job
-            self._launch_ffmpeg_worker(worker, request["tool"])
-        except (KeyError, OSError, ValueError) as error:
+            self._launch_ffmpeg_worker(worker, tool)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
             messagebox.showerror("Retomar FFmpeg", f"Não foi possível retomar: {error}")
+
+    def _on_ffmpeg_tab_opened(self, _event=None) -> None:
+        if getattr(self, "preview_shutting_down", False) or self.running:
+            return
+        if getattr(self, "_ffmpeg_tab_visible", False):
+            return
+        self._ffmpeg_tab_visible = True
+        callback = getattr(self, "_recovery_offer_callback", None)
+        if callback is not None:
+            callback()
+
+    def _on_ffmpeg_tab_closed(self, _event=None) -> None:
+        self._ffmpeg_tab_visible = False
 
     def _work_directory(self, prefix: str, parent: Path) -> Path:
         job = getattr(self, "recovery_job", None)
@@ -5845,7 +6189,15 @@ class FfmpegToolsPanel:
 
     def _remove_work_directory(self, directory: Path) -> None:
         job = getattr(self, "recovery_job", None)
-        if job and directory.resolve().is_relative_to(job.work_root.resolve()):
+        if job is not None:
+            # Preserva o work_root enquanto o checkpoint está ativo.
+            return
+        shutil.rmtree(directory, ignore_errors=True)
+
+    def _discard_work_directory(self, directory: Path) -> None:
+        job = getattr(self, "recovery_job", None)
+        if job is not None:
+            job.discard_work(directory)
             return
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -6017,11 +6369,15 @@ class FfmpegToolsPanel:
             pass
 
     def _publish_completed_output(self, staged: Path, output: Path) -> None:
-        job = getattr(self, "recovery_job", None)
-        if job:
-            job.publish(staged, output)
-        else:
-            staged.replace(output)
+        with self._publication_lock:
+            if self.cancel_event.is_set():
+                raise Cancelled()
+            job = getattr(self, "recovery_job", None)
+            if job:
+                job.publish(staged, output)
+                job.mark_published(output)
+            else:
+                staged.replace(output)
 
     def _validate_completed_output(self, path: Path, validate) -> None:
         """Uma saída concluída fica disponível mesmo com divergências na validação."""
@@ -6083,11 +6439,12 @@ class FfmpegToolsPanel:
     def cancel(self) -> None:
         if not self.running:
             return
-        self.cancel_event.set()
-        self._set_status("Cancelando...")
+        with self._publication_lock:
+            self.cancel_event.set()
         with self.process_lock:
             process = self.current_process
             extras = list(self._extra_active_processes)
+        self._set_status("Cancelando...")
         for proc in ([process] if process else []) + extras:
             try:
                 proc.terminate()
@@ -6111,6 +6468,17 @@ class FfmpegToolsPanel:
         self.preview_frames.clear()
         self.preview_stills.clear()
         self.preview_still_cache.clear()
+        # Resultados de sondas pendentes não devem atualizar uma UI fechada.
+        self._invalidate_media_probes()
+        self._media_probe_pending = 0
+        self._media_probe_pending_tool = None
+        probe_after = getattr(self, "_media_probe_after_id", None)
+        if probe_after:
+            try:
+                self.root.after_cancel(probe_after)
+            except Exception:
+                pass
+            self._media_probe_after_id = None
         self.waveform_stop_event.set()
         self.waveform_executor.shutdown(wait=False, cancel_futures=True)
         with self.waveform_lock:
@@ -6364,9 +6732,7 @@ class FfmpegToolsPanel:
             fields: dict[str, str] = {}
             while process.poll() is None or (process.stdout and not process.stdout.closed):
                 if self.cancel_event.is_set():
-                    process.terminate()
-                    try: process.wait(timeout=2)
-                    except subprocess.TimeoutExpired: process.kill()
+                    _stop_process(process)
                     raise Cancelled()
                 line = process.stdout.readline() if process.stdout else ""
                 if not line:
@@ -6541,6 +6907,275 @@ class FfmpegToolsPanel:
             "-ar", str(profile["audio_rate"]), "-ac", str(profile["audio_channels"]),
         ]
 
+    # Matriz de contêineres do corte rápido (stream copy). O contêiner de origem
+    # é preservado quando aceita os codecs da fonte; fora da matriz o muxer
+    # escolhido recebe o remux e o usuário é avisado. WebM tem matriz fechada.
+    _FAST_CUT_PRESERVED_SUFFIXES = frozenset({
+        ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts", ".m2ts",
+        ".mts", ".flv", ".mpg", ".mpeg",
+    })
+    _WEBM_VIDEO_CODECS = frozenset({"vp8", "vp9", "av1"})
+    _WEBM_AUDIO_CODECS = frozenset({"vorbis", "opus"})
+
+    @staticmethod
+    def _stream_count(media: MediaProfile, field: str, fallback: int = 0) -> int:
+        try:
+            value = int(getattr(media, field, 0) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        return max(value, fallback)
+
+    @classmethod
+    def _media_stream_counts(cls, media: MediaProfile) -> dict[str, int]:
+        """Contagens reais da fonte (áudio, vídeo, legenda, dados e anexos)."""
+        return {
+            "video": cls._stream_count(media, "video_streams", 1 if media.has_video else 0),
+            "audio": cls._stream_count(media, "audio_streams", 1 if media.has_audio else 0),
+            "subtitle": cls._stream_count(media, "subtitle_streams"),
+            "data": cls._stream_count(media, "data_streams"),
+            "attachment": cls._stream_count(media, "attachment_streams"),
+        }
+
+    @classmethod
+    def _secondary_stream_drop_message(
+        cls, media: MediaProfile, *, drop_audio: bool, label: str = "",
+    ) -> str | None:
+        """Aviso do que o plano realmente descarta; não promete perda universal."""
+        counts = cls._media_stream_counts(media)
+        parts: list[str] = []
+        if drop_audio and counts["audio"] > 1:
+            parts.append(f"{counts['audio'] - 1} faixa(s) de áudio extra")
+        if counts["subtitle"]:
+            parts.append(f"{counts['subtitle']} legenda(s)")
+        if counts["data"]:
+            parts.append(f"{counts['data']} stream(s) de dados")
+        if counts["attachment"]:
+            parts.append(f"{counts['attachment']} anexo(s)")
+        if not parts:
+            return None
+        prefix = f"{label}: " if label else ""
+        return prefix + "descarta: " + ", ".join(parts) + "."
+
+    def _log_secondary_stream_loss(
+        self, media: MediaProfile, *, drop_audio: bool, label: str = "",
+    ) -> None:
+        message = self._secondary_stream_drop_message(media, drop_audio=drop_audio, label=label)
+        if message:
+            self._append_log(message)
+
+    @staticmethod
+    def _join_first_timeline_intact(
+        transition_seconds: float, transition_label: str = "", fade_in_out: bool = False,
+    ) -> bool:
+        """A timeline do primeiro clipe só é a original sem sobreposição/recorte.
+
+        `Fade in/out` aplica fade dentro da duração cheia de cada clipe; as
+        demais transições encurtam o primeiro clipe pelo tempo da emenda.
+        """
+        try:
+            seconds = float(transition_seconds)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(seconds):
+            return False
+        return seconds <= 0.001 or fade_in_out or transition_label == "Fade in/out"
+
+    def _log_join_chapter_policy(self, *, chapters_preserved: bool) -> None:
+        if chapters_preserved:
+            self._append_log(
+                "Capítulos: somente os da primeira origem são preservados na junção; "
+                "capítulos dos demais clipes não são aplicados."
+            )
+        else:
+            self._append_log(
+                "Capítulos: não são preservados porque a transição altera a timeline do primeiro clipe."
+            )
+
+    def _cut_stream_summary(self) -> str:
+        """Resumo visível de perda/remux do corte na configuração atual."""
+        profile = getattr(self, "cut_media_profile", None)
+        if profile is None or not getattr(profile, "has_video", False):
+            return ""
+        mode_var = getattr(self, "cut_mode_var", None)
+        mode = str(mode_var.get()) if mode_var is not None else CUT_MODE_SMART
+        policy_var = getattr(self, "cut_stream_policy_var", None)
+        policy = str(policy_var.get()) if policy_var is not None else "Vídeo e áudio"
+        parts: list[str] = []
+        if mode.startswith(CUT_MODE_COPY):
+            preserve_all = policy.startswith("Todos os streams")
+            source = getattr(self, "cut_input", None)
+            if source is not None:
+                _, remux = self._fast_cut_output_extension(source, profile, preserve_all)
+                if remux:
+                    parts.append(remux)
+            if not preserve_all:
+                message = self._secondary_stream_drop_message(profile, drop_audio=False)
+                if message:
+                    parts.append(message)
+        else:
+            message = self._secondary_stream_drop_message(profile, drop_audio=False)
+            if message:
+                parts.append(message)
+            parts.append("Capítulos não são preservados neste corte.")
+        return "\n".join(parts)
+
+    def _rotate_stream_summary(self) -> str:
+        """Resumo visível do reencode/giro na configuração atual."""
+        profile = getattr(self, "rotate_media_profile", None)
+        if profile is None:
+            return ""
+        metadata_var = getattr(self, "rotate_metadata_var", None)
+        if metadata_var is not None and metadata_var.get():
+            return ""
+        degrees_var = getattr(self, "rotate_degrees_var", None)
+        try:
+            degrees = int(str(degrees_var.get())) if degrees_var is not None else 0
+        except (TypeError, ValueError):
+            degrees = 0
+        hflip_var = getattr(self, "rotate_hflip_var", None)
+        vflip_var = getattr(self, "rotate_vflip_var", None)
+        hflip = bool(hflip_var.get()) if hflip_var is not None else False
+        vflip = bool(vflip_var.get()) if vflip_var is not None else False
+        selection = bool(
+            (getattr(self, "preview_selections", None) or {}).get(getattr(self, "rotate_preview", None))
+        )
+        if degrees not in {-90, 90, 180} and not hflip and not vflip and not selection:
+            return ""
+        return self._secondary_stream_drop_message(profile, drop_audio=False) or ""
+
+    def _join_stream_summary(self) -> str:
+        """Resumo visível de perdas e capítulos da junção na configuração atual."""
+        profiles = getattr(self, "join_media_profiles", {}) or {}
+        inputs = list(getattr(self, "join_inputs", []) or [])
+        streams = [(path, profiles[path]) for path in inputs if path in profiles]
+        if not streams:
+            return ""
+
+        def var_value(name: str, default):
+            variable = getattr(self, name, None)
+            return variable.get() if variable is not None else default
+
+        reencode = bool(var_value("join_reencode_var", False))
+        smart = bool(var_value("join_smart_var", False))
+        try:
+            seconds = float(str(var_value("join_seconds_var", "0")).replace(",", "."))
+        except (TypeError, ValueError):
+            seconds = 0.0
+        policy = str(var_value("join_stream_policy_var", "Primeira faixa (MP4)"))
+        audio_policy = str(var_value("join_audio_policy_var", "Preservar áudio e preencher silêncio"))
+        preserve_all = policy.startswith("Todas")
+        copy_without_transition = (not reencode and not smart) or (
+            smart and seconds <= smart_join_planner.NO_TRANSITION_SECONDS
+        )
+        include_audio = any(profile.has_audio for _path, profile in streams) and not audio_policy.startswith(
+            "Gerar saída sem áudio"
+        )
+        parts: list[str] = []
+        if not (preserve_all and copy_without_transition):
+            drop_audio = include_audio and not preserve_all
+            for path, profile in streams:
+                message = self._secondary_stream_drop_message(
+                    profile, drop_audio=drop_audio, label=path.name,
+                )
+                if message:
+                    parts.append(message)
+        if any(profile.has_video for _path, profile in streams):
+            if reencode or smart:
+                label = str(var_value("join_transition_var", ""))
+                intact = self._join_first_timeline_intact(seconds, label, False)
+                parts.append(
+                    "Capítulos: somente os da primeira origem."
+                    if intact
+                    else "Capítulos: não preservados (a transição altera a timeline do primeiro clipe)."
+                )
+            else:
+                parts.append("Capítulos: somente os da primeira origem.")
+        return "\n".join(parts)
+
+    @classmethod
+    def _fast_cut_webm_compatible(cls, media: MediaProfile, preserve_all_streams: bool) -> bool:
+        video_codec = (media.video_codec or "").lower()
+        audio_codec = (media.audio_codec or "").lower()
+        if media.has_video and video_codec and video_codec not in cls._WEBM_VIDEO_CODECS:
+            return False
+        if media.has_audio and audio_codec and audio_codec not in cls._WEBM_AUDIO_CODECS:
+            return False
+        if preserve_all_streams and (
+            cls._stream_count(media, "data_streams") or cls._stream_count(media, "attachment_streams")
+        ):
+            return False
+        return True
+
+    @classmethod
+    def _fast_cut_output_extension(
+        cls, source: Path, media: MediaProfile, preserve_all_streams: bool = False,
+    ) -> tuple[str, str | None]:
+        """Extensão do corte rápido e aviso de remux quando a matriz não aceita."""
+        suffix = source.suffix.lower()
+        reason = ""
+        if suffix not in cls._FAST_CUT_PRESERVED_SUFFIXES:
+            reason = f"contêiner {suffix or '(sem extensão)'} fora da matriz de cópia do corte rápido"
+        elif suffix == ".webm" and not cls._fast_cut_webm_compatible(media, preserve_all_streams):
+            reason = "codecs fora da matriz WebM (VP8/VP9/AV1 + Vorbis/Opus)"
+        if not reason:
+            return suffix, None
+        fallback = ".mkv" if preserve_all_streams else ".mp4"
+        return fallback, (
+            f"Corte rápido: {reason}; remuxando para {fallback}. "
+            "Faixas não suportadas pelo novo contêiner serão avisadas na validação."
+        )
+
+    @classmethod
+    def _fast_cut_expected_counts(cls, media: MediaProfile, preserve_all_streams: bool) -> dict[str, int]:
+        counts = cls._media_stream_counts(media)
+        if preserve_all_streams:
+            return counts
+        return {
+            "video": 1 if counts["video"] else 0,
+            "audio": counts["audio"],
+            "subtitle": 0,
+            "data": 0,
+            "attachment": 0,
+        }
+
+    @staticmethod
+    def _probe_stream_counts(info: dict) -> dict[str, int]:
+        counts = {"video": 0, "audio": 0, "subtitle": 0, "data": 0, "attachment": 0}
+        for stream in info.get("streams", []):
+            kind = stream.get("codec_type")
+            if kind == "video":
+                if not (stream.get("disposition") or {}).get("attached_pic"):
+                    counts["video"] += 1
+            elif kind in counts:
+                counts[kind] += 1
+        return counts
+
+    def _validate_fast_cut_output(
+        self, output: Path, media: MediaProfile, preserve_all_streams: bool,
+    ) -> None:
+        """Valida as faixas prometidas; divergência vira aviso, não perda do arquivo."""
+        if not output.is_file():
+            return
+        ffprobe = getattr(self, "_get_ffprobe", None)
+        if ffprobe is None or ffprobe() is None:
+            return
+        expected = self._fast_cut_expected_counts(media, preserve_all_streams)
+
+        def validate() -> None:
+            actual = self._probe_stream_counts(self._smart_join_probe(output))
+            problems = []
+            for kind in ("video", "audio", "subtitle", "attachment"):
+                if actual[kind] != expected[kind]:
+                    problems.append(f"{kind}: esperado {expected[kind]}, obtido {actual[kind]}")
+            # O muxer pode criar uma trilha de dados para capítulos; só exige
+            # que as streams de dados esperadas da fonte continuem presentes.
+            if actual["data"] < expected["data"]:
+                problems.append(f"data: esperado ao menos {expected['data']}, obtido {actual['data']}")
+            if problems:
+                raise RuntimeError("Corte rápido: faixas da saída divergem do esperado (" + "; ".join(problems) + ").")
+
+        self._validate_completed_output(output, validate)
+
     def _cut_worker(self) -> None:
         source = self.cut_input
         if not source or not source.exists():
@@ -6574,8 +7209,14 @@ class FfmpegToolsPanel:
         audio_policy = str(self._worker_value_default("cut_audio_policy", "cut_audio_policy_var", "Precisão máxima (AAC)"))
         stream_policy = str(self._worker_value_default("cut_stream_policy", "cut_stream_policy_var", "Vídeo e áudio"))
         preserve_all_streams = fast_copy and stream_policy.startswith("Todos os streams")
+        remux_warning = None
         if is_video:
-            extension = self._metadata_rotate_output_suffix(source.suffix) if fast_copy else ".mp4"
+            if fast_copy:
+                extension, remux_warning = self._fast_cut_output_extension(
+                    source, media, preserve_all_streams,
+                )
+            else:
+                extension = ".mp4"
         else:
             extension = self._audio_only_output_extension(source)
         output = self._recoverable_output(self.output_dir, f"{source.stem}_cortado", extension)
@@ -6588,6 +7229,10 @@ class FfmpegToolsPanel:
             self._append_log(
                 "Corte rápido: codecs preservados; os limites são aproximados ao keyframe/pacote disponível."
             )
+            if remux_warning:
+                self._append_log(remux_warning)
+            if is_video and not preserve_all_streams:
+                self._log_secondary_stream_loss(media, drop_audio=False)
             # F6: declarar o intervalo EFETIVO (pedido x entregue) E ancorar o
             # seek no keyframe: cortar no meio do GOP deixa o começo do arquivo
             # sem keyframe (medido: os primeiros quadros saíam P, com o primeiro
@@ -6620,7 +7265,10 @@ class FfmpegToolsPanel:
                 command += ["-map", "0:a:0", "-vn", "-c", "copy"]
             command.append(str(output))
             self._execute(command, "Cortando sem reencodar", 1, 1, duration)
+            if is_video:
+                self._validate_fast_cut_output(output, media, preserve_all_streams)
         elif is_video and smart_cut:
+            self._log_secondary_stream_loss(media, drop_audio=False)
             self._cut_video_smartcut(
                 source, output, start, end, media,
                 audio_precise=not audio_policy.startswith("Copiar áudio"),
@@ -6930,8 +7578,10 @@ class FfmpegToolsPanel:
                 dts = [float(p["dts_time"]) for p in result["packets"]]
                 if any(b <= a for a, b in zip(dts, dts[1:])):
                     raise RuntimeError("SmartCut: timestamps de decodificação fora de ordem.")
-                self._smartcut_validate_audio(self._smart_join_probe(staged), total,
+                final_info = self._smart_join_probe(staged)
+                self._smartcut_validate_audio(final_info, total,
                                               (media.audio_streams or 1) if media.has_audio else 0, not audio_precise)
+                self._validate_final_video_profile(staged, final_info, family, media.width, media.height, media.rotation)
                 position = plan.first_gap
                 for s in plan.segments:
                     if not s.copy:
@@ -6954,7 +7604,7 @@ class FfmpegToolsPanel:
         if media.audio_streams > 1:
             action = "copiadas nos limites de pacote" if copy_audio else "preservadas e reencodadas em AAC"
             self._append_log(f"{source.name} possui {media.audio_streams} faixas de áudio; todas serão {action}.")
-        if media.subtitle_streams or media.data_streams:
+        if media.subtitle_streams or media.data_streams or media.attachment_streams:
             self._append_log("Legendas, anexos, streams de dados e capítulos não são preservados no corte MP4.")
         if copy_audio and media.has_audio:
             self._append_log("O vídeo será cortado com precisão; o áudio será copiado nos limites de pacote disponíveis.")
@@ -7011,8 +7661,13 @@ class FfmpegToolsPanel:
                     expected = [t - start for t in plan.timestamps]
                     if len(actual) != len(expected) or any(abs(a - b) > .0001 for a, b in zip(actual, expected)):
                         raise RuntimeError("Corte: o encoder não preservou os quadros/timestamps escolhidos.")
-                    self._smartcut_validate_audio(self._smart_join_probe(staged), end - start,
+                    final_info = self._smart_join_probe(staged)
+                    self._smartcut_validate_audio(final_info, end - start,
                                                   (media.audio_streams or 1) if media.has_audio else 0, copy_audio)
+                    width, height = crop[2:] if crop else self._cut_display_size(media)
+                    encoder = self.acceleration.encoder if self.acceleration else "libx264"
+                    codec = next((o.codec for o in CATALOG if o.encoder == encoder), encoder)
+                    self._validate_final_video_profile(staged, final_info, codec, width, height, 0)
             self._validate_completed_output(staged, validate_final)
             if self.cancel_event.is_set():
                 raise Cancelled()
@@ -7020,22 +7675,45 @@ class FfmpegToolsPanel:
         finally:
             self._remove_work_directory(work)
 
-    def _extract_keyframes(self, source: Path) -> list[float]:
+    def _extract_keyframes(self, source: Path, cancel_check=None) -> list[float]:
         command = [str(self._ffmpeg()), "-hide_banner", "-skip_frame", "nokey", "-i", str(source),
             "-vf", "showinfo", "-an", "-f", "null", "-",
         ]
         self._record_ffmpeg_command(command, probe=True)
-        result = subprocess.run(
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        process = subprocess.Popen(
             command,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=flags,
         )
-        if self.cancel_event.is_set():
-            raise Cancelled()
-        keyframes = [float(value) for value in re.findall(r"pts_time:([\d.]+)", result.stdout + result.stderr)]
+        deadline = time.monotonic() + KEYFRAME_SCAN_TIMEOUT_SECONDS
+        try:
+            while True:
+                if self.cancel_event.is_set() or (cancel_check is not None and cancel_check()):
+                    _stop_process(process)
+                    raise Cancelled()
+                if time.monotonic() >= deadline:
+                    _stop_process(process)
+                    raise RuntimeError("Tempo excedido ao analisar os keyframes.")
+                try:
+                    output_text, _ = process.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if self.cancel_event.is_set() or (cancel_check is not None and cancel_check()):
+                raise Cancelled()
+        finally:
+            if process.poll() is None:
+                _stop_process(process)
+            if process.stdout:
+                process.stdout.close()
+            if process.stderr:
+                process.stderr.close()
+        keyframes = [float(value) for value in re.findall(r"pts_time:([\d.]+)", output_text or "")]
         return sorted(set(keyframes))
 
     def _extract_worker(self) -> None:
@@ -7210,8 +7888,7 @@ class FfmpegToolsPanel:
             self._execute(command, "Cortando vídeo" if has_trim else "Copiando vídeo", 1, 1, trim_duration)
             return
         filter_text = ",".join(filters)
-        if media.subtitle_streams or media.data_streams:
-            self._append_log("Legendas, anexos e streams de dados não são preservados no giro com reencode.")
+        self._log_secondary_stream_loss(media, drop_audio=False)
 
         duration = trim_duration
         requested_segments: int | None = None
@@ -7248,6 +7925,22 @@ class FfmpegToolsPanel:
         if media.audio_codec in {"aac", "mp3", "ac3", "eac3", ""}:
             return ["-c:a", "copy"]
         return ["-c:a", "aac", "-b:a", media.audio_bitrate, "-ar", str(media.audio_rate), "-ac", str(media.audio_channels)]
+
+    def _rotate_parallel_concat_command(self, list_file: Path, source: Path, output: Path) -> list[str]:
+        """Concat final do giro paralelo.
+
+        Mapeia apenas vídeo/áudio dos trechos (não transforma capítulos em
+        streams de dados) e restaura tags/capítulos da origem única, cuja
+        timeline não foi recortada neste caminho.
+        """
+        return [
+            str(self._ffmpeg()), "-hide_banner", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(list_file),
+            "-i", str(source),
+            "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+            "-map_metadata", "1", "-map_chapters", "1",
+            "-movflags", "+faststart", str(output),
+        ]
 
     def _rotate_video_parallel(
         self,
@@ -7352,11 +8045,7 @@ class FfmpegToolsPanel:
             for path in rotated:
                 lines.append(f"file '{self._concat_escape(str(path.resolve()))}'")
             list_file.write_text("\n".join(lines), encoding="utf-8")
-            concat_command = [
-                str(self._ffmpeg()), "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
-                "-c", "copy", "-map_metadata", "0",
-                "-movflags", "+faststart", str(output),
-            ]
+            concat_command = self._rotate_parallel_concat_command(list_file, source, output)
             self._execute(concat_command, "Juntando vídeo final", len(segments) + 2, len(segments) + 2, duration)
             self._append_log(f"Giro paralelo concluído: {len(segments)} trechos, até {worker_count} em paralelo.")
         finally:
@@ -7436,20 +8125,84 @@ class FfmpegToolsPanel:
             ]
         return args
 
-    def _probe_media(self, source: Path) -> MediaProfile:
+    def _run_media_probe_command(self, command: list[str], cancel_check) -> str:
+        """Sonda cancelável por geração (usada no fallback ffmpeg -i do conversor)."""
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", creationflags=flags,
+        )
+        deadline = time.monotonic() + MEDIA_PROBE_TIMEOUT_SECONDS
+        try:
+            while True:
+                if cancel_check():
+                    _stop_process(process)
+                    raise Cancelled()
+                if time.monotonic() >= deadline:
+                    _stop_process(process)
+                    raise RuntimeError(f"tempo limite de {MEDIA_PROBE_TIMEOUT_SECONDS:g}s excedido")
+                try:
+                    stdout, stderr = process.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if cancel_check():
+                raise Cancelled()
+        finally:
+            if process.poll() is None:
+                _stop_process(process)
+            for stream in (process.stdout, process.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+        return (stderr or "") + (stdout or "")
+
+    def _probe_media(self, source: Path, *, cancel_check=None) -> MediaProfile:
         command = [str(self._ffmpeg()), "-hide_banner", "-i", str(source)]
         self._record_ffmpeg_command(command, probe=True)
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        text = result.stderr + result.stdout
+        if cancel_check is None:
+            try:
+                result = subprocess.run(
+                    command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=MEDIA_PROBE_TIMEOUT_SECONDS,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"Não foi possível ler '{source.name}': a sonda de mídia excedeu "
+                    f"{MEDIA_PROBE_TIMEOUT_SECONDS:g}s."
+                ) from exc
+            text = result.stderr + result.stdout
+        else:
+            try:
+                text = self._run_media_probe_command(command, cancel_check)
+            except RuntimeError as exc:
+                raise RuntimeError(f"Não foi possível ler '{source.name}': {exc}") from exc
         container_start_match = re.search(r"Duration: [^,]+, start: (-?\d+(?:\.\d+)?)", text)
         container_start = float(container_start_match.group(1)) if container_start_match else 0.0
         duration_match = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", text)
         duration = 0.0
         if duration_match:
             duration = int(duration_match.group(1)) * 3600 + int(duration_match.group(2)) * 60 + float(duration_match.group(3))
-        stream_lines = [line for line in text.splitlines() if re.match(r"\s*Stream #\d+:\d+", line)]
-        video_line = next((line for line in stream_lines if "Video:" in line and "attached pic" not in line), "")
-        audio_line = next((line for line in stream_lines if "Audio:" in line), "")
+        stream_entries = []
+        for line in text.splitlines():
+            stream_match = re.match(r"\s*Stream #\d+:(\d+)", line)
+            if stream_match:
+                stream_entries.append((int(stream_match.group(1)), line))
+        stream_lines = [line for _index, line in stream_entries]
+        video_entry = next(
+            ((index, line) for index, line in stream_entries
+             if "Video:" in line and "attached pic" not in line),
+            None,
+        )
+        audio_entry = next(
+            ((index, line) for index, line in stream_entries if "Audio:" in line),
+            None,
+        )
+        video_index, video_line = video_entry if video_entry is not None else (None, "")
+        audio_index, audio_line = audio_entry if audio_entry is not None else (None, "")
         # `ffmpeg -i` normalmente sai com código 1 mesmo após ler uma mídia
         # válida. A presença de streams distingue isso de uma entrada ilegível.
         if not video_line and not audio_line:
@@ -7506,9 +8259,13 @@ class FfmpegToolsPanel:
             audio_layout = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(audio_channels, "stereo")
 
         rotate_match = re.search(r"rotation of\s*(-?\d+(?:\.\d+)?)", text, re.IGNORECASE)
-        if not rotate_match:
-            rotate_match = re.search(r"rotate\s*:\s*(-?\d+(?:\.\d+)?)", text, re.IGNORECASE)
-        rotation = round(float(rotate_match.group(1))) % 360 if rotate_match else 0
+        if rotate_match:
+            rotation = round(float(rotate_match.group(1))) % 360
+        else:
+            legacy_rotate_match = re.search(r"rotate\s*:\s*(-?\d+(?:\.\d+)?)", text, re.IGNORECASE)
+            # O tag `rotate` legado é horário; a convenção interna (display
+            # matrix e -display_rotation) é anti-horária.
+            rotation = round(-float(legacy_rotate_match.group(1))) % 360 if legacy_rotate_match else 0
 
         audio_codec_match = re.search(r"Audio:\s*([a-zA-Z0-9_]+)", audio_line)
         audio_codec = audio_codec_match.group(1).lower() if audio_codec_match else ""
@@ -7526,9 +8283,11 @@ class FfmpegToolsPanel:
         sar_match = re.search(r"SAR\s+(\d+[:/]\d+)", video_line, re.IGNORECASE)
         sar = sar_match.group(1).replace("/", ":") if sar_match else ""
 
+        video_streams = sum("Video:" in line and "attached pic" not in line for line in stream_lines)
         audio_streams = sum("Audio:" in line for line in stream_lines)
         subtitle_streams = sum("Subtitle:" in line for line in stream_lines)
-        data_streams = sum("Data:" in line or "Attachment:" in line for line in stream_lines)
+        data_streams = sum("Data:" in line for line in stream_lines)
+        attachment_streams = sum("Attachment:" in line for line in stream_lines)
 
         return MediaProfile(
             duration, bool(audio_line), width - width % 2, height - height % 2, fps,
@@ -7540,6 +8299,10 @@ class FfmpegToolsPanel:
             average_rate=average_rate,
             audio_start_seconds=audio_start,
             container_start_seconds=container_start,
+            video_streams=video_streams,
+            attachment_streams=attachment_streams,
+            video_index=video_index,
+            audio_index=audio_index,
         )
 
     def _max_audio_transition(self, clips) -> float:
@@ -7569,6 +8332,17 @@ class FfmpegToolsPanel:
         """Ângulo amigável para exibir (intervalo -179..180): 270 aparece como -90."""
         value = int(rotation) % 360
         return value - 360 if value > 180 else value
+
+    @staticmethod
+    def _rotation_direction_text(rotation: int) -> str:
+        """Giro de exibição por extenso; positivo é anti-horário (FFmpeg)."""
+        angle = FfmpegToolsPanel._rotation_display_angle(rotation)
+        if angle == 0:
+            return "0°"
+        if abs(angle) == 180:
+            return "180°"
+        direction = "horário" if angle < 0 else "anti-horário"
+        return f"{abs(angle)}° no sentido {direction}"
 
     @staticmethod
     def _rotation_storage_transpose(rotation: int) -> str:
@@ -7602,6 +8376,7 @@ class FfmpegToolsPanel:
         paths: list[Path],
         clips: list[MediaProfile],
         reencode_mp4: bool,
+        profile_choice: str = "Automático (preservar mais vídeo)",
     ) -> dict | None:
         """Monta a pergunta de orientação do join (None = não perguntar).
 
@@ -7629,7 +8404,7 @@ class FfmpegToolsPanel:
                 continue
             lines.append(
                 f"• {path.name} — {clip.width}x{clip.height} com giro de "
-                f"{self._rotation_display_angle(clip.rotation)}° "
+                f"{self._rotation_direction_text(clip.rotation)} "
                 f"(exibido {self._join_display_size(clip)[0]}x{self._join_display_size(clip)[1]})"
             )
         message = "Estes vídeos têm giro gravado nos metadados:\n" + "\n".join(lines) + "\n\nComo deseja gerar a saída?"
@@ -7638,8 +8413,8 @@ class FfmpegToolsPanel:
                 "\n\nAtenção: há vídeos em orientações de exibição diferentes; "
                 "os que não seguirem a referência entram com barras."
             )
-        first = video_clips[0]
-        display_width, display_height = self._join_display_size(first)
+        base = self._select_join_base(video_clips, profile_choice)
+        display_width, display_height = self._join_display_size(base)
         options: list[dict] = [
             {
                 "key": "bake",
@@ -7666,7 +8441,7 @@ class FfmpegToolsPanel:
                     "key": f"preserve:{paths.index(path)}",
                     "label": (
                         f"Manter o formato de {path.name}: {clip.width}x{clip.height} "
-                        f"com giro de {self._rotation_display_angle(rotation)}°"
+                        f"com giro de {self._rotation_direction_text(rotation)}"
                     ),
                     "detail": (
                         "Como o original: o arquivo guarda a resolução e o giro; "
@@ -7921,33 +8696,52 @@ class FfmpegToolsPanel:
             join_smart = False
             self._append_log("Há clipes com e sem áudio; a saída será reencodada para preencher silêncio sem deslocar a timeline.")
         output = self._recoverable_output(self.output_dir, "videos_juntos", ".mkv" if preserve_all_streams else ".mp4")
-        extra_streams = any(item.audio_streams > 1 or item.subtitle_streams or item.data_streams for item in clips)
+        extra_streams = any(
+            item.audio_streams > 1 or item.subtitle_streams or item.data_streams or item.attachment_streams
+            for item in clips
+        )
         if extra_streams:
             self._append_log(
                 "Streams detectados: "
                 + "; ".join(
-                    f"{path.name}: {clip.audio_streams} áudio, {clip.subtitle_streams} legenda, {clip.data_streams} dados/anexos"
+                    f"{path.name}: {clip.audio_streams} áudio, {clip.subtitle_streams} legenda, "
+                    f"{clip.data_streams} dados, {clip.attachment_streams} anexos"
                     for path, clip in zip(self.join_inputs, clips)
                 )
             )
         if not join_reencode and not join_smart:
             self._validate_video_copy_compatibility(clips, require_mp4=not preserve_all_streams, ignore_audio=not copy_audio)
             if preserve_all_streams:
-                topology = {((clip.audio_streams if copy_audio else 0), clip.subtitle_streams, clip.data_streams) for clip in clips}
+                topology = {
+                    (
+                        clip.audio_streams if copy_audio else 0,
+                        clip.subtitle_streams,
+                        clip.data_streams,
+                        clip.attachment_streams,
+                    )
+                    for clip in clips
+                }
                 if len(topology) != 1:
-                    raise RuntimeError("Para preservar todas as faixas sem reencode, todos os clipes precisam ter a mesma quantidade de áudio, legendas e dados/anexos.")
+                    raise RuntimeError("Para preservar todas as faixas sem reencode, todos os clipes precisam ter a mesma quantidade de áudio, legendas, dados e anexos.")
             if extra_streams and not preserve_all_streams:
-                self._append_log("O join sem reencode preserva o primeiro vídeo e o primeiro áudio; faixas extras, legendas e dados não são incluídos.")
+                for path, clip in zip(self.join_inputs, clips):
+                    self._log_secondary_stream_loss(
+                        clip, drop_audio=copy_audio, label=path.name,
+                    )
+            self._log_join_chapter_policy(chapters_preserved=True)
             list_file = self._work_file(self.output_dir, "join_list", ".txt")
             lines = []
             for path in self.join_inputs:
                 lines.append(f"file '{self._concat_escape(str(path.resolve()))}'")
             list_file.write_text("\n".join(lines), encoding="utf-8")
             try:
+                metadata_source = self.join_inputs[0]
                 mapping = self._join_copy_mapping(preserve_all_streams, copy_audio)
                 container_args = [] if preserve_all_streams else ["-movflags", "+faststart"]
                 self._execute(
-                    [str(self._ffmpeg()), "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), *mapping, "-c", "copy", *container_args, str(output)],
+                    [str(self._ffmpeg()), "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
+                     "-i", str(metadata_source), *mapping, "-c", "copy",
+                     "-map_metadata", "1", "-map_chapters", "1", *container_args, str(output)],
                     "Juntando sem reencodar",
                     1,
                     1,
@@ -7978,15 +8772,24 @@ class FfmpegToolsPanel:
         if strategy == "Smart Join" and transition_seconds <= smart_join_planner.NO_TRANSITION_SECONDS and not smart_audio_only_reencode and preserve_all_streams:
             self._validate_video_copy_compatibility(clips, require_mp4=not preserve_all_streams, ignore_audio=not copy_audio)
             if preserve_all_streams:
-                topology = {((clip.audio_streams if copy_audio else 0), clip.subtitle_streams, clip.data_streams) for clip in clips}
+                topology = {
+                    (
+                        clip.audio_streams if copy_audio else 0,
+                        clip.subtitle_streams,
+                        clip.data_streams,
+                        clip.attachment_streams,
+                    )
+                    for clip in clips
+                }
                 if len(topology) != 1:
-                    raise RuntimeError("Para preservar todas as faixas sem reencode, todos os clipes precisam ter a mesma quantidade de áudio, legendas e dados/anexos.")
+                    raise RuntimeError("Para preservar todas as faixas sem reencode, todos os clipes precisam ter a mesma quantidade de áudio, legendas, dados e anexos.")
             list_file = self._work_file(self.output_dir, "join_list", ".txt")
             lines = []
             for path in self.join_inputs:
                 lines.append(f"file '{self._concat_escape(str(path.resolve()))}'")
             list_file.write_text("\n".join(lines), encoding="utf-8")
             try:
+                metadata_source = self.join_inputs[0]
                 mapping = self._join_copy_mapping(preserve_all_streams, copy_audio)
                 container_args = [] if preserve_all_streams else ["-movflags", "+faststart"]
                 # O concat usa o início mais antigo de todas as faixas. O
@@ -7998,7 +8801,11 @@ class FfmpegToolsPanel:
                     # correção de no máximo 1 ms mantém os pacotes em cópia,
                     # sem duplicar timestamps no MKV ou recodificar faixas.
                     container_args += ["-bsf:a", "setts=ts='if(eq(PREV_OUTPTS,NOPTS),PTS,max(PTS,PREV_OUTPTS+0.001/TB))'"]
-                self._execute([str(self._ffmpeg()), "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), *mapping, "-c", "copy", *container_args, str(output)], "Join automático sem perda", 1, 1, sum(item.duration for item in clips))
+                self._log_join_chapter_policy(chapters_preserved=True)
+                self._execute([str(self._ffmpeg()), "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
+                               "-i", str(metadata_source), *mapping, "-c", "copy",
+                               "-map_metadata", "1", "-map_chapters", "1", *container_args, str(output)],
+                              "Join automático sem perda", 1, 1, sum(item.duration for item in clips))
                 return
             finally:
                 list_file.unlink(missing_ok=True)
@@ -8039,7 +8846,7 @@ class FfmpegToolsPanel:
         if preserve_rotation:
             self._append_log(
                 f"Perfil de saída: {base.width}x{base.height} com giro de "
-                f"{self._rotation_display_angle(base.rotation)}° (exibido {profile['width']}x{profile['height']}), "
+                f"{self._rotation_direction_text(base.rotation)} (exibido {profile['width']}x{profile['height']}), "
                 f"a {profile['fps']} fps, vídeo {profile['video_bitrate']}, áudio {profile['audio_bitrate']} "
                 f"{profile['audio_rate']} Hz/{profile['audio_channels']} canal(is)."
             )
@@ -8057,6 +8864,10 @@ class FfmpegToolsPanel:
         if normalized:
             self._append_log("Clipes normalizados para o perfil de saída: " + "; ".join(normalized))
         include_audio = any(clip.has_audio for clip in clips) and not audio_policy.startswith("Gerar saída sem áudio")
+        chapters_preserved = self._join_first_timeline_intact(transition_seconds, transition_label)
+        self._log_join_chapter_policy(chapters_preserved=chapters_preserved)
+        for path, clip in zip(self.join_inputs, clips):
+            self._log_secondary_stream_loss(clip, drop_audio=include_audio, label=path.name)
         if strategy == "Smart Join":
             # SmartJoin hibrido portado do Android: copia os corpos entre
             # keyframes em stream copy e recodifica apenas as emendas. Se o
@@ -8075,7 +8886,10 @@ class FfmpegToolsPanel:
             filters = self._fade_join_filter(clips, profile, transition_seconds, include_audio)
         else:
             filters = self._xfade_join_filter(clips, profile, transition_seconds, transition, include_audio)
+        used_encoder: str | None = None
         def build(acceleration):
+            nonlocal used_encoder
+            used_encoder = acceleration.encoder
             input_args = [str(self._ffmpeg()), "-hide_banner", "-y"]
             for path in self.join_inputs:
                 input_args += ["-i", str(path)]
@@ -8096,7 +8910,11 @@ class FfmpegToolsPanel:
                 else:
                     map_video = "[vout]"
             audio_output_args = ["-map", "[aout]", *self._join_audio_args(profile)] if include_audio else ["-an"]
-            return [*input_args[:3], *prefix, *input_args[3:], "-filter_complex", filter_text, "-map", map_video, *audio_output_args, *self._video_args(acceleration, profile["video_bitrate"]), "-r", profile["fps"], "-movflags", "+faststart", str(encode_target)]
+            return [*input_args[:3], *prefix, *input_args[3:], "-filter_complex", filter_text, "-map", map_video, *audio_output_args,
+                    *self._video_args(acceleration, profile["video_bitrate"]), *hevc_tag_arguments(acceleration.encoder, output.suffix),
+                    "-r", profile["fps"], "-map_metadata", "0",
+                    "-map_chapters", "0" if chapters_preserved else "-1",
+                    "-movflags", "+faststart", str(encode_target)]
         output_duration = sum(item.duration for item in clips)
         if transition_label != "Fade in/out":
             output_duration -= transition_seconds * (len(clips) - 1)
@@ -8108,11 +8926,16 @@ class FfmpegToolsPanel:
                 self._execute_video("Juntando vídeos", build, duration_seconds=max(0.1, output_duration))
                 # Passo 2: remux rápido (-c copy) gravando a display matrix de
                 # verdade no MP4 (mesmo mecanismo F-03 da ferramenta Girar).
+                # A tag vem do encoder que REALMENTE produziu o encode (pode ser
+                # diferente do codec da fonte), não do perfil de entrada.
+                remux_tag = hevc_tag_arguments(used_encoder or "", output.suffix)
                 self._execute(
                     [
                         str(self._ffmpeg()), "-hide_banner", "-y",
                         "-display_rotation:v:0", str(base.rotation % 360),
-                        "-i", str(encode_target), "-c", "copy", "-movflags", "+faststart", str(output),
+                        "-i", str(encode_target), "-c", "copy", *remux_tag,
+                        "-map_metadata", "0", "-map_chapters", "0",
+                        "-movflags", "+faststart", str(output),
                     ],
                     "Gravando giro de exibição no arquivo final",
                     1,
@@ -8676,6 +9499,7 @@ class FfmpegToolsPanel:
             "-fflags", "+genpts",
             "-f", "concat", "-safe", "0", "-i", str(manifest_path),
         ]
+        metadata_input_index: int | None = None
         if include_audio and paths and medias:
             # Áudio é decodificado/codificado uma única vez. Não há AAC delay
             # acumulado em corpos/emendas nem lacunas quando falta uma faixa.
@@ -8683,6 +9507,9 @@ class FfmpegToolsPanel:
                 if input_offsets and abs(input_offsets[index]) > 0.000001:
                     args += ["-ss", self._fmt_seconds(input_offsets[index])]
                 args += ["-i", str(path)]
+            if paths:
+                metadata_input_index = 1 + len(paths)
+                args += ["-i", str(paths[0])]
             filters = []
             labels = []
             for index, media in enumerate(medias):
@@ -8712,7 +9539,20 @@ class FfmpegToolsPanel:
                      "-c:v", "copy", "-c:a", "aac", "-b:a", str(target["audio_bitrate"]),
                      "-ar", str(target["audio_rate"]), "-ac", str(target["audio_channels"])]
         else:
+            if paths:
+                metadata_input_index = 1
+                args += ["-i", str(paths[0])]
             args += ["-map", "0:v:0", "-c:v", "copy", "-an"]
+        preserve_chapters = self._join_first_timeline_intact(
+            transition_seconds, "", fade_in_out,
+        )
+        if metadata_input_index is not None:
+            args += [
+                "-map_metadata", str(metadata_input_index),
+                "-map_chapters", str(metadata_input_index) if preserve_chapters else "-1",
+            ]
+        else:
+            args += ["-map_chapters", "-1"]
         if target["codec_family"] == "hevc":
             # hev1 sinaliza VPS/SPS/PPS dentro do stream: as emendas podem
             # usar parâmetros distintos dos corpos copiados.
@@ -8746,6 +9586,7 @@ class FfmpegToolsPanel:
                         f"{self._fmt_seconds(start)}%{self._fmt_seconds(end)}"]
         command += [str(path)]
         self._record_ffmpeg_command(command, probe=True)
+        deadline = time.monotonic() + SMART_JOIN_PROBE_TIMEOUT_SECONDS
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as process:
             while True:
@@ -8753,6 +9594,10 @@ class FfmpegToolsPanel:
                     process.kill()
                     process.communicate()
                     raise Cancelled()
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    process.communicate()
+                    raise RuntimeError(f"Não consegui analisar {path.name}: tempo limite excedido.")
                 try:
                     stdout, stderr = process.communicate(timeout=0.2)
                     break
@@ -8764,6 +9609,20 @@ class FfmpegToolsPanel:
             return json.loads(stdout)
         except (ValueError, TypeError) as exc:
             raise RuntimeError(f"Sonda inválida para {path.name}") from exc
+
+    @staticmethod
+    def _validate_final_video_profile(path: Path, info: dict, codec: str, width: int, height: int,
+                                      rotation: int) -> None:
+        """A geometria codificada e a matriz juntas definem o quadro exibido."""
+        actual = vc.parse_ffprobe_metadata(info)
+        expected = (codec, width, height, rotation % 360)
+        if (actual.video_codec, actual.width, actual.height, actual.rotation) != expected:
+            raise RuntimeError(
+                f"Perfil de vídeo divergente em {path.name}: "
+                f"{actual.video_codec} {actual.width}x{actual.height} giro {actual.rotation}°; "
+                f"esperado {codec} {width}x{height} giro {rotation % 360}° (anti-horário)."
+            )
+        vc.validate_faststart(path)
 
     def _smart_join_validate_video(self, path: Path, expected: float, frame_count: int,
                                    fps: float, max_source_gap: float = 0.0) -> None:
@@ -9143,6 +10002,8 @@ class FfmpegToolsPanel:
                         self._smart_join_validate_decoded_junction(staged_output, position, durations[key], fps)
                     position += durations[key]
                 final_info = self._smart_join_probe(staged_output)
+                self._validate_final_video_profile(staged_output, final_info, target["codec_family"],
+                                                   target["width"], target["height"], target["rotation"])
                 audio_streams = [s for s in final_info.get("streams", []) if s.get("codec_type") == "audio"]
                 if include_audio:
                     if len(audio_streams) != 1:
