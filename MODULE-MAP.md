@@ -13,6 +13,7 @@ repositório.
 | abrir-app-e-abas | janela principal, tela inicial, abas, Configurações, Ocorrência, Ondas | [src/sig_app.py](src/sig_app.py) `SigApp` | [tests/test_tools_tabs_layout.py](tests/test_tools_tabs_layout.py) |
 | fila-interface | fluidez, agrupamento de estados e rolagem do log | [src/ui_drain.py](src/ui_drain.py), [SigApp](src/sig_app.py) `_poll_ui_queue` | [fila](tests/test_ui_drain.py), [rolagem](tests/test_activity_log_scroll.py) |
 | despacho-interface | mensagens dos workers, ordem do log e tratamento de erros | [src/ui_dispatch.py](src/ui_dispatch.py) `HANDLERS` | [tests/test_ui_drain.py](tests/test_ui_drain.py) |
+| fluxo-lote | sequência de conversão, VAD, envio, histórico e relatório final | [src/batch_workflow.py](src/batch_workflow.py) | [tests/test_batch_workflow.py](tests/test_batch_workflow.py) |
 | widget-slider-tooltip | slider, tooltip, NodeSlider, ícone, olho, varinha | [src/ui_widgets.py](src/ui_widgets.py) `NodeSlider` | [tests/test_parallel_slider.py](tests/test_parallel_slider.py) |
 | previa-a4-zoom | prévia do documento muda de largura, zoom 25/50/100, A4 físico, caixa da prévia | [src/sig_app.py](src/sig_app.py) `_document_preview_stage_width` | [tests/test_document_templates.py](tests/test_document_templates.py) |
 | stt-transcricao | transcrever, provedor STT, upload, lote, diarização | [src/stt_clients.py](src/stt_clients.py) | [tests/test_stt_provider_rules.py](tests/test_stt_provider_rules.py) |
@@ -119,7 +120,7 @@ repositório.
 | `src/ui_widgets.py` | 972 | `NodeSlider`, tooltips, `PreviewIconButton`, ícones PIL/vetoriais (olho, varinha, microfones) e matemática dos sliders (`parallel_values`, `step_values`). |
 | `src/ui_drain.py` | — | Orçamento da fila principal Tk e consolidação de estados intermediários por chave. |
 | `src/ui_dispatch.py` | — | Tabela de mensagens da interface, descarga do log antes dos comandos e isolamento de erros por mensagem. Não agenda o próximo ciclo. |
-| `src/ui_messages_activity.py` | 120 | Log, progresso, histórico, oferta de relatório e término do lote na interface. |
+| `src/ui_messages_activity.py` | 124 | Log, progresso, histórico, oferta de relatório, botão de pasta e término do lote na interface. |
 | `src/ui_messages_live.py` | 65 | Gravação e mensagens da sessão ao vivo, inclusive resultados atrasados. |
 | `src/ui_messages_assistant.py` | 243 | Resultados do assistente de texto e qualificação. |
 | `src/ui_messages_documents.py` | 171 | Cópia, prévia e salvamento de documentos. |
@@ -147,6 +148,7 @@ repositório.
 | `src/batch_errors.py` | 119 | Rótulos curtos dos erros do lote (uma linha viva por TIPO, com contagem). |
 | `src/media_probe.py` | 107 | Duração de mídia: cabeçalho WAV (barato) e sonda `ffprobe`/`ffmpeg -i` (resumo antes do envio). |
 | `src/batch_execution.py` | 85 | Futures do lote com cancelamento imediato (`cancellable_executor`, `iter_completed`) e `split_balanced` do VAD. |
+| `src/batch_workflow.py` | 211 | Orquestra as etapas do lote e notifica a interface pela fila. Não cria janelas nem acessa widgets. |
 | `src/media_files.py` | 93 | Extensões/MIME suportados e detecção de tipo (`is_video_file`, `is_transcription_ready_*`). |
 | `src/text_tools.py` | 80 | `ajustar_texto_oitiva`: normaliza a oitiva em linha única com `"; "` padrão (botão varinha). |
 | `src/audio_io.py` | 40 | Conversão PCM ↔ WAV da captura ao vivo (só constantes e escrita). |
@@ -245,7 +247,7 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
                 ffmpeg_timelines.py, ffmpeg_preview_player.py, ffmpeg_task_results.py,
                 transcriptions_panel.py, local_asr_panel.py, ui_dispatch.py, ui_messages_*.py
-Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py
+Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py, batch_workflow.py
 Integrações ... stt_clients.py, gemini_stt_client.py, grok_stt_client.py, http_clients.py,
                 text_models.py, imei_lookup.py
 Processamento . transcription_parsing.py, log_formatting.py, documents.py,

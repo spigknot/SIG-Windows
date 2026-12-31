@@ -25,6 +25,7 @@ HANDLERS = {
     "progress": activity.progress,
     "html_ready": activity.html_ready,
     "history_saved": activity.history_saved,
+    "show_folder": activity.show_folder,
     "done": activity.done,
     "settings_key": tools.settings_key,
     "local_text_model_changed": tools.local_text_model_changed,

@@ -112,6 +112,10 @@ def history_saved(self, message):
         panel.refresh(select_id=select_id)
 
 
+def show_folder(self, message):
+    self._show_folder_button(visible=True)
+
+
 def done(self, message):
     self.running = False
     self._set_controls_state("normal")

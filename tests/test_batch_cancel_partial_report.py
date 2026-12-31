@@ -28,7 +28,7 @@ from domain_models import AudioJob, Cancelled  # noqa: E402
 from reporting import jobs_with_material  # noqa: E402
 from sig_app import SigApp  # noqa: E402
 
-FONTE_SIG_APP = (ROOT / "src" / "sig_app.py").read_text(encoding="utf-8")
+FONTE_WORKFLOW = (ROOT / "src" / "batch_workflow.py").read_text(encoding="utf-8")
 
 
 def _job(nome: str, **kwargs) -> AudioJob:
@@ -228,7 +228,7 @@ class CancelamentoNoWorkflowTest(unittest.TestCase):
     """Vacina AST: o cancelamento não pode marcar os jobs como "problema"."""
 
     def test_handler_de_cancelamento_sem_job_error(self):
-        tree = ast.parse(FONTE_SIG_APP)
+        tree = ast.parse(FONTE_WORKFLOW)
         funcoes = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
         handlers = []
         for node in ast.walk(funcoes["_workflow"]):

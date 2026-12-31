@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import sig_app
+import batch_workflow
 import stt_clients
 from domain_models import AudioJob, Cancelled
 from providers import (DEFAULT_SETTINGS, GROK_API_NAME, GEMINI_API_NAME, ASSEMBLYAI_API_NAME,
@@ -81,6 +82,9 @@ class ConcatenatedFlowTests(unittest.TestCase):
         self.app.uploader = FakeUploader(self.calls)
         self.base = patch.object(sig_app, "app_base_dir", return_value=self.directory)
         self.base.start(); self.addCleanup(self.base.stop)
+        worker_base = patch.object(batch_workflow, "app_base_dir", return_value=self.directory)
+        worker_base.start()
+        self.addCleanup(worker_base.stop)
 
     def test_one_http_inference_reconstructs_original_records_and_relative_timestamps(self):
         self.app._run_transcriptions(self.jobs, self.settings)
@@ -202,7 +206,7 @@ class ConcatenatedFlowTests(unittest.TestCase):
                 self.assertEqual("ready", job.mode)
             self.assertFalse(self.calls)
         app._run_conversions = prepare
-        with patch.object(sig_app, "write_html_report") as report:
+        with patch.object(batch_workflow, "write_html_report") as report:
             app._workflow([self.jobs[1].original_path, self.jobs[0].original_path], "as_is", False, True,
                           "Silero", True, True, "1", self.settings)
         app._run_vad_on_jobs.assert_not_called()
@@ -387,7 +391,7 @@ class AutomaticGeminiConcatenationTests(unittest.TestCase):
             self.assertFalse(self.calls)
         app._run_conversions = prepare
         with patch.object(sig_app, "create_transcription_uploader", return_value=FakeUploader(self.calls)), \
-             patch.object(sig_app, "write_html_report") as report:
+             patch.object(batch_workflow, "write_html_report") as report:
             app._workflow([job.original_path for job in self.jobs], "ready", False, False,
                           "Off", True, False, "1", settings)
         app._run_pipelined_conversions_and_transcriptions.assert_not_called()

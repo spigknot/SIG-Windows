@@ -91,7 +91,7 @@ class DrainTests(unittest.TestCase):
             assistant_multi_text_result assistant_multi_error assistant_names_result assistant_task_error
             assistant_finished imei_result imei_error qrcode_shortened qrcode_shorten_error
             update_available_sync update_sync_file_progress update_sync_file_done update_not_found
-            update_check_error update_progress update_error update_ready update_ready_sync done'''.split()
+            update_check_error update_progress update_error update_ready update_ready_sync show_folder done'''.split()
         self.assertEqual(set(HANDLERS), set(expected))
         for kind in expected:
             self.assertEqual(HANDLERS[kind].__name__, kind)

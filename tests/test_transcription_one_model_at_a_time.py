@@ -44,12 +44,12 @@ from sig_app import (  # noqa: E402
 FONTE = (RAIZ / "src" / "sig_app.py").read_text(encoding="utf-8")
 
 
-def _no_fonte(nome: str) -> ast.FunctionDef:
-    arvore = ast.parse(FONTE)
+def _no_fonte(nome: str, fonte: str = FONTE) -> ast.FunctionDef:
+    arvore = ast.parse(fonte)
     for ast_no in ast.walk(arvore):
         if isinstance(ast_no, ast.FunctionDef) and ast_no.name == nome:
             return ast_no
-    raise AssertionError(f"método {nome} não encontrado em sig_app.py")
+    raise AssertionError(f"método {nome} não encontrado no código-fonte")
 
 
 def _metodo_fonte(nome: str) -> str:
@@ -366,7 +366,7 @@ class ExecucaoSequencialNoCodigoTest(unittest.TestCase):
         self.assertEqual([], chamadas, "o HTML do lote não pode sair por modelo")
 
     def test_workflow_gera_o_html_uma_vez_depois_das_transcricoes(self):
-        metodo = _no_fonte("_workflow")
+        metodo = _no_fonte("_workflow", (RAIZ / "src" / "batch_workflow.py").read_text(encoding="utf-8"))
 
         def linhas(nome: str) -> list[int]:
             encontradas = []

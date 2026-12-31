@@ -450,7 +450,7 @@ class LinhaDeConclusaoTest(unittest.TestCase):
     """
 
     def test_status_final_e_sem_caminho(self):
-        tree = ast.parse((ROOT / "src" / "sig_app.py").read_text(encoding="utf-8"))
+        tree = ast.parse((ROOT / "src" / "batch_workflow.py").read_text(encoding="utf-8"))
         workflow = next(
             node
             for node in ast.walk(tree)

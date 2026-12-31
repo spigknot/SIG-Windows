@@ -63,6 +63,7 @@ MODULOS_SEM_UI = [
     "audio_io",
     "batch_errors",
     "batch_execution",
+    "batch_workflow",
     "media_probe",
     "ffmpeg_media_profiles",
     "prompt_store",
