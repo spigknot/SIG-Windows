@@ -91,6 +91,24 @@ def blocos_reexportados():
     return blocos
 
 
+class PreviewGeometryContractTest(unittest.TestCase):
+    def test_geometria_independente_e_reexportada_sem_copias(self):
+        import ffmpeg_preview_geometry as geometry
+        import ffmpeg_tools_panel as panel
+
+        tree = ast.parse(Path(geometry.__file__).read_text(encoding='utf-8'))
+        self.assertTrue(ast.get_docstring(tree))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.module, 'dataclasses')
+            self.assertNotIsInstance(node, ast.Import)
+        names = {node.name for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
+        self.assertTrue({'PreviewSelection', 'PreviewViewport', 'preview_zoom_offsets',
+                         'selection_between_filters', 'selection_crop_pixels'} <= names)
+        for name in names:
+            self.assertIs(getattr(panel, name), getattr(geometry, name), name)
+
+
 class ReexportContractTest(unittest.TestCase):
     def test_existem_blocos_de_reexport(self):
         blocos = blocos_reexportados()

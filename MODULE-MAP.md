@@ -37,7 +37,7 @@ repositório.
 ## Panorama (inventário de 12/12/2026: 58 fontes, 56.732 linhas em `src/`)
 
 - **Hotspots** (risco concentrado): `src/sig_app.py` (~19,8k, monólito de
-  orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (9.599),
+  orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (~10,3k),
   `src/video_convert_tab.py` (3.549) e `src/video_conversion.py` (2.473) —
   somam ~2/3 do código. Todo o resto tem < 1,1k linhas, exceto
   `src/local_asr_engine.py` (~2k, motores + costura + benchmark) e
@@ -94,7 +94,8 @@ repositório.
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
 | `src/sig_app.py` | ~19k | Janela principal: 7 abas (`live`, `files`, `qualification`, `imei`, `ffmpeg`, `diarias`, `qrcode`), Configurações (Modelos, Policial, Chaves API, Prompts, Avançado), threads de conversão/transcrição/VAD, `main()` e bootstrap. |
-| `src/ffmpeg_tools_panel.py` | ~9,6k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
+| `src/ffmpeg_tools_panel.py` | ~10,3k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
+| `src/ffmpeg_preview_geometry.py` | 396 | Geometria da prévia, zoom e recorte. Sem widgets ou execução do FFmpeg; nomes reexportados pelo painel. |
 | `src/video_convert_tab.py` | ~3,5k | Subaba Converter Vídeos: presets, sondagem, conversão individual/lote com fallback para CPU e validação do MP4. |
 | `src/transcriptions_panel.py` | 806 | Tela Transcrições: histórico de tabelas, prévia, renomear/juntar/exportar/excluir, uso de `temp/`. |
 | `src/prompts_panel.py` | 433 | Aba Prompts das Configurações: listar/editar/salvar/importar/apagar e baixar o padrão do R2 (sem conhecer SigApp nem rede). |
