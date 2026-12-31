@@ -119,6 +119,12 @@ repositório.
 | `src/ui_widgets.py` | 972 | `NodeSlider`, tooltips, `PreviewIconButton`, ícones PIL/vetoriais (olho, varinha, microfones) e matemática dos sliders (`parallel_values`, `step_values`). |
 | `src/ui_drain.py` | — | Orçamento da fila principal Tk e consolidação de estados intermediários por chave. |
 | `src/ui_dispatch.py` | — | Tabela de mensagens da interface, descarga do log antes dos comandos e isolamento de erros por mensagem. Não agenda o próximo ciclo. |
+| `src/ui_messages_activity.py` | 120 | Log, progresso, histórico, oferta de relatório e término do lote na interface. |
+| `src/ui_messages_live.py` | 65 | Gravação e mensagens da sessão ao vivo, inclusive resultados atrasados. |
+| `src/ui_messages_assistant.py` | 243 | Resultados do assistente de texto e qualificação. |
+| `src/ui_messages_documents.py` | 171 | Cópia, prévia e salvamento de documentos. |
+| `src/ui_messages_tools.py` | 63 | Preferências, modelos locais, QR Code e IMEI. |
+| `src/ui_messages_updates.py` | 99 | Avisos e progresso do atualizador na interface. |
 
 ## C. Regra pura — STT, texto, transcrição e áudio
 
@@ -238,7 +244,7 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 ```
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
                 ffmpeg_timelines.py, ffmpeg_preview_player.py, ffmpeg_task_results.py,
-                transcriptions_panel.py, local_asr_panel.py, ui_dispatch.py
+                transcriptions_panel.py, local_asr_panel.py, ui_dispatch.py, ui_messages_*.py
 Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py
 Integrações ... stt_clients.py, gemini_stt_client.py, grok_stt_client.py, http_clients.py,
                 text_models.py, imei_lookup.py

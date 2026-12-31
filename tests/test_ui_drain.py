@@ -96,6 +96,19 @@ class DrainTests(unittest.TestCase):
         for kind in expected:
             self.assertEqual(HANDLERS[kind].__name__, kind)
 
+    def test_dispatch_uses_domain_functions_without_importing_window(self):
+        import ast
+        import ui_dispatch
+        modules = {fn.__module__ for fn in ui_dispatch.HANDLERS.values()}
+        self.assertEqual(modules, {'ui_messages_' + group for group in
+                         ('activity', 'live', 'assistant', 'documents', 'tools', 'updates')})
+        for name in modules | {'ui_dispatch'}:
+            tree = ast.parse(Path(sys.modules[name].__file__).read_text(encoding='utf8'))
+            self.assertTrue(ast.get_docstring(tree), name)
+            imports = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+            imports.update(a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names)
+            self.assertFalse(imports & {'sig_app', 'ui_dispatch'}, name)
+
     def test_budget_rearms_and_retains_order(self):
         app = self.app
         app._append_activity_log = Mock()

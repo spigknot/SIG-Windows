@@ -11,13 +11,6 @@ import tkinter as tk
 from tkinter import ttk
 from sig_app import SigApp
 
-try:
-    _root = tk.Tk()
-    _root.withdraw()
-    TK_AVAILABLE = True
-except tk.TclError:
-    TK_AVAILABLE = False
-
 
 def make_preview(window):
     """Monta somente a aba em teste, sem rede e sem inicializar os outros serviços."""
@@ -41,15 +34,24 @@ def make_preview(window):
     return app
 
 
-@unittest.skipUnless(TK_AVAILABLE, "tkinter indisponível")
 class QrCodeHistoryPanelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Não tomar a raiz padrão de outros testes Tk durante a descoberta.
+        try:
+            cls.root = tk.Tk()
+        except tk.TclError as exc:
+            raise unittest.SkipTest("tkinter indisponível") from exc
+        cls.addClassCleanup(cls.root.destroy)
+        cls.root.withdraw()
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         patched = patch("qrcode_history.qrcode_history_path", return_value=Path(directory.name) / "history.jsonl")
         patched.start()
         self.addCleanup(patched.stop)
-        self.window = tk.Toplevel(_root)
+        self.window = tk.Toplevel(self.root)
         self.window.geometry("1080x720")
         self.addCleanup(self.window.destroy)
         self.app = make_preview(self.window)
