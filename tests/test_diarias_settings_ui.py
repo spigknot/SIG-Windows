@@ -37,7 +37,7 @@ class DiariasSettingsIntegrationTest(unittest.TestCase):
         panel.profile_name_var.set('Perfil de teste')
         for key, _label, example in PROFILE_FIELDS:
             panel.field_vars[key].set('1' if key == 'classe' else example)
-        with patch.object(sig_app, 'save_settings', wraps=sig_app.save_settings) as save_settings:
+        with patch('settings_actions.save_settings', wraps=sig_app.save_settings) as save_settings:
             self.footer_button(win, 'Salvar').invoke()
             self.assertFalse(panel.editing)
             self.assertTrue(win.winfo_exists())
@@ -54,6 +54,24 @@ class DiariasSettingsIntegrationTest(unittest.TestCase):
             self.footer_button(win, 'Salvar').invoke()
             save_settings.assert_called_once()
             self.assertFalse(win.winfo_exists())
+
+    def test_cancelar_descarta_e_salvar_preserva_perfil_ativo_sem_abrir_avancado(self):
+        self.app.settings.update(police_name='Inicial', stt_keyword_profile='Teste',
+                                 stt_keyword_profiles={'Teste': ['Avenida']})
+        for action, value in [('Cancelar', 'Descartar'), ('Salvar', 'Confirmado')]:
+            self.app.open_settings(police_subtab='Oitiva')
+            win = self.app.diarias_profiles_panel.parent.winfo_toplevel()
+            frame = win.police_subtab_pages['Oitiva'].winfo_children()[0]
+            entry, = frame.grid_slaves(row=0, column=1)
+            self.assertEqual('Inicial', entry.get())
+            entry.delete(0, 'end')
+            entry.insert(0, value)
+            self.footer_button(win, action).invoke()
+            self.assertFalse(win.winfo_exists())
+        saved = sig_app.load_settings()
+        self.assertEqual('Confirmado', saved['police_name'])
+        self.assertEqual('Teste', saved['stt_keyword_profile'])
+        self.assertEqual(['Avenida'], saved['stt_keyword_profiles']['Teste'])
 
     def test_salvar_invalido_mantem_editor_e_voltar_sem_edicoes_nao_avisa(self):
         self.app.open_settings(police_subtab='Diárias')

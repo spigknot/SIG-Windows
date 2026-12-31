@@ -34,6 +34,7 @@ repositório.
 | settings-e-chaves | settings.json, DEFAULT_SETTINGS, normalizar, chave API | [src/settings_store.py](src/settings_store.py) | [tests/test_api_key_import.py](tests/test_api_key_import.py) |
 | configuracoes-api | campos, importação e visibilidade das chaves | [src/settings_api.py](src/settings_api.py) | [tests/test_api_key_visibility.py](tests/test_api_key_visibility.py) |
 | janela-configuracoes | navegação, tamanho natural e abertura sob demanda | [src/settings_window.py](src/settings_window.py) | [tests/test_settings_performance.py](tests/test_settings_performance.py) |
+| configuracoes-rodape | Salvar, Cancelar e Voltar durante edição de perfil | [src/settings_actions.py](src/settings_actions.py) | [tests/test_diarias_settings_ui.py](tests/test_diarias_settings_ui.py) |
 | configuracoes-avancado | paralelismo e perfis de palavras-chave | [src/settings_advanced.py](src/settings_advanced.py) | [tests/test_cpu_cores.py](tests/test_cpu_cores.py) |
 | configuracoes-prompts | abertura do editor na primeira visita | [src/settings_prompts.py](src/settings_prompts.py) | [tests/test_settings_performance.py](tests/test_settings_performance.py) |
 | configuracoes-modelos | seletores REST, streaming, modelos locais e de texto | [src/settings_models.py](src/settings_models.py) | [tests/test_local_asr_ui.py](tests/test_local_asr_ui.py) |
@@ -106,7 +107,7 @@ repositório.
 
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
-| `src/sig_app.py` | ~19k | Janela principal: 7 abas (`live`, `files`, `qualification`, `imei`, `ffmpeg`, `diarias`, `qrcode`), Configurações (Modelos, Policial, Chaves API, Prompts, Avançado), threads de conversão/transcrição/VAD, `main()` e bootstrap. |
+| `src/sig_app.py` | ~16,7k | Janela principal: 7 abas (`live`, `files`, `qualification`, `imei`, `ffmpeg`, `diarias`, `qrcode`), coordenação das Configurações, threads de conversão/transcrição/VAD, `main()` e bootstrap. |
 | `src/ffmpeg_tools_panel.py` | ~9,4k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
 | `src/ffmpeg_task_results.py` | 339 | `FfmpegTaskTracker` e `ToolResultCard`: exibição do progresso, comandos, erros e resultados; não executa a conversão. |
 | `src/ffmpeg_timelines.py` | 301 | Widgets de linha do tempo, desenho de ondas e conversão entre coordenadas e tempo; sem controle do player. |
@@ -127,6 +128,7 @@ repositório.
 | `src/ui_widgets.py` | 972 | `NodeSlider`, tooltips, `PreviewIconButton`, ícones PIL/vetoriais (olho, varinha, microfones) e matemática dos sliders (`parallel_values`, `step_values`). |
 | `src/ui_drain.py` | — | Orçamento da fila principal Tk e consolidação de estados intermediários por chave. |
 | `src/settings_window.py` | — | Estado por abertura, navegação, estilos e tamanho da janela. |
+| `src/settings_actions.py` | — | Rodapé contextual, validação e envio dos valores para `settings_store`. |
 | `src/settings_advanced.py` | — | Paralelismo por núcleos físicos e edição de perfis de palavras-chave. |
 | `src/settings_prompts.py` | — | Criação sob demanda do painel de prompts. |
 | `src/settings_api.py` | — | Montagem dos campos, máscara e importação de chaves; não grava configurações. |
@@ -260,7 +262,7 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 ```
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
                 settings_window.py, settings_models.py, settings_police.py, settings_api.py,
-                settings_advanced.py, settings_prompts.py,
+                settings_advanced.py, settings_prompts.py, settings_actions.py,
                 ffmpeg_timelines.py, ffmpeg_preview_player.py, ffmpeg_task_results.py,
                 transcriptions_panel.py, local_asr_panel.py, ui_dispatch.py, ui_messages_*.py
 Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py,

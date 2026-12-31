@@ -902,7 +902,7 @@ class SeletoresCodigoTest(BaseTkTest):
         arvore = ast.parse(fonte)
         abertos = [n for n in ast.walk(arvore)
                    if isinstance(n, ast.FunctionDef) and n.name == "build_models"]
-        rodape = ast.parse((ROOT / 'src' / 'sig_app.py').read_text(encoding='utf8'))
+        rodape = ast.parse((ROOT / 'src' / 'settings_actions.py').read_text(encoding='utf8'))
         funcoes = {n.name: n for tree in (abertos[0], rodape) for n in ast.walk(tree)
                    if isinstance(n, ast.FunctionDef)}
         for nome in ("models_changed", "save_and_close"):
