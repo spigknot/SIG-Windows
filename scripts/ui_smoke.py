@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 import tkinter as tk
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -61,6 +62,25 @@ def _destroy_toplevels(root: tk.Tk) -> None:
     for child in root.winfo_children():
         if isinstance(child, tk.Toplevel) and child.winfo_exists():
             child.destroy()
+
+
+@contextmanager
+def _dialogo_modal_reprova():
+    """Diálogo inesperado vira falha: no desktop oculto ninguém o responderia.
+
+    Sem isto, a oferta "Retomar FFmpeg" prendeu o preflight por 47 minutos.
+    Responder "cancel" adia a decisão e não altera dados do usuário.
+    """
+    abertos: list[str] = []
+
+    def cancelar(dialogo, **_opcoes):
+        abertos.append(str(dialogo.options.get("title") or type(dialogo).__name__))
+        return "cancel"
+
+    with patch("tkinter.commondialog.Dialog.show", cancelar):
+        yield
+    if abertos:
+        raise RuntimeError("diálogo modal inesperado: " + ", ".join(abertos))
 
 
 def _check_transcription_language_selector(app) -> None:
@@ -2439,7 +2459,11 @@ def run(*, quiet: bool = False) -> int:
         root.withdraw()
         # The smoke test validates UI construction, not local encoder probing.
         # The probe requires a packaged ffmpeg.exe and is tested by release gates.
-        with patch.object(sig_app.FfmpegToolsPanel, "_load_available_accelerations", lambda _self: None):
+        # Tarefas FFmpeg pendentes sao dados reais do usuario (%APPDATA%): o
+        # smoke nao pode oferece-las nem limpa-las.
+        with _dialogo_modal_reprova(), patch.object(
+            sig_app.FfmpegToolsPanel, "_load_available_accelerations", lambda _self: None
+        ), patch.object(sig_app.FfmpegToolsPanel, "_offer_ffmpeg_recovery", lambda _self: None):
             app = sig_app.SigApp(root)
             missing = [name for name in TAB_BUTTONS if not hasattr(app, name)]
             if missing:

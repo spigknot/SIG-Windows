@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -97,6 +98,42 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(restarted.state["status"], "failed")
             self.assertTrue(restarted.work_root.is_dir())
 
+    def test_failure_before_any_work_is_not_offered_again(self):
+        """MP4 corrompido falha na leitura: "Retomar" só repetiria o mesmo erro (30/12)."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            job = RecoveryJob.create(root / "registry", {"output_dir": str(root)}, [])
+            job.directory("pasta ainda vazia")
+            job.finish("failed")
+            self.assertEqual([], RecoveryJob.pending(root / "registry"))
+            self.assertFalse(job.journal.exists())
+            self.assertFalse(job.work_root.exists())
+
+    def test_failure_after_publishing_part_of_the_batch_stays_resumable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "um.mp4"
+            output.write_bytes(b"published")
+            job = RecoveryJob.create(root / "registry", {"output_dir": str(root)}, [])
+            job.mark_published(output)
+            job.finish("failed")
+            self.assertEqual([job.journal], RecoveryJob.pending(root / "registry"))
+            shutil.rmtree(job.work_root)
+            self.assertEqual([job.journal], RecoveryJob.pending(root / "registry"))
+
+    def test_failed_job_without_work_folder_is_preserved_but_not_offered(self):
+        """Falhas antigas sem pasta de trabalho; o disco pode só estar desconectado."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            job = RecoveryJob.create(root / "registry", {"output_dir": str(root)}, [])
+            job.state["status"] = "failed"
+            job.save()
+            shutil.rmtree(job.work_root)
+            self.assertEqual([], RecoveryJob.pending(root / "registry"))
+            self.assertTrue(job.journal.is_file())
+            job.work_root.mkdir()
+            self.assertEqual([job.journal], RecoveryJob.pending(root / "registry"))
+
     def test_cleanup_expires_only_terminal_journals_and_never_foreign_roots(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
@@ -104,6 +141,7 @@ class RecoveryTests(unittest.TestCase):
             output_dir.mkdir()
             running = RecoveryJob.create(registry, {"output_dir": str(output_dir)}, [])
             failed = RecoveryJob.create(registry, {"output_dir": str(output_dir)}, [])
+            (failed.work_root / "partial.bin").write_bytes(b"partial")
             failed.finish("failed")
             finished = RecoveryJob.create(registry, {"output_dir": str(output_dir)}, [])
             finished.state["status"] = "complete"

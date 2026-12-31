@@ -252,6 +252,11 @@ class RecoveryJob:
                 continue
             if cls._owned_by_other_live_process(state):
                 continue
+            if status == "failed" and not state.get("published"):
+                root = cls._owned_work_root(path, state)
+                if root is not None and not root.exists():
+                    # Nada a reaproveitar agora; preservar, pois o disco pode voltar.
+                    continue
             found.append(path)
         try:
             return sorted(found, key=lambda path: path.stat().st_mtime_ns, reverse=True)
@@ -448,11 +453,24 @@ class RecoveryJob:
             return False
         return True
 
+    def _has_work(self) -> bool:
+        """Há algo que uma retomada aproveitaria? Na dúvida, preserva."""
+        steps = self.state.get("steps")
+        if self.state.get("published") or (isinstance(steps, dict) and any(
+                isinstance(record, dict) and record.get("status") == "complete" for record in steps.values())):
+            return True
+        try:
+            return any(path.is_file() for path in self.work_root.rglob("*"))
+        except OSError:
+            return True
+
     def finish(self, status: str) -> None:
         with self.lock:
             self.state["status"] = status
             self.save()
-            if status in self.TERMINAL_STATUSES:
+            # Falha antes de produzir algo (ex.: MP4 corrompido) não é retomável:
+            # oferecer "Retomar" só repetiria o mesmo erro.
+            if status in self.TERMINAL_STATUSES or (status == "failed" and not self._has_work()):
                 root = self._owned_work_root(self.journal, self.state)
                 if root is not None:
                     shutil.rmtree(root, ignore_errors=True)

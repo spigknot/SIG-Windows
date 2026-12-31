@@ -27,6 +27,18 @@ class ValidationOutputTests(unittest.TestCase):
     def test_console_safe_preserva_log_e_nao_quebra_no_cp1252(self):
         self.assertEqual("histórico ?", release._console_safe("histórico �"))
 
+    def test_dialogo_modal_no_smoke_reprova_em_vez_de_travar(self):
+        """No desktop oculto ninguém responde: "Retomar FFmpeg" prendeu o gate (30/12)."""
+        from tkinter import messagebox
+
+        import ui_smoke
+
+        with self.assertRaisesRegex(RuntimeError, "Retomar FFmpeg"):
+            with ui_smoke._dialogo_modal_reprova():
+                self.assertIsNone(messagebox.askyesnocancel("Retomar FFmpeg", "Sim/Não/Cancelar"))
+        with ui_smoke._dialogo_modal_reprova():
+            pass
+
     def test_bounded_tail_keeps_only_recent_diagnostics(self):
         source = "\n".join(f"line-{index}" for index in range(100))
         tail = release._bounded_tail(source, max_lines=3, max_chars=100)

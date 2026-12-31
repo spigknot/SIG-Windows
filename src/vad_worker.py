@@ -243,7 +243,15 @@ def _process_file(item, detect):
         }
 
 
+def _configure_stdio():
+    """O app fala UTF-8 com o worker; o padrão do Windows (cp1252) perde acentos."""
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main():
+    _configure_stdio()
     request = json.loads(sys.stdin.read())
     _configure_dependencies(request["vad_deps"])
     level = str(request.get("level", "1"))

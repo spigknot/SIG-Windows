@@ -401,6 +401,94 @@ def _gera_wav(destino: Path, segundos: int) -> None:
         saida.writeframes(amostras.tobytes())
 
 
+class VadAcentosNoNomeTest(unittest.TestCase):
+    """Nome de arquivo com acento chega inteiro ao worker — vacina de 30/12.
+
+    O app manda o payload em UTF-8, mas o worker lia o stdin na codificação do
+    Windows (cp1252): "Gravação.wav" virava "GravaÃ§Ã£o.wav", o arquivo "não
+    existia" e seguia para a transcrição SEM VAD. Pior com "Á"/"Í" maiúsculos,
+    cujo segundo byte não existe em cp1252: o worker morria ao ler o pedido e
+    levava junto os arquivos sem acento do mesmo ramo.
+
+    O worker é o de `src/`, num processo real; só o `webrtcvad` é mínimo, para o
+    teste não depender do `dist/`. A codificação é imposta por
+    `PYTHONIOENCODING` porque um ambiente de desenvolvimento em UTF-8 esconderia
+    o defeito.
+    """
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.temp.cleanup)
+        self.pasta = Path(self.temp.name)
+        self.base = self.pasta / "app"
+        deps = self.base / "vad_deps"
+        deps.mkdir(parents=True)
+        (deps / "webrtcvad.py").write_text(
+            "class Vad:\n"
+            "    def __init__(self, nivel):\n"
+            "        pass\n"
+            "    def is_speech(self, quadro, taxa):\n"
+            "        return True\n",
+            encoding="utf-8",
+        )
+        self.worker = self.base / "vad_worker.py"
+        self.worker.write_bytes((ROOT / "src" / "vad_worker.py").read_bytes())
+        ambiente = mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"})
+        ambiente.start()
+        self.addCleanup(ambiente.stop)
+        os.environ.pop("PYTHONUTF8", None)
+
+    def _rodar(self, *nomes) -> list[AudioJob]:
+        jobs = []
+        for nome in nomes:
+            origem = self.pasta / f"{nome}.wav"
+            _gera_wav(origem, segundos=1)
+            job = AudioJob(original_path=origem, original_name=origem.name, stem=nome, mode="ready")
+            job.converted_path = origem
+            job.vad_output_path = self.pasta / f"{nome}.vad.wav"
+            jobs.append(job)
+        app = object.__new__(sig_app.SigApp)
+        app._queue = lambda *_itens: None
+        app.cancel_event = threading.Event()
+        app.process_lock = threading.Lock()
+        app.active_processes = set()
+        app._phase_throttle = {}
+        # Sem prazo, uma saída ilegível do worker deixaria a suíte esperando
+        # para sempre: a thread leitora morre sem sinalizar o fim do stream.
+        prazo = threading.Timer(30, app.cancel_event.set)
+        prazo.start()
+        self.addCleanup(prazo.cancel)
+        with mock.patch.object(
+            sig_app.shutil, "which", lambda _nome: sys.executable
+        ), mock.patch.object(sig_app, "app_base_dir", lambda: self.base):
+            app._run_vad_on_jobs(jobs, "WebRTC - 1", {"vad_parallel": 1})
+        return jobs
+
+    def test_arquivo_com_acento_recebe_vad(self):
+        for nome in ("Gravação do João", "Áudio Índice", "depoimento – parte 1"):
+            with self.subTest(nome=nome):
+                (job,) = self._rodar(nome)
+                self.assertEqual("", job.vad_error)
+                self.assertEqual(job.vad_output_path, job.upload_path)
+
+    def test_acento_de_um_arquivo_nao_derruba_os_outros_do_ramo(self):
+        for job in self._rodar("sem acento", "Áudio"):
+            with self.subTest(nome=job.original_name):
+                self.assertEqual("", job.vad_error)
+                self.assertEqual(job.vad_output_path, job.upload_path)
+
+    def test_mensagem_de_falha_do_worker_sai_em_utf8(self):
+        """O app lê o stderr em UTF-8: em cp1252 a leitura quebrava e o motivo sumia."""
+        processo = sig_app.subprocess.run(
+            [sys.executable, str(self.worker)],
+            input=json.dumps({"vad_deps": str(self.pasta / "não existe")}).encode("utf-8"),
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertNotEqual(0, processo.returncode)
+        self.assertIn("pasta de dependências não encontrada", processo.stderr.decode("utf-8"))
+
+
 class VadFanOutRealTest(unittest.TestCase):
     """E2E do fan-out com o worker DE VERDADE (`dist/vad_worker.py` + deps).
 

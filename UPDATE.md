@@ -239,9 +239,11 @@ gh release view YYYYMMDD_NNN --repo spigknot/SIG-Windows --json tagName,url,asse
      manifesto do R2, baixa o diff pelo mesmo caminho do app (`validate_sync_manifest` +
      `classify_sync_files` + `download_github_url`, com sha256 conferido), roda o
      `SigUpdater.exe` real contra a cópia e confere `Atualização aplicada e validada.`,
-     a versão final e que a instalação de origem e o `settings.json` não mudaram;
-     termina com `RESULTADO: PASS` (exit 0). Requer o SIG fechado — o updater relança o
-     app da cópia e o script o encerra no fim.
+     a versão final e o `build-info.json`; termina com `RESULTADO: PASS` (exit 0).
+     Conferir também, separadamente, a igualdade dos hashes das configurações
+     antes/depois e das versões da origem antes/depois: o script exibe esses
+     valores, mas ainda não os inclui no critério de `PASS`.
+     Requer o SIG fechado — o updater relança o app da cópia e o script o encerra no fim.
 
 ## 8. Entrega (relatório final obrigatório)
 
@@ -278,6 +280,7 @@ para reespelhar o bloco no `AGENTS.md`. O verificador nunca edita nada sozinho:
 
 | Sintoma | Causa | Resolução |
 |---|---|---|
+| `ui-smoke` fica à espera ou reprova com `diálogo modal inesperado: Retomar FFmpeg` | a abertura da aba encontrou tarefas pendentes do usuário no desktop oculto | manter a oferta de retomada isolada durante o smoke e testar a recuperação com registro temporário; não responder nem apagar tarefas reais para liberar o gate |
 | Teste do balão de célula falha com `preview_tooltip.label` igual a `None` após um `<Motion>` simulado | o evento sintético não moveu o cursor real; um `<Leave>` nativo atrasado cancelou o timer de abertura | no teste de integração, gerar o movimento com `warp=True` e aguardar a existência do label com prazo limitado; manter as verificações de texto completo, rolagem, reordenação e fechamento ao atualizar/trocar de aba |
 | `FFprobe não foi encontrado; não é possível validar o SmartJoin` após atualização automática | instalações antigas não recebem o componente `ffprobe.exe` da raiz pelo sync | gerar a release com a cópia `_internal/tools/ffprobe.exe` feita por `copy_runtime_assets()`; conferir que esse caminho entra no snapshot sync e que o SmartJoin o encontra sem o binário na raiz; manter a validação de emendas e a cópia parcial de vídeo |
 | `componente desconhecido no manifesto: <v>_full.zip` | o `--package` apontou para a raiz (subiu o full.zip no manifesto) | usar `--package .../package`; re-publicar o sync |

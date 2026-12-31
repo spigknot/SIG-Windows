@@ -594,7 +594,7 @@ from log_formatting import (  # noqa: F401
 )
 
 
-APP_VERSION = "20261214_001"
+APP_VERSION = "20261231_001"
 
 
 def _diarias_selected_output_path(filename, file_type, default_extension: str) -> Path:
