@@ -328,7 +328,7 @@ class SeletoresTest(BaseTkTest):
 
         with patch.object(local_asr_store, "installed_model_ids",
                           side_effect=lambda: set(atuais)), \
-                patch.object(sig_app, "open_local_asr_dialog", fake_dialog):
+                 patch("settings_models.open_local_asr_dialog", fake_dialog):
             win = self.open_settings()
             try:
                 _rest, streaming = self._combos44(win)[:2]
@@ -789,10 +789,10 @@ class LoteLocalTest(BaseTkTest):
 
 class SeletoresCodigoTest(BaseTkTest):
     def _fonte(self):
-        return (ROOT / "src" / "sig_app.py").read_text(encoding="utf-8")
+        return (ROOT / "src" / "settings_models.py").read_text(encoding="utf-8")
 
     def test_sem_duplicata_de_transcription_server_var(self):
-        arvore = ast.parse(self._fonte())
+        arvore = ast.parse((ROOT / 'src' / 'sig_app.py').read_text(encoding='utf8'))
         abertos = [n for n in ast.walk(arvore)
                    if isinstance(n, ast.FunctionDef) and n.name == "open_settings"]
         self.assertEqual(len(abertos), 1)
@@ -807,7 +807,7 @@ class SeletoresCodigoTest(BaseTkTest):
         fonte = self._fonte()
         arvore = ast.parse(fonte)
         abertos = [n for n in ast.walk(arvore)
-                   if isinstance(n, ast.FunctionDef) and n.name == "open_settings"]
+                   if isinstance(n, ast.FunctionDef) and n.name == "build_models"]
         funcoes = {n.name: n for n in ast.walk(abertos[0])
                    if isinstance(n, ast.FunctionDef)}
         for nome in ("refresh_api_key_dependent_selectors",
@@ -824,7 +824,7 @@ class SeletoresCodigoTest(BaseTkTest):
         self.assertIn("alibaba_api_key_var", fonte)
         arvore = ast.parse(fonte)
         abertos = [n for n in ast.walk(arvore)
-                   if isinstance(n, ast.FunctionDef) and n.name == "open_settings"]
+                   if isinstance(n, ast.FunctionDef) and n.name == "build_models"]
         laços = [n for n in ast.walk(abertos[0]) if isinstance(n, ast.For)]
         observados = ""
         for laço in laços:
@@ -869,7 +869,7 @@ class SeletoresCodigoTest(BaseTkTest):
         fonte = self._fonte()
         arvore = ast.parse(fonte)
         abertos = [n for n in ast.walk(arvore)
-                   if isinstance(n, ast.FunctionDef) and n.name == "open_settings"]
+                   if isinstance(n, ast.FunctionDef) and n.name == "build_models"]
         self.assertEqual(len(abertos), 1)
         funcoes = {n.name: n for n in ast.walk(abertos[0])
                    if isinstance(n, ast.FunctionDef)}
@@ -901,8 +901,9 @@ class SeletoresCodigoTest(BaseTkTest):
         fonte = self._fonte()
         arvore = ast.parse(fonte)
         abertos = [n for n in ast.walk(arvore)
-                   if isinstance(n, ast.FunctionDef) and n.name == "open_settings"]
-        funcoes = {n.name: n for n in ast.walk(abertos[0])
+                   if isinstance(n, ast.FunctionDef) and n.name == "build_models"]
+        rodape = ast.parse((ROOT / 'src' / 'sig_app.py').read_text(encoding='utf8'))
+        funcoes = {n.name: n for tree in (abertos[0], rodape) for n in ast.walk(tree)
                    if isinstance(n, ast.FunctionDef)}
         for nome in ("models_changed", "save_and_close"):
             self.assertIn(nome, funcoes, f"{nome} deveria existir")
