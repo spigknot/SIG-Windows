@@ -1,5 +1,6 @@
 """Contrato do worker de lote, com etapas simuladas e sem janela ou rede."""
 from pathlib import Path
+import queue
 import sys
 import tempfile
 import threading
@@ -57,6 +58,43 @@ class BatchFlowTests(unittest.TestCase):
     def test_workflow_owned_by_batch_module(self):
         import batch_workflow
         self.assertIs(SigApp._workflow, batch_workflow._workflow)
+
+    def test_real_queue_delivers_folder_then_done_on_ui_thread(self):
+        app = self.app
+        del app._queue  # usar a fila real de SigApp, sem o coletor de setUp
+        app.ui_queue = queue.Queue()
+        app.running = True
+        app.root = Mock()
+        app._append_activity_log = Mock()
+        app._finish_activity_step = Mock()
+        app._set_activity_status = Mock()
+        app.progress_var = Mock()
+        app._convert_only_changed = Mock()
+        app._draw_action_button = Mock()
+        app._draw_save_button = Mock()
+        calls = []
+        app._show_folder_button.side_effect = lambda **kw: calls.append(
+            ('folder', kw['visible'], app.running, threading.current_thread()))
+        app._set_controls_state = lambda state: calls.append(
+            ('controls', state, app.running, threading.current_thread()))
+
+        worker = threading.Thread(target=self.convert, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(app.running)
+        self.assertEqual(calls, [])
+        # Um item por ciclo para testar também a retomada entre pasta e done.
+        with patch('time.perf_counter', side_effect=range(100)):
+            for _ in range(5):
+                app._poll_ui_queue()
+        ui = threading.current_thread()
+        self.assertEqual(calls, [('folder', True, True, ui), ('controls', 'normal', False, ui)])
+        app.progress_var.set.assert_called_once_with(100)
+        app._set_activity_status.assert_called_once_with('Convertido.', log=False)
+        app._append_activity_log.assert_not_called()
+        self.assertFalse(app._ui_pending)
+        self.assertTrue(app.ui_queue.empty())
 
 
 class BatchControlTests(unittest.TestCase):

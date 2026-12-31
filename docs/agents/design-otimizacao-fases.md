@@ -265,9 +265,11 @@ bloco tem release própria, só com refatoração.
 - **M2, fila e lote:** `_poll_ui_queue` conserva o orçamento, o reagendamento
   e a rolagem. `ui_dispatch` resolve cada tupla numa tabela explícita, sem
   barramento de eventos; os handlers por domínio rodam na mesma thread Tk.
-  No lote, separar a sequência de etapas e o controle de progresso/cancelamento
-  das ações de tela. Preservar as chamadas da janela e a ordem dos avisos,
-  inclusive no cancelamento com relatório parcial.
+  `batch_workflow` coordena o lote e `batch_control` cuida do progresso,
+  cancelamento e relatório parcial. Os dois módulos não importam Tk. O worker
+  pede a exibição da pasta por `show_folder`, antes de `done`; a janela desenha
+  o botão na thread Tk e só então libera os controles. O teste de integração
+  em `tests/test_batch_workflow.py` força a retomada entre as duas mensagens.
 - **M3, Configurações:** `open_settings` dividida por seção.
 - **Sem data:** abas, uma por vez, e STT ao vivo por último, um provedor por vez.
   Só quando houver outro motivo para mexer neles; a extração sai antes, separada
