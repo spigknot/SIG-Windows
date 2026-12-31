@@ -81,6 +81,8 @@ FFPROBE_METADATA_ENTRIES = (
 MEDIA_PROBE_TIMEOUT_SECONDS = 30.0
 KEYFRAME_SCAN_TIMEOUT_SECONDS = 120.0
 UI_QUEUE_POLL_MS = 30
+UI_QUEUE_TICK_SECONDS = 0.012
+UI_QUEUE_CONTINUE_MS = 1
 
 _CUSTOM_BITRATE_OPTION = "Digitar valor em kbps…"
 _LABEL_COL_WIDTH = 64
@@ -254,6 +256,8 @@ class VideoConvertTab:
         self._keyframe_lock = threading.Lock()
         self._ui_queue: queue.Queue = queue.Queue()
         self._ui_poll_after_id = None
+        self._ui_queue_lock = threading.Lock()
+        self._ui_pending_progress: dict[object, dict] = {}
 
         self.last_output_path: Path | None = None
         self.last_stats_text: str = ""
@@ -1297,8 +1301,9 @@ class VideoConvertTab:
                         else:
                             probed_errs[target] = err or "Erro desconhecido"
                         pct = int(done_count * 100 / max(1, total))
-                        self._post_ui(
-                            lambda d=done_count, t=total, p=pct: self._update_batch_probe_progress(generation, d, t, p)
+                        self._post_ui_progress(
+                            lambda d=done_count, t=total, p=pct: self._update_batch_probe_progress(generation, d, t, p),
+                            ("batch-probe-progress", generation),
                         )
             except Exception as exc:
                 if generation != self._probe_generation:
@@ -3079,17 +3084,18 @@ class VideoConvertTab:
             detail = f"Tentativa {attempt}" if attempt > 1 else ""
             tracker.start(item.task_label, 0, detail)
             self._post_ui(lambda: self._update_batch_row(item.key, status=detail or "Convertendo (0%)", tag="running"))
+            progress_key = object()  # cada tentativa tem sua própria chave, nunca reutilizada por uma final
 
             def update_percent(pct: int) -> None:
                 clamped = max(0, min(99, pct))
                 overall, done_now, _ = progress(item.key, clamped)
                 limit_text = f" · até {current_limit} arquivos simultâneos" if file_workers >= 2 else ""
                 self.panel._set_status(f"Lote ({done_now}/{total}) — {overall}%", overall)
-                self._post_ui(lambda: (
+                self._post_ui_progress(lambda: (
                     self._update_batch_row(item.key, status=f"Convertendo ({clamped}%)", tag="running"),
                     self.batch_progress_var.set(overall),
                     self.batch_progress_text_var.set(f"{done_now}/{total} finalizado(s){limit_text}"),
-                ))
+                ), progress_key)
 
             def update_speed(speed: float) -> None:
                 with progress_lock:
@@ -3878,19 +3884,31 @@ class VideoConvertTab:
         except ValueError:
             return None
 
-    def _ensure_ui_poll(self) -> None:
+    def _ensure_ui_poll(self, delay_ms: int = UI_QUEUE_POLL_MS) -> None:
         if self._closed or getattr(self, "_ui_poll_after_id", None) is not None:
             return
         try:
-            self._ui_poll_after_id = self.root.after(UI_QUEUE_POLL_MS, self._poll_ui_queue)
+            self._ui_poll_after_id = self.root.after(delay_ms, self._poll_ui_queue)
         except Exception:
             self._ui_poll_after_id = None
+
+    def _report_ui_error(self, exc: Exception) -> None:
+        report = getattr(self.root, "report_callback_exception", None)
+        if report is not None:
+            try:
+                report(type(exc), exc, exc.__traceback__)
+            except Exception:
+                pass
 
     def _poll_ui_queue(self) -> None:
         self._ui_poll_after_id = None
         if self._closed:
             return
-        while True:
+        deadline = time.monotonic() + UI_QUEUE_TICK_SECONDS
+        # O orçamento só decide se há outro callback neste tick; um callback
+        # iniciado sempre termina. Ao estourar, a mensagem seguinte fica para o
+        # timer curto, sem preempção ou descarte.
+        while not self._closed and time.monotonic() < deadline:
             try:
                 callback = self._ui_queue.get_nowait()
             except queue.Empty:
@@ -3898,10 +3916,10 @@ class VideoConvertTab:
             try:
                 callback()
             except Exception as exc:
-                report = getattr(self.root, "report_callback_exception", None)
-                if report is not None:
-                    report(type(exc), exc, exc.__traceback__)
-        self._ensure_ui_poll()
+                self._report_ui_error(exc)
+        if self._closed:
+            return
+        self._ensure_ui_poll(UI_QUEUE_CONTINUE_MS if not self._ui_queue.empty() else UI_QUEUE_POLL_MS)
 
     def _post_ui(self, callback) -> None:
         """Enfileira para a UI thread; NUNCA chama Tk no worker."""
@@ -3909,11 +3927,54 @@ class VideoConvertTab:
             return
         self._ui_queue.put(callback)
 
+    def _post_ui_progress(self, callback, progress_key) -> None:
+        """Substitui só o progresso idempotente mais antigo da MESMA operação."""
+        if self._closed:
+            return
+        pending = getattr(self, "_ui_pending_progress", None)
+        lock = getattr(self, "_ui_queue_lock", None)
+        if pending is None or lock is None:  # instâncias mínimas de testes antigos
+            self._ui_queue.put(callback)
+            return
+        slot = {"callback": callback, "active": True}
+        with lock:
+            if self._closed:
+                return
+            previous = pending.get(progress_key)
+            if previous is not None:
+                previous["active"] = False
+            pending[progress_key] = slot
+
+            def run():
+                with lock:
+                    if self._closed or not slot["active"]:
+                        return
+                    slot["active"] = False
+                    if pending.get(progress_key) is slot:
+                        pending.pop(progress_key, None)
+                slot["callback"]()
+
+            self._ui_queue.put(run)
+
     def shutdown(self) -> None:
         self._closed = True
         self._invalidate_probes()
         self._cancel_keyframe_scan()
         self._release_player()
+        pending = getattr(self, "_ui_pending_progress", None)
+        lock = getattr(self, "_ui_queue_lock", None)
+        if pending is not None and lock is not None:
+            with lock:
+                for slot in pending.values():
+                    slot["active"] = False
+                pending.clear()
+        # Depois de fechado nenhum callback desta aba pode rodar; soltar também
+        # as referências das mensagens que ainda estavam no backlog.
+        while True:
+            try:
+                self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
         after_id = getattr(self, "_ui_poll_after_id", None)
         if after_id is not None:
             try:

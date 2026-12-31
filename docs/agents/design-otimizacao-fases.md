@@ -204,6 +204,30 @@ a saída é idêntica à atual e cancelar ou fechar não deixa processo vivo.
 
 ### Etapa 3 — Release R2: fluidez, nesta ordem
 
+**R2 (`20261231_005`).** As duas filas trabalham com orçamento
+cooperativo de 12 ms e retomam em 1 ms quando há trabalho pendente. Um callback
+iniciado não é interrompido. O log agrupa linhas consecutivas por cor, sem passar
+por cima de outros eventos, e só acompanha o fim se o leitor já estava nele.
+Configurações adia os painéis de perfis e prompts; o painel FFmpeg é montado
+ao abrir a aba pela primeira vez. As demais abas principais continuam imediatas.
+
+Medição no Xeon com `python scripts/measure_ui_frozen.py`, sem builds ou testes
+concorrentes. O medidor usa Python 3.11 e código do arquivo empacotado, desktop
+oculto, dados isolados e carga sintética. Não cronometra o bootloader nem um
+lote de mídia real. A drenagem do log é provocada até exibir as 2.000 linhas.
+
+| Métrica | Build local anterior | R2 local |
+|---|---:|---:|
+| Log, mediana de 3 | 9.813,5 ms | 319,5 ms |
+| Configurações, mediana de 15 | 781,0 ms | 326,2 ms |
+| Atraso sob carga, p95 | 37,4 ms | 38,8 ms |
+| Atraso sob carga, p99 | 131,4 ms | 51,6 ms |
+
+A primeira tentativa sem agrupar inserções ficou em 1.277 ms no log. O teste
+de tempo de Configurações roda isolado com `SIG_UI_BENCHMARK=1` e
+`python -m unittest tests.test_settings_performance`; o contrato de construção
+sob demanda roda também na suíte paralela. Falta repetir a medição no Ryzen.
+
 1. Log: medir "seguir o fim" e rolar uma vez por drenagem.
 2. Consolidar `progress`, `job`, `tree_size` e `activity_line` por chave. Erros,
    conclusões, cancelamentos e trechos de texto nunca são descartados.

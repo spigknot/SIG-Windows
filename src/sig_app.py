@@ -47,6 +47,7 @@ import hashlib
 from datetime import date, datetime
 from array import array
 from collections import deque
+from ui_drain import drain
 import html
 import http.client
 import json
@@ -600,7 +601,7 @@ from log_formatting import (  # noqa: F401
 )
 
 
-APP_VERSION = "20261231_002"
+APP_VERSION = "20261231_005"
 
 
 def _diarias_selected_output_path(filename, file_type, default_extension: str) -> Path:
@@ -1116,6 +1117,8 @@ def live_icon_image(kind: str, size: int = LIVE_ICON_SIZE) -> "Image.Image":
 class SigApp:
     def __init__(self, root: Tk):
         self.root = root
+        self._lazy_tabs_built: set[str] = set()
+        self._lazy_tab_building: str | None = None
         self.root.title("sig")
         # GC diferido do runtime Sherpa (DLL travada no Windows): tenta
         # remover runtime órfão/pendente antes de qualquer transcrição
@@ -2096,7 +2099,12 @@ class SigApp:
         precisa vir antes dela. O estado fica guardado para o reancoramento em
         redimensionamentos (`_activity_log_on_configure`).
         """
+        batch = getattr(self, '_log_drain', None)
+        if batch is not None and batch.get('box') is box:
+            return batch['follow']
         following = self._activity_log_last_line_visible(box)
+        if batch is not None:
+            batch.update(box=box, follow=following)
         self._activity_log_tail_following = following
         return following
 
@@ -2109,6 +2117,8 @@ class SigApp:
         para o fim e não dava para ler o log com o app trabalhando.
         """
         if not follow:
+            return
+        if getattr(self, '_log_drain', None) is not None:
             return
         try:
             box.see("end")
@@ -2372,23 +2382,32 @@ class SigApp:
             message = self._compact_activity_message(message)
         if not message or not getattr(self, "activity_log", None):
             return
-        self.activity_log.configure(state="normal")
-        if "activity_step_done" not in self.activity_log.tag_names():
-            self.activity_log.tag_configure("activity_step_done", foreground="#16833a")
-        if "activity_step_error" not in self.activity_log.tag_names():
-            self.activity_log.tag_configure("activity_step_error", foreground="#b3261e")
-        if "vad_total" not in self.activity_log.tag_names():
-            self.activity_log.tag_configure("vad_total", foreground="#0a7a2f")
-        if "warning" not in self.activity_log.tag_names():
-            self.activity_log.tag_configure("warning", foreground="#a65300")
-        if "ffmpeg_command" not in self.activity_log.tag_names():
-            self.activity_log.tag_configure("ffmpeg_command", foreground="#c99a2e")
-        follow = self._activity_log_follow_tail(self.activity_log)
-        for part in message.splitlines():
-            line = f"{time.strftime('%H:%M:%S')}  {part}\n"
-            self.activity_log.insert(END, line, tag or self._log_message_tag(part))
-        self._scroll_activity_log_tail(self.activity_log, follow)
-        self.activity_log.configure(state="disabled")
+        box = self.activity_log
+        if getattr(self, '_log_tags_box', None) is not box:
+            existing = box.tag_names()
+            for name, color in (('activity_step_done', '#16833a'), ('activity_step_error', '#b3261e'),
+                                ('vad_total', '#0a7a2f'), ('warning', '#a65300'), ('ffmpeg_command', '#c99a2e')):
+                if name not in existing:
+                    box.tag_configure(name, foreground=color)
+            self._log_tags_box = box
+        follow = self._activity_log_follow_tail(box)
+        batch = getattr(self, '_log_drain', None)
+        if batch is not None and batch.get('collecting'):
+            runs = batch.setdefault('runs', [])
+            for part in message.splitlines():
+                style = tag or self._log_message_tag(part)
+                if not runs or runs[-1][0] != style:
+                    runs.append((style, []))
+                runs[-1][1].append(f"{time.strftime('%H:%M:%S')}  {part}\n")
+            return
+        box.configure(state="normal")
+        try:
+            for part in message.splitlines():
+                line = f"{time.strftime('%H:%M:%S')}  {part}\n"
+                box.insert(END, line, tag or self._log_message_tag(part))
+            self._scroll_activity_log_tail(box, follow)
+        finally:
+            box.configure(state="disabled")
 
     def _run_scoped_activity_key(self, key: str) -> str:
         """Escopa a linha viva de fase pela EXECUÇÃO atual (correção de 16/09).
@@ -3939,10 +3958,10 @@ class SigApp:
         self.root.after(100, self._position_live_parts_button)
 
         self._build_imei_tab()
-
-        self.ffmpeg_tools = FfmpegToolsPanel(self.ffmpeg_tab, self)
         self._build_qualification_tab()
         self._build_qrcode_tab()
+        # Painel mais caro: adia até a seleção, pois só é acessado via app/tab.
+        self.ffmpeg_tools = None
 
         file_top = ttk.Frame(self.files_tab)
         file_top.pack(fill=X)
@@ -5153,6 +5172,7 @@ class SigApp:
         self._align_activity_log()
 
     def select_main_tab(self, tab_name: str):
+        self._ensure_lazy_tab(tab_name)
         active_bg = "#ffffff"
         inactive_bg = "#d6d2c7"
         active_fg = "#10201f"
@@ -5236,6 +5256,19 @@ class SigApp:
             self.diarias_tab_button.configure(background=inactive_bg, foreground=inactive_fg)
             self.qrcode_tab_button.configure(background=inactive_bg, foreground=inactive_fg)
             self.root.after_idle(self._position_live_parts_button)
+
+    def _ensure_lazy_tab(self, tab_name: str) -> None:
+        """Monta o painel FFmpeg uma vez, ao selecionar a aba."""
+        if tab_name != "ffmpeg" or tab_name in self._lazy_tabs_built:
+            return
+        if self._lazy_tab_building == tab_name:
+            return
+        self._lazy_tab_building = tab_name
+        try:
+            self.ffmpeg_tools = FfmpegToolsPanel(self.ffmpeg_tab, self)
+        finally:
+            self._lazy_tab_building = None
+        self._lazy_tabs_built.add("ffmpeg")
 
     # --- Aba Diárias: holerite + talão + protocolo
     def _build_diarias_section(self):
@@ -10828,6 +10861,8 @@ try {
             messagebox.showinfo("sig", "Conclua ou cancele a tarefa em andamento antes de alterar as configurações.")
             return
         win = Toplevel(self.root)
+        # Mede o tamanho requisitado sem mapear a árvore parcial a cada layout intermediário.
+        win.withdraw()
         win.title("Configurações")
         win.resizable(False, False)
         frame = ttk.Frame(win, padding=18)
@@ -10892,7 +10927,12 @@ try {
             win.update_idletasks()
             win.geometry("")
 
+        tab_builders = {}
+
         def select_settings_tab(name: str):
+            build_tab = tab_builders.get(name)
+            if build_tab is not None:
+                build_tab()
             for page in settings_tab_pages.values():
                 page.pack_forget()
             settings_tab_pages[name].pack(fill=BOTH, expand=True)
@@ -11033,15 +11073,26 @@ try {
         for name, button in police_subtab_buttons.items():
             button.bind("<Button-1>", lambda _event, label=name: select_police_subtab(label))
         select_police_subtab("Oitiva")
-        self.diarias_profiles_panel = DiariasProfilesPanel(
-            police_subtab_pages["Diárias"], ufesp_var=self.diarias_ufesp_var,
-            on_change=self._on_diarias_profiles_changed,
-            on_resize=lambda: ajustar_janela_ao_conteudo() if janela_montada["pronta"] else None,
-        )
+        self.diarias_profiles_panel = None
+
+        def build_diarias_profiles_panel():
+            if self.diarias_profiles_panel is None:
+                painel = DiariasProfilesPanel(
+                    police_subtab_pages["Diárias"], ufesp_var=self.diarias_ufesp_var,
+                    on_change=self._on_diarias_profiles_changed,
+                    on_resize=lambda: ajustar_janela_ao_conteudo() if janela_montada["pronta"] else None,
+                )
+                painel.on_edit_change = lambda: cancel_button.configure(
+                    text="Voltar" if painel.editing else "Cancelar"
+                )
+                self.diarias_profiles_panel = win.diarias_profiles_panel = painel
+            return self.diarias_profiles_panel
+
+        tab_builders["Policial"] = build_diarias_profiles_panel
         # Expostos no diálogo para navegação e verificações da interface.
         win.police_subtab_pages = police_subtab_pages
         win.police_subtab_buttons = police_subtab_buttons
-        win.diarias_profiles_panel = self.diarias_profiles_panel
+        win.diarias_profiles_panel = None
 
         police_frame = ttk.LabelFrame(
             police_subtab_pages["Oitiva"],
@@ -11388,12 +11439,20 @@ try {
             style="Settings.Inner.TFrame",
         )
         prompts_frame.pack(fill=BOTH, expand=True, anchor="n")
-        prompts_panel = PromptsPanel(
-            prompts_frame,
-            self.prompt_store,
-            reload_consumer=self._reload_prompts,
-            log_consumer=self._append_activity_log,
-        )
+        prompts_panel = None
+
+        def build_prompts_panel():
+            nonlocal prompts_panel
+            if prompts_panel is None:
+                prompts_panel = PromptsPanel(
+                    prompts_frame,
+                    self.prompt_store,
+                    reload_consumer=self._reload_prompts,
+                    log_consumer=self._append_activity_log,
+                )
+                normalize_settings_surface(prompts_frame)
+
+        tab_builders["Prompts"] = build_prompts_panel
 
         # PERFIS: o usuário mantém várias listas nomeadas e escolhe a ativa nos
         # seletores "Keywords" das telas de Transcrição e Ocorrência. Cada
@@ -12626,10 +12685,11 @@ try {
         buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(6, 0))
 
         def save_and_close():
-            if self.diarias_profiles_panel.editing:
+            painel = self.diarias_profiles_panel
+            if painel is not None and painel.editing:
                 select_settings_tab("Policial")
                 select_police_subtab("Diárias")
-                self.diarias_profiles_panel.save_profile()
+                painel.save_profile()
                 return
             # Sem poda de local ausente: nome preservado (normalize) e bloqueio
             # sem rede na operação; combo em branco salva pelo holder.
@@ -12857,7 +12917,8 @@ try {
             win.destroy()
 
         def cancel_or_back():
-            if win.diarias_profiles_panel.editing:
+            painel = win.diarias_profiles_panel
+            if painel is not None and painel.editing:
                 select_settings_tab("Policial")
                 select_police_subtab("Diárias")
                 if win.diarias_profiles_panel.has_unsaved_changes() and not messagebox.askyesno(
@@ -12872,9 +12933,6 @@ try {
 
         cancel_button = ttk.Button(buttons, text="Cancelar", command=cancel_or_back)
         cancel_button.pack(side=LEFT, padx=(0, 8))
-        win.diarias_profiles_panel.on_edit_change = lambda: cancel_button.configure(
-            text="Voltar" if win.diarias_profiles_panel.editing else "Cancelar"
-        )
         ttk.Button(buttons, text="Salvar", command=save_and_close).pack(side=LEFT)
 
         def normalize_settings_surface(widget):
@@ -12927,13 +12985,15 @@ try {
         # Conteúdo completo: agora sim o tamanho da janela é fixado no conteúdo
         # da aba ativa (ver `ajustar_janela_ao_conteudo`).
         janela_montada["pronta"] = True
+        win.transient(self.root)
         if police_subtab in police_subtab_pages:
             select_settings_tab("Policial")
             select_police_subtab(police_subtab)
+        win.deiconify()
         ajustar_janela_ao_conteudo()
-        win.transient(self.root)
         win.grab_set()
         win.wait_visibility()
+        win.update_idletasks()
         win.focus()
 
     def open_about(self):
@@ -18908,11 +18968,61 @@ try {
             self.root.after_cancel(pending)
         self._ui_queue_after = self.root.after(delay, self._poll_ui_queue)
 
-    def _poll_ui_queue(self):
+    def _flush_activity_runs(self):
+        batch = self._log_drain
+        batch['collecting'] = False
+        runs = batch.pop('runs', None)
+        if not runs:
+            return
+        box = batch['box']
+        box.configure(state='normal')
         try:
-            while True:
-                message = self.ui_queue.get_nowait()
+            for tag, lines in runs:
+                text = ''.join(lines)
+                try:
+                    box.insert(END, text, tag)
+                except tk.TclError:
+                    # Uma tag inválida não pode apagar as linhas seguintes.
+                    box.insert(END, text)
+        finally:
+            box.configure(state='disabled')
+
+    def _poll_ui_queue(self):
+        if getattr(self, '_log_drain', None) is not None:
+            return
+        batch = self._log_drain = {}
+        pending = getattr(self, '_ui_pending', None)
+        if pending is None:
+            pending = self._ui_pending = deque()
+        try:
+            self._dispatch_ui_messages(drain(self.ui_queue, pending))
+            self._flush_activity_runs()
+        finally:
+            self._log_drain = None
+            try:
+                if 'box' in batch:
+                    self._scroll_activity_log_tail(batch['box'], batch['follow'])
+            finally:
+                delay = 16 if getattr(self, 'assistant_busy', False) else 100
+                if pending or not self.ui_queue.empty():
+                    delay = 1
+                try:
+                    self._schedule_ui_queue_poll(delay)
+                except tk.TclError:
+                    pass  # janela fechada durante o processamento
+
+    def _dispatch_ui_messages(self, messages):
+        for message in messages:
+            if self._log_drain.get('collecting') and not (isinstance(message, tuple) and message[:1] == ('activity',)):
+                try:
+                    self._flush_activity_runs()
+                except tk.TclError as exc:
+                    self._report_callback_exception(type(exc), exc, exc.__traceback__)
+            try:
                 kind = message[0]
+                # Uma linha viva ou um comando precisa enxergar todo o texto anterior.
+                if kind == 'activity':
+                    self._log_drain['collecting'] = True
                 if kind == "job":
                     path, status = message[1], message[2]
                     item = self.tree_items.get(path)
@@ -19302,7 +19412,7 @@ try {
                 elif kind == "document_viewer_ready":
                     viewer, canvas, image_path, page_regions = message[1:]
                     if not viewer.winfo_exists():
-                        return
+                        continue
                     try:
                         with Image.open(image_path) as source:
                             source_image = source.convert("RGB")
@@ -19536,21 +19646,11 @@ try {
                     self._convert_only_changed()
                     self._draw_action_button()
                     self._draw_save_button()
-        except queue.Empty:
-            pass
-        except Exception as exc:
-            try:
-                self._append_activity_log(f"UI queue erro: {exc}")
-            except Exception:
-                pass
-        finally:
-            try:
-                # Durante a geração, entrega os trechos a cada quadro (~60 Hz).
-                # Fora dela, preserva o polling econômico das demais tarefas.
-                delay = 16 if getattr(self, "assistant_busy", False) else 100
-                self._schedule_ui_queue_poll(delay)
-            except Exception:
-                pass
+            except Exception as exc:
+                try:
+                    self._append_activity_log(f"UI queue erro: {exc}")
+                except Exception:
+                    pass
 
     def _on_close(self):
         if getattr(self, "diarias_busy", False):
@@ -19566,8 +19666,9 @@ try {
                 path.unlink(missing_ok=True)
             except Exception:
                 pass
-        if getattr(self, "ffmpeg_tools", None):
-            self.ffmpeg_tools.shutdown()
+        tools = self.__dict__.get("ffmpeg_tools")
+        if tools is not None:
+            tools.shutdown()
         if self.running or self.live_state != "idle" or self.normal_recording or self.assistant_busy:
             self.cancel_current_run()
             self.cancel_live_mic()

@@ -2470,9 +2470,20 @@ def run(*, quiet: bool = False) -> int:
             missing = [name for name in TAB_BUTTONS if not hasattr(app, name)]
             if missing:
                 raise RuntimeError("main tab widgets missing: " + ", ".join(missing))
+            if app.ffmpeg_tools is not None:
+                raise RuntimeError("painel FFmpeg foi construído antes da seleção da aba")
             for tab_name in MAIN_TABS:
                 app.select_main_tab(tab_name)
                 root.update_idletasks()
+                if tab_name == "ffmpeg" and (
+                    app.ffmpeg_tools is None or len(app.ffmpeg_tab.winfo_children()) != 1
+                ):
+                    raise RuntimeError("painel FFmpeg não foi montado uma única vez ao abrir a aba")
+            ffmpeg_aberto = app.ffmpeg_tools
+            app.select_main_tab("files")
+            app.select_main_tab("ffmpeg")
+            if app.ffmpeg_tools is not ffmpeg_aberto:
+                raise RuntimeError("painel FFmpeg foi recriado ao navegar entre abas")
 
             _check_transcription_language_selector(app)
             _check_transcription_models_menu(app)

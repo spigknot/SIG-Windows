@@ -136,6 +136,11 @@ rm -rf release/generated/YYYYMMDD_NNN release_*.log
 
 ### 3.2 SE o `release` for interrompido por timeout do terminal
 
+O mesmo estado parcial pode ocorrer em background por timeout **interno** do
+harness (`missing-updater.zip`, 30 s em `20261231_003`). Se o snapshot já
+registrou a versão, conferir produção e processos como abaixo e usar o próximo
+número para uma nova execução completa. Não dispensar o cenário que expirou.
+
 Sintoma: o `release --version <v>` estoura o limite do foreground e morre no
 meio, MAS `release/generated/<v>/` ja tem os 4 artefatos e
 `release/content_snapshot.json` ja lista `<v>`. O harness nao chegou ao fim.
@@ -412,6 +417,7 @@ para reespelhar o bloco no `AGENTS.md`. O verificador nunca edita nada sozinho:
 | tests/preflight falham em test_transcriptions_integration com "O histórico não foi atualizado automaticamente após salvar" só na suíte completa | o teste esperava o evento real history_saved por apenas 2 s; a carga dos módulos paralelos fazia o timer da UI atrasar, embora o evento chegasse | manter o teste no grupo serial (SERIAL_SENSITIVE_MODULES) e usar prazo de 10 s com diagnóstico do log de atividade; não chamar refresh() manualmente para mascarar a espera |
 | O relatório de falha do tests morre com UnicodeEncodeError: charmap codec can't encode character � | a saída da suíte pode conter caracteres de substituição que o console cp1252 não codifica | usar _console_safe na impressão do resumo; o log completo continua em UTF-8 em build/tests-failures.log |
 | O harness updater-v2-test estoura subprocess.TimeoutExpired no cenário process-active e deixa o sig.exe do alvo aberto | o holder do cenário vivia 8 s; sob carga o updater demorava mais para iniciar, o holder terminava e o updater aplicava/iniciava o SIG em vez de rejeitar | usar holder de 60 s (_start_holder(60)), encerrado no finally; antes de repetir, encerrar o sig.exe órfão do diretório do harness e conferir que não há sig.exe/SigUpdater.exe |
+| `missing-updater.zip` excede 30 s em paralelo | Em `20261231_003` e `_004` expirou junto de extrações completas, mas isolado levou 1,47 s; separar só as rejeições iniciais deixou `diff-absolute.zip` exposto ao mesmo problema | Executar cenários em sequência no harness, preservando prazos e verificações. Se o snapshot avançou, seguir §3.2. |
 
 ---
 

@@ -141,8 +141,13 @@ class SmartJoinFfmpegIntegrationTests(unittest.TestCase):
     def test_updated_installation_without_top_level_ffprobe(self):
         runtime = self.directory / "old_installation"
         (runtime / "_internal" / "tools").mkdir(parents=True)
-        os.link(FFMPEG, runtime / "ffmpeg.exe")
-        os.link(FFPROBE, runtime / "_internal" / "tools" / "ffprobe.exe")
+        for source, target in ((FFMPEG, runtime / "ffmpeg.exe"),
+                               (FFPROBE, runtime / "_internal" / "tools" / "ffprobe.exe")):
+            # O diretório temporário pode estar em outro volume no Windows.
+            if Path(source).drive.casefold() == target.drive.casefold():
+                os.link(source, target)
+            else:
+                shutil.copyfile(source, target)
         self.assertFalse((runtime / "ffprobe.exe").exists())
         for seconds in (0, .2, .5, 1):
             with self.subTest(seconds=seconds):

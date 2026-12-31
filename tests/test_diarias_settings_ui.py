@@ -117,6 +117,10 @@ class DiariasSettingsIntegrationTest(unittest.TestCase):
         self.root.destroy()
 
     def test_subabas_preservam_oitiva_e_perfil_sincroniza_a_tela_principal(self):
+        # Um diálogo transient acompanha a visibilidade da janela-mãe. Mapeie
+        # a raiz no desktop de teste antes de verificar os filhos do diálogo.
+        self.root.deiconify()
+        self.root.update()
         self.app.settings.update(police_name='Policial de Oitiva', police_role='Cargo de Oitiva',
                                  police_station='DEL.POL.OITIVA', police_delegate='Delegado', police_city='TAGUAI')
         self.app.open_settings(police_subtab='Diárias')

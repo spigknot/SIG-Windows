@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import ctypes
 import hashlib
 import os
@@ -220,7 +219,7 @@ def _run_helper(updater: Path, package: Path, target: Path, log: Path, **options
         ]
         for name, value in options.items():
             command.extend([f"--{name.replace('_', '-')}", str(value)])
-    # Isola %LOCALAPPDATA% por target: cada cenario paralelo tem seu proprio
+    # Isola %LOCALAPPDATA% por target: cada cenario tem seu proprio
     # _transaction_root() no mesmo volume, evitando que _recover_interrupted_transactions
     # de um updater remova o staged/ de outro cenario ainda em extracao.
     local_app_data = target.parent / f".localappdata-{target.name}"
@@ -583,6 +582,9 @@ def run(updater: Path, package_zip: Path, timeout: int = 180) -> list[str]:
                 raise AssertionError("rollback do sync corrompeu o _internal")
             return ["rollback do sync restaurou a instalação anterior sem corromper o _internal"]
 
+        # Valida primeiro as rejeições com seu prazo original de 30 s. Não
+        # disputar o volume temporário com extrações e rollbacks de pacotes
+        # completos durante a inicialização do helper onefile.
         scenarios = (
             _scenario_rejections_and_active,
             _scenario_success,
@@ -593,10 +595,8 @@ def run(updater: Path, package_zip: Path, timeout: int = 180) -> list[str]:
             _scenario_sync_rollback,
         )
         messages: list[str] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(fn) for fn in scenarios]
-            for future in futures:
-                messages.extend(future.result())
+        for scenario in scenarios:
+            messages.extend(scenario())
         return messages
     finally:
         for name in (

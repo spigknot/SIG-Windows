@@ -9,6 +9,15 @@ from tests.test_local_asr_ui import BaseTkTest, make_sounddevice, sig_app, write
 
 
 class LocalSessionTest(BaseTkTest):
+    def _drain_ui(self):
+        # A volta a idle pode chegar em outro quadro; não iniciar o próximo
+        # refinamento antes de consumir todas as mensagens da captura simulada.
+        for _ in range(100):
+            self.app._poll_ui_queue()
+            if not self.app._ui_pending and self.app.ui_queue.empty():
+                return
+        self.fail('fila de captura não esvaziou')
+
     def test_local_ignora_selecao_remota_do_lote(self):
         app = self.app
         settings = dict(app.settings, transcription_streaming_server='local_nemotron_560ms')
@@ -95,7 +104,8 @@ class LocalSessionTest(BaseTkTest):
                 app.live_committed_text = 'original'
                 app.live_timestamped_transcript_text = '00:00 original'
                 app._consolidate_live_text_now()
-                app._poll_ui_queue()
+                self._drain_ui()
+                self.assertEqual(app.live_state, 'idle')
                 self.assertTrue(app.live_refinement_available)
                 self.assertEqual(app.live_refinement_wav, pcm.with_suffix('.wav'))
                 self.assertFalse(pcm.exists())
@@ -106,7 +116,7 @@ class LocalSessionTest(BaseTkTest):
                         patch.object(sig_app, 'transcribe_local_offline_wav', return_value='refino') as refine, \
                         patch.object(threading.Thread, 'start', lambda t: t.run()):
                     app.refine_live_transcript()
-                    app._poll_ui_queue()
+                    self._drain_ui()
                     self.assertEqual(refine.call_args.args[1], pcm.with_suffix('.wav'))
                     self.assertEqual(app._live_text_value(), 'refino')
                 upload.assert_not_called()

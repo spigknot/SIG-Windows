@@ -11,6 +11,7 @@ repositório.
 | id | pedido/sinônimos | primeiro arquivo | prova/teste ou guia |
 |---|---|---|---|
 | abrir-app-e-abas | janela principal, tela inicial, abas, Configurações, Ocorrência, Ondas | [src/sig_app.py](src/sig_app.py) `SigApp` | [tests/test_tools_tabs_layout.py](tests/test_tools_tabs_layout.py) |
+| fila-interface | fluidez, agrupamento de estados e rolagem do log | [src/ui_drain.py](src/ui_drain.py), [SigApp](src/sig_app.py) `_poll_ui_queue` | [fila](tests/test_ui_drain.py), [rolagem](tests/test_activity_log_scroll.py) |
 | widget-slider-tooltip | slider, tooltip, NodeSlider, ícone, olho, varinha | [src/ui_widgets.py](src/ui_widgets.py) `NodeSlider` | [tests/test_parallel_slider.py](tests/test_parallel_slider.py) |
 | previa-a4-zoom | prévia do documento muda de largura, zoom 25/50/100, A4 físico, caixa da prévia | [src/sig_app.py](src/sig_app.py) `_document_preview_stage_width` | [tests/test_document_templates.py](tests/test_document_templates.py) |
 | stt-transcricao | transcrever, provedor STT, upload, lote, diarização | [src/stt_clients.py](src/stt_clients.py) | [tests/test_stt_provider_rules.py](tests/test_stt_provider_rules.py) |
@@ -106,6 +107,7 @@ repositório.
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
 | `src/ui_widgets.py` | 972 | `NodeSlider`, tooltips, `PreviewIconButton`, ícones PIL/vetoriais (olho, varinha, microfones) e matemática dos sliders (`parallel_values`, `step_values`). |
+| `src/ui_drain.py` | — | Orçamento da fila principal Tk e consolidação de estados intermediários por chave. |
 
 ## C. Regra pura — STT, texto, transcrição e áudio
 
@@ -196,6 +198,7 @@ repositório.
 | `scripts/check_prompt_context.py` | Valida o contrato prefixo estático × documentos condicionais (roda no preflight). |
 | `scripts/verify_real_update.py` | Testa candidato ou produção numa cópia isolada com `SigUpdater.exe`; emite recibo local do ensaio aprovado. |
 | `scripts/verify_vad_frozen.py` | Compara WAVs e segmentos do worker congelado com a R0 nos dois motores e quatro níveis. |
+| `scripts/measure_ui_frozen.py` | Mede log, Configurações e atraso da UI no código empacotado, em desktop oculto e sem rede. |
 | `scripts/importa_icones_ocorrencia.py` | One-off: gera os PNGs dos microfones a partir de `D:/icones`. |
 | `updater_v2/updater.py` | Updater transacional (~2,1k linhas): journal, rollback, lock, anti-zip-bomb, RSA-2048. |
 | `updater_v2/harness.py` | Harness orientado a falha do updater (zips inválidos, diff, processo segurando). |
