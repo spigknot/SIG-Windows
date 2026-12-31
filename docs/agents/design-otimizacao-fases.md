@@ -259,9 +259,9 @@ Vem depois da Etapa 3 porque a fluidez altera a fila da UI e Configurações, qu
 também serão extraídas. Extrair antes seria mexer duas vezes no mesmo código. Cada
 bloco tem release própria, só com refatoração.
 
-- **M1, FFmpeg:** matemática de prévia e perfis de mídia (sem Tk) e, depois, os
-  widgets de mídia de `ffmpeg_tools_panel.py`. Não depende da Etapa 3 e pode ser
-  antecipado.
+- **M1, FFmpeg (`20261231_006`):** geometria da prévia e perfis de mídia (sem Tk),
+  linhas do tempo, player MCI e cartões com acompanhamento de tarefas extraídos
+  em cinco módulos. O painel mantém os nomes antigos para compatibilidade.
 - **M2, fila e lote:** `_poll_ui_queue` como tabela simples de handlers, sem
   barramento de eventos; orquestração do lote, sem Tk.
 - **M3, Configurações:** `open_settings` dividida por seção.
