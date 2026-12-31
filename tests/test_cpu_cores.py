@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from app_env import _windows_physical_core_count, physical_cpu_count  # noqa: E402
 from ui_widgets import parallel_values  # noqa: E402
 
-SIG_APP = ROOT / "src" / "sig_app.py"
+ADVANCED = ROOT / "src" / "settings_advanced.py"
 
 
 class PhysicalCoreCountTest(unittest.TestCase):
@@ -57,13 +57,13 @@ class OpenSettingsUsaNucleosFisicosTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.arvore = ast.parse(SIG_APP.read_text(encoding="utf-8"))
+        cls.arvore = ast.parse(ADVANCED.read_text(encoding="utf-8"))
 
     def _open_settings(self) -> ast.FunctionDef:
         for node in ast.walk(self.arvore):
-            if isinstance(node, ast.FunctionDef) and node.name == "open_settings":
+            if isinstance(node, ast.FunctionDef) and node.name == "build_parallelism":
                 return node
-        self.fail("open_settings nao encontrada em sig_app.py")
+        self.fail("build_parallelism nao encontrada em settings_advanced.py")
 
     def test_chama_physical_cpu_count(self):
         chamadas = {

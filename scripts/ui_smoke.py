@@ -370,7 +370,7 @@ def _check_settings_window_on_low_core_machines(app, root) -> None:
         # num processador com SMT: se o app consultasse `os.cpu_count()` a
         # escala sairia 1..2n e a comparação abaixo falharia.
         with patch.object(sig_app.os, "cpu_count", lambda valor=nucleos: valor * 2), \
-                patch.object(sig_app, "physical_cpu_count", lambda valor=nucleos: valor):
+                patch("settings_advanced.physical_cpu_count", lambda valor=nucleos: valor):
             app.open_settings()          # qualquer exceção derruba o gate
         root.update_idletasks()
         janelas = [

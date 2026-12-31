@@ -320,7 +320,7 @@ class LimiteDeCaracteresTest(unittest.TestCase):
         self.assertEqual(20, MAX_STT_KEYWORD_LENGTH)
 
     def test_a_ui_usa_o_teto_em_caracteres(self):
-        fonte = (RAIZ / "src" / "sig_app.py").read_text(encoding="utf-8")
+        fonte = (RAIZ / "src" / "settings_advanced.py").read_text(encoding="utf-8")
         self.assertIn("if len(term) > MAX_STT_KEYWORD_LENGTH:", fonte)
 
     def test_a_dica_na_tela_cita_o_limite(self):
