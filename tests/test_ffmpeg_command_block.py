@@ -102,6 +102,28 @@ class FfmpegCommandBlockTests(unittest.TestCase):
         self.assertEqual(lines[3], "$ ffmpeg -hide_banner -i input2.wav")
         self.assertEqual(len(lines), 4)
 
+    def test_progresso_tardio_nao_reabre_etapa_e_cores_distinguem_comandos(self):
+        pending = []
+        self.app.root.after = lambda delay, callback: pending.append(callback)
+        tracker = FfmpegTaskTracker(self.app, ['Preparar', 'Converter'])
+        tracker.complete('Preparar')
+        tracker.start('Preparar', 10)
+        tracker.fail_task('Converter', 'arquivo inválido')
+        first = tracker.command(self.first_piece, track_state=True)
+        second = tracker.command(self.second_piece, track_state=True)
+        tracker.complete_command(second, False)
+        tracker.complete_command(first, True)
+        self.assertEqual(len(pending), 1)
+        pending.pop()()
+        self.assertEqual(self.box.get('1.0', '1.end'), 'Preparar 100%')
+        self.assertIn('done', self.box.tag_names('1.0'))
+        self.assertIn('error', self.box.tag_names('2.0'))
+        done = self.box.tag_ranges('ffmpeg_command_done')
+        failed = self.box.tag_ranges('ffmpeg_command_failed')
+        self.assertEqual((len(done), len(failed)), (2, 2))
+        self.assertTrue(self.box.compare(done[0], '<', failed[0]))
+        self.assertEqual(self.box.cget('state'), 'disabled')
+
     def test_structural_probes_group_even_without_flag(self):
         # Sondas sem flag explícita (terminam na entrada ou em sumidouro) são
         # detectadas pela estrutura e agrupadas do mesmo jeito.

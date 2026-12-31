@@ -92,7 +92,7 @@ def _batch_result(meta):
 def _run_batch(ctrl, sources, options, callback):
     ctrl._execute_video_conversion = callback
     with (
-        patch("ffmpeg_tools_panel.FfmpegTaskTracker", _FakeTracker),
+        patch.object(tab, "FfmpegTaskTracker", _FakeTracker),
         patch.object(tab.vc, "adapt_config_for_video", return_value=(options["convert_config"], ())),
         patch.object(tab.vc, "format_batch_statistics", return_value="resumo"),
     ):

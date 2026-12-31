@@ -22,6 +22,7 @@ repositório.
 | ffmpeg-ferramentas | cortar, juntar, extrair, girar, inserir áudio, player | [src/ffmpeg_tools_panel.py](src/ffmpeg_tools_panel.py) | [tests/test_ffmpeg_tools_logic.py](tests/test_ffmpeg_tools_logic.py) |
 | ffmpeg-timelines | marcadores de corte, posição e ondas da inserção de áudio | [src/ffmpeg_timelines.py](src/ffmpeg_timelines.py) | [tests/test_range_timeline.py](tests/test_range_timeline.py) |
 | ffmpeg-player-mci | abrir, vincular à janela, reproduzir, buscar e fechar a prévia MCI | [src/ffmpeg_preview_player.py](src/ffmpeg_preview_player.py) | [tests/test_ffmpeg_preview_player.py](tests/test_ffmpeg_preview_player.py) |
+| ffmpeg-resultados | cartões de resultado, acompanhamento de etapas e comandos no log | [src/ffmpeg_task_results.py](src/ffmpeg_task_results.py) | [cartões](tests/test_ffmpeg_result_cards.py), [comandos](tests/test_ffmpeg_command_block.py) |
 | ffmpeg-perfis | mídia, faixas de áudio, aceleração, avisos da fonte e cópia de áudio | [src/ffmpeg_media_profiles.py](src/ffmpeg_media_profiles.py) | [perfis](tests/test_audio_track_profiles.py), [cópia](tests/test_ffmpeg_extract_copy.py), [contrato](tests/test_modularizacao_contrato.py) |
 | ffmpeg-divergencia-aviso | saída concluída divergente, validação falha vira aviso, staged | [src/ffmpeg_tools_panel.py](src/ffmpeg_tools_panel.py) `_validate_completed_output` | [tests/test_ffmpeg_recovery_integration.py](tests/test_ffmpeg_recovery_integration.py) |
 | diarias-documentos | Diárias, mapa, requerimento, escala, PDF, impressão | [src/diarias_workflow.py](src/diarias_workflow.py) | [tests/test_diarias_mapa.py](tests/test_diarias_mapa.py) |
@@ -40,7 +41,7 @@ repositório.
 ## Panorama (inventário de 12/12/2026: 58 fontes, 56.732 linhas em `src/`)
 
 - **Hotspots** (risco concentrado): `src/sig_app.py` (~19,8k, monólito de
-  orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (~9,8k),
+  orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (~9,4k),
   `src/video_convert_tab.py` (3.549) e `src/video_conversion.py` (2.473) —
   somam ~2/3 do código. Todo o resto tem < 1,1k linhas, exceto
   `src/local_asr_engine.py` (~2k, motores + costura + benchmark) e
@@ -97,7 +98,8 @@ repositório.
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
 | `src/sig_app.py` | ~19k | Janela principal: 7 abas (`live`, `files`, `qualification`, `imei`, `ffmpeg`, `diarias`, `qrcode`), Configurações (Modelos, Policial, Chaves API, Prompts, Avançado), threads de conversão/transcrição/VAD, `main()` e bootstrap. |
-| `src/ffmpeg_tools_panel.py` | ~9,8k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
+| `src/ffmpeg_tools_panel.py` | ~9,4k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
+| `src/ffmpeg_task_results.py` | 339 | `FfmpegTaskTracker` e `ToolResultCard`: exibição do progresso, comandos, erros e resultados; não executa a conversão. |
 | `src/ffmpeg_timelines.py` | 301 | Widgets de linha do tempo, desenho de ondas e conversão entre coordenadas e tempo; sem controle do player. |
 | `src/ffmpeg_preview_player.py` | 65 | `EmbeddedMediaPlayer`: comandos MCI nativos do Windows. A orquestração e os decodificadores continuam no painel. |
 | `src/ffmpeg_media_profiles.py` | 191 | Perfis imutáveis de mídia, faixa de áudio e aceleração; avisos e compatibilidade da cópia de áudio. Sem Tk, sondagem ou execução de encoder. |
@@ -233,7 +235,7 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 
 ```
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
-                ffmpeg_timelines.py, ffmpeg_preview_player.py,
+                ffmpeg_timelines.py, ffmpeg_preview_player.py, ffmpeg_task_results.py,
                 transcriptions_panel.py, local_asr_panel.py
 Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py
 Integrações ... stt_clients.py, gemini_stt_client.py, grok_stt_client.py, http_clients.py,
@@ -271,7 +273,7 @@ Ambiente ...... app_env.py
   `SigApp._prompt_ativo` (`sig_app.py`).
 - **Onde está o estado da UI**: atributos de `SigApp` em `sig_app.py`; o
   estado dos jobs em `domain_models.AudioJob`; tarefas em lote em
-  `ffmpeg_tools_panel.FfmpegTaskTracker`.
+  `ffmpeg_task_results.FfmpegTaskTracker` (reexportado pelo painel).
 
 ## Anexo 3 — Contrato de re-export (não quebrar)
 

@@ -163,6 +163,16 @@ class FfmpegWidgetsContractTest(unittest.TestCase):
     def test_player_mci(self):
         self.check_exports('ffmpeg_preview_player', ('EmbeddedMediaPlayer',))
 
+    def test_resultados_e_acompanhamento(self):
+        self.check_exports('ffmpeg_task_results', (
+            'FfmpegTaskTracker', 'ToolResultCard', '_format_bytes_compact',
+        ))
+        import ffmpeg_task_results as results
+        import ffmpeg_tools_panel as panel
+        self.assertIs(panel._AUDIO_OUTPUT_EXTENSIONS, results._AUDIO_OUTPUT_EXTENSIONS)
+        self.assertEqual(panel.FFMPEG_SIDEBAR_WIDTH, results.FFMPEG_SIDEBAR_WIDTH)
+        self.assertIs(sig_app.FfmpegTaskTracker, results.FfmpegTaskTracker)
+
 
 class ReexportContractTest(unittest.TestCase):
     def test_existem_blocos_de_reexport(self):

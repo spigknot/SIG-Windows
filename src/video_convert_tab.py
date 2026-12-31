@@ -57,6 +57,7 @@ from video_encoders import (
 )
 
 from ffmpeg_media_profiles import MediaProfile
+from ffmpeg_task_results import FfmpegTaskTracker
 from ffmpeg_timelines import RangeTimeline
 
 if TYPE_CHECKING:
@@ -2859,7 +2860,6 @@ class VideoConvertTab:
         use_parallel = vc.can_use_parallel(meta, caps, config, parallel, cpu_count)
         convert_label = "Copiando vídeo sem recodificar" if is_copy else "Convertendo vídeo"
 
-        from ffmpeg_tools_panel import FfmpegTaskTracker
         initial_tasks = ["Preparando vídeo"] if use_parallel else ["Preparando vídeo", convert_label, "Validando arquivo MP4"]
         tracker = FfmpegTaskTracker(self.panel.app, initial_tasks)
         self.panel.task_tracker = tracker
@@ -2946,8 +2946,6 @@ class VideoConvertTab:
             shared_cfg = vc.config_from_dict(raw_cfg)
         else:
             shared_cfg = vc.ConversionConfig(codec=vc.Codec.H264, audio=vc.AudioMode.COPY)
-
-        from ffmpeg_tools_panel import FfmpegTaskTracker
 
         cpu_count = physical_cpu_count()
         total = len(sources)
