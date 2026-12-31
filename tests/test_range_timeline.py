@@ -17,9 +17,9 @@ from unittest.mock import MagicMock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from ffmpeg_tools_panel import RangeTimeline  # noqa: E402
+from ffmpeg_tools_panel import InsertAudioTimeline, RangeTimeline, waveform_amplitudes  # noqa: E402
 
-SOURCE = (ROOT / "src" / "ffmpeg_tools_panel.py").read_text(encoding="utf-8")
+SOURCE = (ROOT / "src" / "ffmpeg_timelines.py").read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 
 
@@ -44,6 +44,29 @@ def linha_do_tempo(duration=10.0, start=2.0, end=8.0, position=4.0):
     timeline._left = lambda: 0
     timeline._right = lambda: 100
     return timeline
+
+
+class InsercaoTests(unittest.TestCase):
+    def test_arrastar_insercao_e_buscar_na_midia_composta(self):
+        timeline = object.__new__(InsertAudioTimeline)
+        timeline.draw = MagicMock()
+        timeline.on_insert = MagicMock()
+        timeline.on_seek = MagicMock()
+        timeline.position = 0
+        timeline.configure_media('principal', 10, 'trecho', 3, 2)
+        timeline._x_for = lambda seconds: seconds * 10
+        timeline._time_for = lambda x: x / 10
+        timeline._press(MagicMock(x=20))
+        timeline._drag(MagicMock(x=120))
+        timeline._release(None)
+        timeline.on_insert.assert_called_with(10)
+        timeline.on_seek.assert_not_called()
+        timeline._press(MagicMock(x=130))
+        timeline.on_seek.assert_called_once_with(13)
+        self.assertEqual(timeline.composite_to_main(12), 10)
+
+    def test_reducao_da_onda_preserva_picos(self):
+        self.assertEqual(waveform_amplitudes((0, 1, 0.5, 0), 0, 1, 2), [1, 0.5])
 
 
 class MarcadoresApontamParaAReguaTests(unittest.TestCase):

@@ -57,6 +57,7 @@ from video_encoders import (
 )
 
 from ffmpeg_media_profiles import MediaProfile
+from ffmpeg_timelines import RangeTimeline
 
 if TYPE_CHECKING:
     from ffmpeg_tools_panel import FfmpegToolsPanel
@@ -727,8 +728,6 @@ class VideoConvertTab:
             pass
 
     def _build_workspace(self) -> None:
-        from ffmpeg_tools_panel import RangeTimeline
-
         # --- Modo Individual / Vazio: Player identico ao da ferramenta Juntar Videos ---
         self.single_view = ttk.Frame(self.workspace)
         self.convert_preview = self.panel._create_preview_stage(self.single_view, "")

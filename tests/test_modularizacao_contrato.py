@@ -141,6 +141,26 @@ class MediaProfilesContractTest(unittest.TestCase):
                 setattr(item, field, None)
 
 
+class FfmpegWidgetsContractTest(unittest.TestCase):
+    def check_exports(self, module_name, names):
+        module = importlib.import_module(module_name)
+        panel = importlib.import_module('ffmpeg_tools_panel')
+        tree = ast.parse(Path(module.__file__).read_text(encoding='utf-8'))
+        self.assertTrue(ast.get_docstring(tree))
+        imports = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        imports.update(a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names)
+        self.assertFalse(imports & {'sig_app', 'ffmpeg_tools_panel', 'video_convert_tab'})
+        for name in names:
+            self.assertIs(getattr(panel, name), getattr(module, name), name)
+            self.assertEqual(getattr(module, name).__module__, module_name)
+
+    def test_linhas_do_tempo(self):
+        self.check_exports('ffmpeg_timelines', (
+            'RangeTimeline', 'InsertAudioTimeline', 'waveform_amplitudes',
+            '_timeline_x_for', '_timeline_time_for',
+        ))
+
+
 class ReexportContractTest(unittest.TestCase):
     def test_existem_blocos_de_reexport(self):
         blocos = blocos_reexportados()
