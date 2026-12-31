@@ -34,6 +34,7 @@ repositório.
 | settings-e-chaves | settings.json, DEFAULT_SETTINGS, normalizar, chave API | [src/settings_store.py](src/settings_store.py) | [tests/test_api_key_import.py](tests/test_api_key_import.py) |
 | janela-configuracoes | navegação, tamanho natural e abertura sob demanda | [src/settings_window.py](src/settings_window.py) | [tests/test_settings_performance.py](tests/test_settings_performance.py) |
 | configuracoes-modelos | seletores REST, streaming, modelos locais e de texto | [src/settings_models.py](src/settings_models.py) | [tests/test_local_asr_ui.py](tests/test_local_asr_ui.py) |
+| configuracoes-policial | Oitiva, campos do policial e perfis de Diárias | [src/settings_police.py](src/settings_police.py) | [tests/test_diarias_settings_ui.py](tests/test_diarias_settings_ui.py) |
 | historico-transcricoes | histórico de tabelas, renomear, juntar, exportar, temporários | [src/transcription_history.py](src/transcription_history.py) | [tests/test_transcription_history.py](tests/test_transcription_history.py) |
 | qr-code | QR Code, histórico de QR, matriz, Reed-Solomon, copiar imagem | [src/qr_encoder.py](src/qr_encoder.py) | [tests/test_qr_encoder.py](tests/test_qr_encoder.py) |
 | imei-consulta | IMEI, Luhn, consultar aparelho, histórico de IMEI | [src/imei_lookup.py](src/imei_lookup.py) `fetch_imei_info_record` | [tests/test_tools_tabs_layout.py](tests/test_tools_tabs_layout.py) `test_imei_result_copy_and_incomplete_input` |
@@ -124,6 +125,7 @@ repositório.
 | `src/ui_drain.py` | — | Orçamento da fila principal Tk e consolidação de estados intermediários por chave. |
 | `src/settings_window.py` | — | Estado por abertura, navegação, estilos e tamanho da janela. |
 | `src/settings_models.py` | — | Seletores e atualização dos catálogos por chave ou instalação local. |
+| `src/settings_police.py` | — | Sub-abas, campos de Oitiva e montagem de Diárias no primeiro acesso. |
 | `src/ui_dispatch.py` | — | Tabela de mensagens da interface, descarga do log antes dos comandos e isolamento de erros por mensagem. Não agenda o próximo ciclo. |
 | `src/ui_messages_activity.py` | 124 | Log, progresso, histórico, oferta de relatório, botão de pasta e término do lote na interface. |
 | `src/ui_messages_live.py` | 65 | Gravação e mensagens da sessão ao vivo, inclusive resultados atrasados. |
@@ -251,7 +253,7 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 
 ```
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
-                settings_window.py, settings_models.py,
+                settings_window.py, settings_models.py, settings_police.py,
                 ffmpeg_timelines.py, ffmpeg_preview_player.py, ffmpeg_task_results.py,
                 transcriptions_panel.py, local_asr_panel.py, ui_dispatch.py, ui_messages_*.py
 Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py,

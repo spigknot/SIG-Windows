@@ -102,7 +102,7 @@ class SettingsPerformanceTests(unittest.TestCase):
                 created["prompts"].append(1)
                 super().__init__(*args, **kwargs)
 
-        with patch.object(sig_app, "DiariasProfilesPanel", Diarias), \
+        with patch("settings_police.DiariasProfilesPanel", Diarias), \
                 patch.object(sig_app, "PromptsPanel", Prompts):
             win = self._open()
             self.assertEqual(created, {"diarias": [], "prompts": []})
