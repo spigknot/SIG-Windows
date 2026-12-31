@@ -13,6 +13,34 @@ import release  # noqa: E402
 
 
 class ValidationOutputTests(unittest.TestCase):
+    def test_cronologia_com_consulta_terminando_entre_as_linhas(self):
+        import tkinter as tk
+        from queue import Queue
+        from unittest.mock import patch
+        import ui_smoke
+        import sig_app
+
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        app = sig_app.SigApp.__new__(sig_app.SigApp)
+        app.root = root
+        app.ui_queue = Queue()
+        app.activity_log = tk.Text(root)
+        app.activity_log.pack()
+        app._activity_steps = {}
+        app._begin_activity_step('update:check', 'Verificando atualizações')
+        poll = app._poll_ui_queue
+
+        def poll_with_update():
+            poll()
+            if app._run_sequence == 901:
+                app._finish_activity_step('update:check', 0.4, suffix='- Não tem!')
+
+        with patch.object(app, '_poll_ui_queue', poll_with_update), \
+                patch.object(app, '_schedule_ui_queue_poll'):
+            ui_smoke._check_live_line_chronology(app, root)
+
     def test_smoke_servidor_isola_atualizacao_sem_aceitar_duplicatas(self):
         from unittest.mock import Mock
         import ui_smoke

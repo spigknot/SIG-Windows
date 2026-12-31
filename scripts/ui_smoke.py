@@ -1973,6 +1973,16 @@ def _check_batch_log_lines(app, root) -> None:
         root.update_idletasks()
 
 
+def _clear_smoke_log(app):
+    # Text.delete mantém marcas no início do texto. Uma consulta iniciada
+    # antes da limpeza não pode concluir sobre a primeira linha do novo caso.
+    log = app.activity_log
+    for step in app._activity_steps.values():
+        log.mark_unset(step['mark'])
+    app._activity_steps.clear()
+    log.delete('1.0', 'end')
+
+
 def _check_live_line_chronology(app, root) -> None:
     """Vacina do pedido de 16/09: linha viva NAO herda o horario da execucao anterior.
 
@@ -1990,7 +2000,7 @@ def _check_live_line_chronology(app, root) -> None:
         root.deiconify()
         root.update()
         log.configure(state="normal")
-        log.delete("1.0", "end")
+        _clear_smoke_log(app)
         log.configure(state="disabled")
         app._activity_log_tail_following = True
 

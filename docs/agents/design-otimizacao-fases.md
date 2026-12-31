@@ -286,7 +286,7 @@ Regras:
   reprovam. O re-export garante o mesmo objeto, não que o `patch` continue agindo.
 - Atualizar o `MODULE-MAP.md` junto.
 
-### Etapa 5 — Release R3: pacote menor
+### Etapa 5 — Release R3 (`20261231_009`): pacote menor
 
 Quatro binários FFmpeg somam 806 MB, 85% do pacote.
 

@@ -590,7 +590,10 @@ HEAVY_TEST_MODULES = (
 
 # Modulos sensiveis a temporizacao em tempo real (reproducao de video/player):
 # rodam isolados logo apos o lote paralelo para nao sofrer jitter de CPU.
-SERIAL_SENSITIVE_MODULES = frozenset({"tests.test_ffmpeg_players_layout"})
+SERIAL_SENSITIVE_MODULES = frozenset({
+    "tests.test_ffmpeg_players_layout",
+    "tests.test_live_local_refinement",  # mede a estrela mapeada no desktop Tk
+})
 
 HIDDEN_DESKTOP_COMMANDS = frozenset(
     {"tests", "updater-test", "updater-v2-test", "preflight", "ui-smoke", "release"}
