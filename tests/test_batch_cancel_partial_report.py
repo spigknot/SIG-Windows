@@ -194,6 +194,7 @@ class RelatorioParcialTest(unittest.TestCase):
             while not app.ui_queue.empty():
                 mensagens.append(app.ui_queue.get())
             self.assertIn(("html_ready", str(temp_dir / "transcricoes.html")), mensagens)
+            self.assertEqual(mensagens[-1], ("show_folder",))
 
     def test_recusar_nao_escreve_nada(self):
         with tempfile.TemporaryDirectory() as pasta:

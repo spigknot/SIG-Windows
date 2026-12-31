@@ -927,11 +927,13 @@ class LoteUploaderLabelsTest(BaseTkTest):
         self.assertIn("is_local_asr_offline_server", corpo)
         self.assertIn("self.uploader = None", corpo,
                       "start_run deve usar None para modelo local offline")
-        # cancel_current_run deve tolerar uploader None.
-        alvos2 = [n for n in ast.walk(arvore)
-                  if isinstance(n, ast.FunctionDef) and n.name == "cancel_current_run"]
-        corpo2 = ast.unparse(alvos2[0])
-        self.assertIn("if uploader", corpo2)
+        # O cancelamento deve tolerar tanto o modelo local quanto um lote misto.
+        remote = Mock()
+        self.app.uploader = None
+        self.app.uploaders = [None, remote]
+        self.app.cancel_current_run()
+        self.assertTrue(self.app.cancel_event.is_set())
+        remote.cancel.assert_called_once_with()
 
     def test_run_multi_local_sem_uploader_e_rotulo_amigavel(self):
         fonte = (ROOT / "src" / "sig_app.py").read_text(encoding="utf-8")

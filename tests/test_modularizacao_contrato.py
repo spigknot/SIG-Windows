@@ -64,6 +64,7 @@ MODULOS_SEM_UI = [
     "batch_errors",
     "batch_execution",
     "batch_workflow",
+    "batch_control",
     "media_probe",
     "ffmpeg_media_profiles",
     "prompt_store",

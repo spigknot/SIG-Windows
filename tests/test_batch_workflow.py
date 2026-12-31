@@ -57,3 +57,43 @@ class BatchFlowTests(unittest.TestCase):
     def test_workflow_owned_by_batch_module(self):
         import batch_workflow
         self.assertIs(SigApp._workflow, batch_workflow._workflow)
+
+
+class BatchControlTests(unittest.TestCase):
+    def test_cancel_signals_all_workers_and_tolerates_finished_process(self):
+        app = object.__new__(SigApp)
+        app.status_var = Mock()
+        app.cancel_event = threading.Event()
+        app.normal_record_cancel_event = threading.Event()
+        app.normal_record_stop_event = threading.Event()
+        app.uploader = None
+        remote = Mock()
+        app.uploaders = [None, remote]
+        app.process_lock = threading.Lock()
+        finished, running = Mock(), Mock()
+        finished.terminate.side_effect = ProcessLookupError()
+        app.active_processes = [finished, running]
+        app.cancel_current_run()
+        app.status_var.set.assert_called_once_with('Cancelando...')
+        for event in (app.cancel_event, app.normal_record_cancel_event, app.normal_record_stop_event):
+            self.assertTrue(event.is_set())
+        remote.cancel.assert_called_once_with()
+        finished.terminate.assert_called_once_with()
+        running.terminate.assert_called_once_with()
+
+    def test_throttling_preserves_final_line_and_zip_owns_its_bar(self):
+        app = object.__new__(SigApp)
+        events = []
+        app._queue = lambda *msg: events.append(msg)
+        with patch('time.perf_counter', return_value=10):
+            for done in (1, 2, 3):
+                app._queue_phase_progress('ZIP', done, 3, 'zip', 8, update_progress=False)
+        self.assertEqual([m[0] for m in events], ['activity_line', 'status_silent'] * 2)
+        self.assertIn('1/3', events[0][2])
+        self.assertIn('3/3', events[2][2])
+        self.assertEqual(events[2][3], 'vad_total')
+
+    def test_control_module_owns_progress_and_partial_report(self):
+        import batch_control
+        for name in ('_queue_phase_progress', '_queue_pipeline_progress', '_offer_partial_report'):
+            self.assertIs(getattr(SigApp, name), getattr(batch_control, name))
