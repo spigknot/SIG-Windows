@@ -64,6 +64,7 @@ MODULOS_SEM_UI = [
     "batch_errors",
     "batch_execution",
     "media_probe",
+    "ffmpeg_media_profiles",
     "prompt_store",
     "transcription_history",
     "video_conversion",
@@ -107,6 +108,37 @@ class PreviewGeometryContractTest(unittest.TestCase):
                          'selection_between_filters', 'selection_crop_pixels'} <= names)
         for name in names:
             self.assertIs(getattr(panel, name), getattr(geometry, name), name)
+
+
+class MediaProfilesContractTest(unittest.TestCase):
+    def test_painel_reexporta_perfis_e_regras_sem_redefinir(self):
+        import ffmpeg_media_profiles as profiles
+        import ffmpeg_tools_panel as panel
+
+        names = {'VideoAcceleration', 'AudioTrackProfile', 'MediaProfile',
+                 'EXTRACT_COPY_EXTENSIONS', 'extract_can_copy', 'audio_offset_warning',
+                 'variable_rate_warning', 'color_depth_warning'}
+        tree = ast.parse(Path(panel.__file__).read_text(encoding='utf-8'))
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef)):
+                self.assertNotIn(node.name, names)
+        for name in names:
+            self.assertIs(getattr(panel, name), getattr(profiles, name), name)
+
+    def test_perfis_imutaveis_e_leitura_legada_como_tupla(self):
+        from dataclasses import FrozenInstanceError
+        from ffmpeg_media_profiles import AudioTrackProfile, MediaProfile, VideoAcceleration
+
+        track = AudioTrackProfile(1, 'aac', '128k', 48000, 2, 'stereo')
+        media = MediaProfile(5.5, True, 1280, 720, '30', '2M', '128k', 48000, 2,
+                             'stereo', audio_tracks=(track,))
+        self.assertEqual(tuple(media), (5.5, True, 1280, 720, '30'))
+        self.assertEqual(media[-1], '30')
+        self.assertIs(media.audio_tracks[0], track)
+        for item, field in ((track, 'index'), (media, 'width'),
+                            (VideoAcceleration('cpu', 'CPU', 'libx264'), 'encoder')):
+            with self.assertRaises(FrozenInstanceError):
+                setattr(item, field, None)
 
 
 class ReexportContractTest(unittest.TestCase):

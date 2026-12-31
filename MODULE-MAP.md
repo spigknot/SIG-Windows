@@ -20,6 +20,7 @@ repositório.
 | vad-fanout-paralelo | processos VAD, cancelamento, `SigApp._run_vad_on_jobs`, `split_balanced` | [src/vad_runner.py](src/vad_runner.py), [src/vad_process.py](src/vad_process.py), [divisão](src/batch_execution.py) | [paralelismo](tests/test_vad_parallel.py), [Job Object](tests/test_vad_process.py), [worker](tests/test_vad_worker_r1.py) |
 | converter-video | Converter, preset, encoder, GPU/CPU, fila adaptativa | [src/video_convert_tab.py](src/video_convert_tab.py) | [tests/test_video_conversion.py](tests/test_video_conversion.py) |
 | ffmpeg-ferramentas | cortar, juntar, extrair, girar, inserir áudio, player | [src/ffmpeg_tools_panel.py](src/ffmpeg_tools_panel.py) | [tests/test_ffmpeg_tools_logic.py](tests/test_ffmpeg_tools_logic.py) |
+| ffmpeg-perfis | mídia, faixas de áudio, aceleração, avisos da fonte e cópia de áudio | [src/ffmpeg_media_profiles.py](src/ffmpeg_media_profiles.py) | [perfis](tests/test_audio_track_profiles.py), [cópia](tests/test_ffmpeg_extract_copy.py), [contrato](tests/test_modularizacao_contrato.py) |
 | ffmpeg-divergencia-aviso | saída concluída divergente, validação falha vira aviso, staged | [src/ffmpeg_tools_panel.py](src/ffmpeg_tools_panel.py) `_validate_completed_output` | [tests/test_ffmpeg_recovery_integration.py](tests/test_ffmpeg_recovery_integration.py) |
 | diarias-documentos | Diárias, mapa, requerimento, escala, PDF, impressão | [src/diarias_workflow.py](src/diarias_workflow.py) | [tests/test_diarias_mapa.py](tests/test_diarias_mapa.py) |
 | docx-modelos-word | Word, DOCX, modelo, PDF via Word | [src/documents.py](src/documents.py) | [tests/test_document_templates.py](tests/test_document_templates.py) |
@@ -37,7 +38,7 @@ repositório.
 ## Panorama (inventário de 12/12/2026: 58 fontes, 56.732 linhas em `src/`)
 
 - **Hotspots** (risco concentrado): `src/sig_app.py` (~19,8k, monólito de
-  orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (~10,3k),
+  orquestração, classe única `SigApp`), `src/ffmpeg_tools_panel.py` (~10,1k),
   `src/video_convert_tab.py` (3.549) e `src/video_conversion.py` (2.473) —
   somam ~2/3 do código. Todo o resto tem < 1,1k linhas, exceto
   `src/local_asr_engine.py` (~2k, motores + costura + benchmark) e
@@ -94,7 +95,8 @@ repositório.
 | Arquivo | Porte | Responsabilidade |
 |---|---:|---|
 | `src/sig_app.py` | ~19k | Janela principal: 7 abas (`live`, `files`, `qualification`, `imei`, `ffmpeg`, `diarias`, `qrcode`), Configurações (Modelos, Policial, Chaves API, Prompts, Avançado), threads de conversão/transcrição/VAD, `main()` e bootstrap. |
-| `src/ffmpeg_tools_panel.py` | ~10,3k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
+| `src/ffmpeg_tools_panel.py` | ~10,1k | Aba FFmpeg: 7 ferramentas (Cortar, Extrair, Girar, Juntar, Inserir áudio, Limpar áudio, Converter) com prévia/player embutido e execução das tarefas. |
+| `src/ffmpeg_media_profiles.py` | 191 | Perfis imutáveis de mídia, faixa de áudio e aceleração; avisos e compatibilidade da cópia de áudio. Sem Tk, sondagem ou execução de encoder. |
 | `src/ffmpeg_preview_geometry.py` | 396 | Geometria da prévia, zoom e recorte. Sem widgets ou execução do FFmpeg; nomes reexportados pelo painel. |
 | `src/video_convert_tab.py` | ~3,5k | Subaba Converter Vídeos: presets, sondagem, conversão individual/lote com fallback para CPU e validação do MP4. |
 | `src/transcriptions_panel.py` | 806 | Tela Transcrições: histórico de tabelas, prévia, renomear/juntar/exportar/excluir, uso de `temp/`. |
@@ -238,7 +240,7 @@ Processamento . transcription_parsing.py, log_formatting.py, documents.py,
 Config ........ providers.py, settings_store.py, prompt_store.py, diarias_profiles.py,
                 local_asr_store.py
 Persistência .. diarias_store.py
-Domínio ....... domain_models.py
+Domínio ....... domain_models.py, ffmpeg_media_profiles.py, ffmpeg_preview_geometry.py
 Ambiente ...... app_env.py
 ```
 

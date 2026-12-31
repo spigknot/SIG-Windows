@@ -56,8 +56,10 @@ from video_encoders import (
     options_from_tuples,
 )
 
+from ffmpeg_media_profiles import MediaProfile
+
 if TYPE_CHECKING:
-    from ffmpeg_tools_panel import FfmpegToolsPanel, MediaProfile
+    from ffmpeg_tools_panel import FfmpegToolsPanel
 
 
 VIDEO_DIALOG_FILETYPES = [
@@ -194,8 +196,6 @@ class _BatchConversionItem:
 
 def _media_profile_from_meta(meta: vc.VideoMeta) -> "MediaProfile":
     """Converte VideoMeta sondado em MediaProfile para alimentar o player nativo."""
-    from ffmpeg_tools_panel import MediaProfile
-
     duration = (meta.duration_ms / 1000.0) if (meta.duration_ms and meta.duration_ms > 0) else 0.0
     fps_str = f"{meta.fps:.6g}" if (meta.fps and meta.fps > 0) else "30"
     video_br = f"{max(1, meta.video_bps // 1000)}k" if (meta.video_bps and meta.video_bps > 0) else ""
