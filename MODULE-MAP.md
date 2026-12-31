@@ -12,6 +12,7 @@ repositório.
 |---|---|---|---|
 | abrir-app-e-abas | janela principal, tela inicial, abas, Configurações, Ocorrência, Ondas | [src/sig_app.py](src/sig_app.py) `SigApp` | [tests/test_tools_tabs_layout.py](tests/test_tools_tabs_layout.py) |
 | fila-interface | fluidez, agrupamento de estados e rolagem do log | [src/ui_drain.py](src/ui_drain.py), [SigApp](src/sig_app.py) `_poll_ui_queue` | [fila](tests/test_ui_drain.py), [rolagem](tests/test_activity_log_scroll.py) |
+| despacho-interface | mensagens dos workers, ordem do log e tratamento de erros | [src/ui_dispatch.py](src/ui_dispatch.py) `HANDLERS` | [tests/test_ui_drain.py](tests/test_ui_drain.py) |
 | widget-slider-tooltip | slider, tooltip, NodeSlider, ícone, olho, varinha | [src/ui_widgets.py](src/ui_widgets.py) `NodeSlider` | [tests/test_parallel_slider.py](tests/test_parallel_slider.py) |
 | previa-a4-zoom | prévia do documento muda de largura, zoom 25/50/100, A4 físico, caixa da prévia | [src/sig_app.py](src/sig_app.py) `_document_preview_stage_width` | [tests/test_document_templates.py](tests/test_document_templates.py) |
 | stt-transcricao | transcrever, provedor STT, upload, lote, diarização | [src/stt_clients.py](src/stt_clients.py) | [tests/test_stt_provider_rules.py](tests/test_stt_provider_rules.py) |
@@ -117,6 +118,7 @@ repositório.
 |---|---:|---|
 | `src/ui_widgets.py` | 972 | `NodeSlider`, tooltips, `PreviewIconButton`, ícones PIL/vetoriais (olho, varinha, microfones) e matemática dos sliders (`parallel_values`, `step_values`). |
 | `src/ui_drain.py` | — | Orçamento da fila principal Tk e consolidação de estados intermediários por chave. |
+| `src/ui_dispatch.py` | — | Tabela de mensagens da interface, descarga do log antes dos comandos e isolamento de erros por mensagem. Não agenda o próximo ciclo. |
 
 ## C. Regra pura — STT, texto, transcrição e áudio
 
@@ -236,7 +238,7 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 ```
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
                 ffmpeg_timelines.py, ffmpeg_preview_player.py, ffmpeg_task_results.py,
-                transcriptions_panel.py, local_asr_panel.py
+                transcriptions_panel.py, local_asr_panel.py, ui_dispatch.py
 Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py
 Integrações ... stt_clients.py, gemini_stt_client.py, grok_stt_client.py, http_clients.py,
                 text_models.py, imei_lookup.py

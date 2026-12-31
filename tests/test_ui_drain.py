@@ -49,6 +49,53 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(app._apply_assistant_text_partial.call_count, 2)
         app._append_activity_log.assert_called_once()
 
+    def test_command_follows_collected_text_even_with_unknown_message(self):
+        app = self.app
+        app._queue('activity', 'antes')
+        app._queue('desconhecida')
+        app._queue('ffmpeg_command', 'ffmpeg -version')
+        app._queue('activity', 'depois')
+        with patch('time.perf_counter', return_value=0):
+            app._poll_ui_queue()
+        text = ''.join(c.args[1] for c in app.activity_log.insert.call_args_list)
+        self.assertLess(text.index('antes'), text.index('ffmpeg -version'))
+        self.assertLess(text.index('ffmpeg -version'), text.index('depois'))
+        self.assertNotIn('UI queue erro', text)
+
+    def test_dialog_failure_releases_worker_and_preserves_next_message(self):
+        app = self.app
+        app._append_activity_log = Mock()
+        decision, ready = [False], Mock()
+        app._queue('partial_report_offer', decision, ready)
+        app._queue('progress', 100)
+        with patch('tkinter.messagebox.askyesno', side_effect=RuntimeError('fechado')), \
+             patch('time.perf_counter', return_value=0):
+            app._poll_ui_queue()
+        ready.set.assert_called_once_with()
+        self.assertEqual(decision, [False])
+        app._append_activity_log.assert_called_once_with('UI queue erro: fechado')
+        app.progress_var.set.assert_called_once_with(100)
+
+    def test_dispatch_table_covers_all_original_messages(self):
+        from ui_dispatch import HANDLERS, dispatch_ui_messages
+        self.assertIs(SigApp._dispatch_ui_messages, dispatch_ui_messages)
+        expected = '''job tree_size status status_silent activity params_block settings_key
+            ffmpeg_command activity_line batch_error prep_count partial_report_offer
+            activity_step_finish progress html_ready history_saved normal_record_done
+            live_display live_timestamp_data live_payload live_refinement_done live_display_2
+            live_state live_error local_text_model_changed local_granite_model_changed
+            assistant_text_partial assistant_text_result qualification_result qualification_error
+            live_qualification_result live_qualification_error document_clipboard_ready
+            document_clipboard_error document_preview_render_ready document_preview_render_error
+            document_save_ready document_save_error document_viewer_ready document_viewer_error
+            assistant_multi_text_result assistant_multi_error assistant_names_result assistant_task_error
+            assistant_finished imei_result imei_error qrcode_shortened qrcode_shorten_error
+            update_available_sync update_sync_file_progress update_sync_file_done update_not_found
+            update_check_error update_progress update_error update_ready update_ready_sync done'''.split()
+        self.assertEqual(set(HANDLERS), set(expected))
+        for kind in expected:
+            self.assertEqual(HANDLERS[kind].__name__, kind)
+
     def test_budget_rearms_and_retains_order(self):
         app = self.app
         app._append_activity_log = Mock()

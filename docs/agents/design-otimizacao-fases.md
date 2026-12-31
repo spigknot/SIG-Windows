@@ -262,8 +262,12 @@ bloco tem release própria, só com refatoração.
 - **M1, FFmpeg (`20261231_006`):** geometria da prévia e perfis de mídia (sem Tk),
   linhas do tempo, player MCI e cartões com acompanhamento de tarefas extraídos
   em cinco módulos. O painel mantém os nomes antigos para compatibilidade.
-- **M2, fila e lote:** `_poll_ui_queue` como tabela simples de handlers, sem
-  barramento de eventos; orquestração do lote, sem Tk.
+- **M2, fila e lote:** `_poll_ui_queue` conserva o orçamento, o reagendamento
+  e a rolagem. `ui_dispatch` resolve cada tupla numa tabela explícita, sem
+  barramento de eventos; os handlers por domínio rodam na mesma thread Tk.
+  No lote, separar a sequência de etapas e o controle de progresso/cancelamento
+  das ações de tela. Preservar as chamadas da janela e a ordem dos avisos,
+  inclusive no cancelamento com relatório parcial.
 - **M3, Configurações:** `open_settings` dividida por seção.
 - **Sem data:** abas, uma por vez, e STT ao vivo por último, um provedor por vez.
   Só quando houver outro motivo para mexer neles; a extração sai antes, separada
