@@ -160,6 +160,9 @@ class FfmpegWidgetsContractTest(unittest.TestCase):
             '_timeline_x_for', '_timeline_time_for',
         ))
 
+    def test_player_mci(self):
+        self.check_exports('ffmpeg_preview_player', ('EmbeddedMediaPlayer',))
+
 
 class ReexportContractTest(unittest.TestCase):
     def test_existem_blocos_de_reexport(self):
