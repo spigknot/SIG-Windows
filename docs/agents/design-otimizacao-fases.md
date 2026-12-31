@@ -270,7 +270,7 @@ bloco tem release própria, só com refatoração.
   pede a exibição da pasta por `show_folder`, antes de `done`; a janela desenha
   o botão na thread Tk e só então libera os controles. O teste de integração
   em `tests/test_batch_workflow.py` força a retomada entre as duas mensagens.
-- **M3, Configurações:** `open_settings` coordena sete módulos de interface.
+- **M3, Configurações (`20261231_008`):** `open_settings` coordena sete módulos de interface.
   Cada abertura cria seu próprio estado compartilhado entre os construtores e
   o rodapé. Os seletores acompanham as chaves; Diárias e Prompts são montados
   no primeiro acesso. Em edição, Salvar grava só o perfil e mantém a janela
