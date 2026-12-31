@@ -105,10 +105,10 @@ class IconeDoOlhoTest(unittest.TestCase):
 
 
 class BotaoDaAbaChavesTest(unittest.TestCase):
-    """Invariantes de código dentro de `open_settings` (via AST)."""
+    """Invariantes da aba de chaves (via AST)."""
 
     def setUp(self):
-        self.funcoes = _funcoes_de("sig_app.py")
+        self.funcoes = _funcoes_de("settings_api.py")
 
     def test_campo_de_chave_nasce_mascarado(self):
         campos = _chamadas(self.funcoes["add_api_field"], "Entry")
@@ -141,7 +141,7 @@ class BotaoDaAbaChavesTest(unittest.TestCase):
         self.assertEqual(valores, {"", "*"})
 
     def test_botao_do_olho_fica_com_o_importar_e_usa_icone(self):
-        arvore = ast.parse((RAIZ / "src" / "sig_app.py").read_text(encoding="utf-8"))
+        arvore = ast.parse((RAIZ / "src" / "settings_api.py").read_text(encoding="utf-8"))
         botoes = [
             no
             for no in ast.walk(arvore)

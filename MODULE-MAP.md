@@ -32,6 +32,7 @@ repositório.
 | docx-modelos-word | Word, DOCX, modelo, PDF via Word | [src/documents.py](src/documents.py) | [tests/test_document_templates.py](tests/test_document_templates.py) |
 | prompts-editaveis | prompt do histórico/oitiva/qualificação, Padrao, R2 | [src/prompt_store.py](src/prompt_store.py) | [tests/test_prompt_store.py](tests/test_prompt_store.py) |
 | settings-e-chaves | settings.json, DEFAULT_SETTINGS, normalizar, chave API | [src/settings_store.py](src/settings_store.py) | [tests/test_api_key_import.py](tests/test_api_key_import.py) |
+| configuracoes-api | campos, importação e visibilidade das chaves | [src/settings_api.py](src/settings_api.py) | [tests/test_api_key_visibility.py](tests/test_api_key_visibility.py) |
 | janela-configuracoes | navegação, tamanho natural e abertura sob demanda | [src/settings_window.py](src/settings_window.py) | [tests/test_settings_performance.py](tests/test_settings_performance.py) |
 | configuracoes-modelos | seletores REST, streaming, modelos locais e de texto | [src/settings_models.py](src/settings_models.py) | [tests/test_local_asr_ui.py](tests/test_local_asr_ui.py) |
 | configuracoes-policial | Oitiva, campos do policial e perfis de Diárias | [src/settings_police.py](src/settings_police.py) | [tests/test_diarias_settings_ui.py](tests/test_diarias_settings_ui.py) |
@@ -124,6 +125,7 @@ repositório.
 | `src/ui_widgets.py` | 972 | `NodeSlider`, tooltips, `PreviewIconButton`, ícones PIL/vetoriais (olho, varinha, microfones) e matemática dos sliders (`parallel_values`, `step_values`). |
 | `src/ui_drain.py` | — | Orçamento da fila principal Tk e consolidação de estados intermediários por chave. |
 | `src/settings_window.py` | — | Estado por abertura, navegação, estilos e tamanho da janela. |
+| `src/settings_api.py` | — | Montagem dos campos, máscara e importação de chaves; não grava configurações. |
 | `src/settings_models.py` | — | Seletores e atualização dos catálogos por chave ou instalação local. |
 | `src/settings_police.py` | — | Sub-abas, campos de Oitiva e montagem de Diárias no primeiro acesso. |
 | `src/ui_dispatch.py` | — | Tabela de mensagens da interface, descarga do log antes dos comandos e isolamento de erros por mensagem. Não agenda o próximo ciclo. |
@@ -253,7 +255,7 @@ Docs vivos: `docs/agents/README.md` (roteamento), `docs/agents/validation-output
 
 ```
 UI ............ sig_app.py, ffmpeg_tools_panel.py, ui_widgets.py, prompts_panel.py,
-                settings_window.py, settings_models.py, settings_police.py,
+                settings_window.py, settings_models.py, settings_police.py, settings_api.py,
                 ffmpeg_timelines.py, ffmpeg_preview_player.py, ffmpeg_task_results.py,
                 transcriptions_panel.py, local_asr_panel.py, ui_dispatch.py, ui_messages_*.py
 Orquestração .. sig_app.py (classe SigApp), vad_worker.py, batch_execution.py,
