@@ -270,7 +270,9 @@ bloco tem release própria, só com refatoração.
   pede a exibição da pasta por `show_folder`, antes de `done`; a janela desenha
   o botão na thread Tk e só então libera os controles. O teste de integração
   em `tests/test_batch_workflow.py` força a retomada entre as duas mensagens.
-- **M3, Configurações:** `open_settings` dividida por seção.
+- **M3, Configurações:** dividir `open_settings` por seção. Cada abertura cria
+  seu próprio estado compartilhado entre os construtores e o rodapé. Manter
+  os seletores vinculados às chaves e montar Diárias e Prompts no primeiro acesso.
 - **Sem data:** abas, uma por vez, e STT ao vivo por último, um provedor por vez.
   Só quando houver outro motivo para mexer neles; a extração sai antes, separada
   da mudança que a motivou.

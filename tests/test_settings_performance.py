@@ -69,6 +69,24 @@ class SettingsPerformanceTests(unittest.TestCase):
         button.event_generate("<Button-1>", x=1, y=1)
         win.update_idletasks()
 
+    def test_navegacao_preserva_pagina_e_redimensiona(self):
+        win = self._open()
+        try:
+            pages = []
+            for label in ('Modelos', 'Avançado', 'Chaves API', 'Modelos'):
+                self._click(win, label)
+                self.assertGreater(win.winfo_height(), 120)
+                pages.append(tuple(w for w in _descendants(win) if w.winfo_ismapped()))
+            self.assertEqual(pages[0], pages[-1])
+            self.assertNotEqual(pages[1], pages[2])
+        finally:
+            win.destroy()
+
+    def test_janela_independente_da_classe_principal(self):
+        import settings_window
+        self.assertIs(sig_app.settings_window, settings_window)
+        self.assertTrue(callable(settings_window.create_window))
+
     def test_paineis_pesados_nascem_ao_abrir_a_aba_e_uma_vez(self):
         created = {"diarias": [], "prompts": []}
         original_diarias = sig_app.DiariasProfilesPanel

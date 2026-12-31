@@ -798,7 +798,7 @@ class SeletoresCodigoTest(BaseTkTest):
         self.assertEqual(len(abertos), 1)
         atribuicoes = [n for n in ast.walk(abertos[0])
                        if isinstance(n, ast.Assign)
-                       and any(isinstance(t, ast.Name) and t.id == "transcription_server_var"
+                       and any(ast.unparse(t) == "ui.transcription_server_var"
                                for t in n.targets)]
         self.assertEqual(len(atribuicoes), 1,
                          "open_settings deve atribuir transcription_server_var uma única vez")
@@ -881,7 +881,7 @@ class SeletoresCodigoTest(BaseTkTest):
             tentativas = [n for n in ast.walk(corpo) if isinstance(n, ast.Try)]
             self.assertTrue(
                 any(any(isinstance(x, ast.Assign)
-                        and any(isinstance(t, ast.Name) and t.id == flag
+                        and any(ast.unparse(t) in (flag, 'ui.' + flag)
                                 for t in x.targets)
                         and isinstance(x.value, ast.Constant)
                         and x.value.value is False

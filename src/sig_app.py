@@ -8,6 +8,7 @@ O QUE VIVE AQUI (e so aqui):
 O QUE NAO VIVE AQUI (implementacao real nos modulos vizinhos):
   batch_workflow ......... etapas do lote de transcricao
   batch_control .......... cancelamento, parcial e progresso do lote
+  settings_window ........ janela e navegacao das Configuracoes
   ui_dispatch ............ despacho de mensagens na thread da interface
   app_env ................ caminhos, identidade e capacidade da maquina
   providers.py ........... catalogo de provedores STT/texto + DEFAULT_SETTINGS
@@ -120,6 +121,7 @@ from diarias_profiles_panel import DiariasProfilesPanel
 from diarias_profiles import validate_diarias_profile
 from ui_widgets import diarias_action_icon_image, tool_action_icon_image, update_text_snapshot
 from ui_dispatch import dispatch_ui_messages
+import settings_window
 from prompt_store import PROMPT_CONSTANTE_POR_SLOT as _PROMPT_CONSTANTE_POR_SLOT
 from stt_provider_rules import (
     alibaba_language_hints,
@@ -10861,147 +10863,55 @@ try {
         if self.running or self.live_state != "idle" or self.assistant_busy or (getattr(self, "ffmpeg_tools", None) and self.ffmpeg_tools.running):
             messagebox.showinfo("sig", "Conclua ou cancele a tarefa em andamento antes de alterar as configurações.")
             return
-        win = Toplevel(self.root)
-        # Mede o tamanho requisitado sem mapear a árvore parcial a cada layout intermediário.
-        win.withdraw()
-        win.title("Configurações")
-        win.resizable(False, False)
-        frame = ttk.Frame(win, padding=18)
-        frame.pack(fill=BOTH, expand=True)
-        frame.columnconfigure(0, weight=1)
-        frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(1, weight=1)
+        ui = settings_window.create_window(self)
 
-        import tkinter as tk
-
-        settings_tab_bar = tk.Frame(frame, background="#f4f7f6")
-        settings_tab_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        settings_tab_content = ttk.Frame(frame, style="Settings.TFrame")
-        settings_tab_content.grid(row=1, column=0, columnspan=2, sticky="nsew")
-        settings_tab_content.columnconfigure(0, weight=1)
-        settings_tab_content.rowconfigure(0, weight=1)
-
-        settings_tab_names = ("Modelos", "Policial", "Chaves API", "Prompts", "Avançado")
-        settings_tab_buttons = {}
-        settings_tab_pages = {}
-        settings_active_bg = "#ffffff"
-        settings_inactive_bg = "#d6d2c7"
-        settings_active_fg = "#10201f"
-        settings_inactive_fg = "#111111"
-        settings_tab_font = ("Segoe UI Semibold", 10)
-        settings_tab_width = len("Chaves API") + 1
-
-        for index, name in enumerate(settings_tab_names):
-            settings_tab_pages[name] = ttk.Frame(settings_tab_content, style="Settings.TFrame")
-            button = tk.Label(
-                settings_tab_bar,
-                text=name,
-                width=settings_tab_width,
-                height=1,
-                borderwidth=1,
-                relief="solid",
-                font=settings_tab_font,
-                cursor="hand2",
-            )
-            settings_tab_buttons[name] = button
-            button.pack(side=LEFT, padx=(0 if index == 0 else 4, 0))
-
-        # Tamanho da janela: o `resizable(False, False)` já está aplicado quando a
-        # janela é mapeada pela PRIMEIRA vez — e isso acontece no MEIO da
-        # construção (a medição do botão de olho chama `win.update_idletasks` com
-        # o conteúdo ainda parcial, ~1 linha por aba). Num PC onde o gerenciador
-        # de janelas não aceitou o crescimento posterior, as Configurações
-        # ficaram presas nesse tamanho mínimo (relatado em 13/09 num i5-8400, sem
-        # nenhum erro no log). Fixar a geometria no tamanho da aba ATIVA depois
-        # de montar torna o resultado determinístico em qualquer máquina.
-        janela_montada = {"pronta": False}
-
-        def ajustar_janela_ao_conteudo() -> None:
-            """Reaplica o tamanho NATURAL da janela (o do conteúdo da aba ativa).
-
-            `geometry("")` devolve o dimensionamento ao pedido do Tk: a janela
-            reassume o tamanho do conteúdo (em vez de ficar presa no tamanho do
-            primeiro mapeamento) e o layout interno continua com as larguras
-            naturais dos campos — fixar `WxH` explicitamente encolhia os campos
-            de chave (medido: 462px -> 356px).
-            """
-            win.update_idletasks()
-            win.geometry("")
-
-        tab_builders = {}
-
-        def select_settings_tab(name: str):
-            build_tab = tab_builders.get(name)
-            if build_tab is not None:
-                build_tab()
-            for page in settings_tab_pages.values():
-                page.pack_forget()
-            settings_tab_pages[name].pack(fill=BOTH, expand=True)
-            for tab_name, button in settings_tab_buttons.items():
-                button.configure(
-                    background=settings_active_bg if tab_name == name else settings_inactive_bg,
-                    foreground=settings_active_fg if tab_name == name else settings_inactive_fg,
-                )
-            if janela_montada["pronta"]:
-                ajustar_janela_ao_conteudo()
-
-        for name, button in settings_tab_buttons.items():
-            button.bind("<Button-1>", lambda _event, selected=name: select_settings_tab(selected))
-
-        models_tab = settings_tab_pages["Modelos"]
-        police_tab = settings_tab_pages["Policial"]
-        api_tab = settings_tab_pages["Chaves API"]
-        prompts_tab = settings_tab_pages["Prompts"]
-        advanced_tab = settings_tab_pages["Avançado"]
-        select_settings_tab("Modelos")
-
-        conv_var = IntVar(value=self.settings["convert_parallel"])
-        req_var = IntVar(value=self.settings["transcribe_parallel"])
-        vad_var = IntVar(value=self.settings["vad_parallel"])
-        transcription_labels = {}
-        transcription_server_var = StringVar(master=self.root)
-        refreshing_transcription_servers = False
-        history_model_labels = {}
-        history_model_var = StringVar(master=self.root)
-        history_reasoning_var = StringVar(master=self.root, value=self.settings.get("history_reasoning", "low"))
-        history_proxy_model_var = StringVar(master=self.root, value=self.settings.get("history_proxy_model", GROK_TEXT_NAME))
-        statement_model_labels = {}
-        statement_model_var = StringVar(master=self.root)
-        statement_reasoning_var = StringVar(master=self.root, value=self.settings.get("statement_reasoning", "low"))
-        statement_proxy_model_var = StringVar(master=self.root, value=self.settings.get("statement_proxy_model", GROK_TEXT_NAME))
-        extraction_var = StringVar(master=self.root, value=PARTS_EXTRACTION_LABELS[self.settings["parts_extraction"]])
-        parts_model_var = StringVar(master=self.root, value=self.settings.get("parts_model", IA_PROXY_NAME))
-        parts_proxy_model_var = StringVar(master=self.root, 
+        ui.conv_var = IntVar(master=self.root, value=self.settings["convert_parallel"])
+        ui.req_var = IntVar(master=self.root, value=self.settings["transcribe_parallel"])
+        ui.vad_var = IntVar(master=self.root, value=self.settings["vad_parallel"])
+        ui.transcription_labels = {}
+        ui.transcription_server_var = StringVar(master=self.root)
+        ui.refreshing_transcription_servers = False
+        ui.history_model_labels = {}
+        ui.history_model_var = StringVar(master=self.root)
+        ui.history_reasoning_var = StringVar(master=self.root, value=self.settings.get("history_reasoning", "low"))
+        ui.history_proxy_model_var = StringVar(master=self.root, value=self.settings.get("history_proxy_model", GROK_TEXT_NAME))
+        ui.statement_model_labels = {}
+        ui.statement_model_var = StringVar(master=self.root)
+        ui.statement_reasoning_var = StringVar(master=self.root, value=self.settings.get("statement_reasoning", "low"))
+        ui.statement_proxy_model_var = StringVar(master=self.root, value=self.settings.get("statement_proxy_model", GROK_TEXT_NAME))
+        ui.extraction_var = StringVar(master=self.root, value=PARTS_EXTRACTION_LABELS[self.settings["parts_extraction"]])
+        ui.parts_model_var = StringVar(master=self.root, value=self.settings.get("parts_model", IA_PROXY_NAME))
+        ui.parts_proxy_model_var = StringVar(master=self.root,
             value=self.settings.get("parts_proxy_model", GROK_TEXT_NAME)
         )
-        parts_reasoning_var = StringVar(master=self.root, value=self.settings.get("parts_reasoning", "low"))
-        parts_model_labels: dict[str, str] = {}
-        qualification_model_var = StringVar(master=self.root, value=self.settings.get("qualification_model", IA_PROXY_NAME))
-        qualification_proxy_model_var = StringVar(master=self.root, 
+        ui.parts_reasoning_var = StringVar(master=self.root, value=self.settings.get("parts_reasoning", "low"))
+        ui.parts_model_labels: dict[str, str] = {}
+        ui.qualification_model_var = StringVar(master=self.root, value=self.settings.get("qualification_model", IA_PROXY_NAME))
+        ui.qualification_proxy_model_var = StringVar(master=self.root,
             value=self.settings.get("qualification_proxy_model", GROK_TEXT_NAME)
         )
-        qualification_reasoning_var = StringVar(master=self.root, value=self.settings.get("qualification_reasoning", "low"))
-        qualification_model_labels: dict[str, str] = {}
-        grok_api_key_var = StringVar(master=self.root, value=self.settings.get("grok_api_key", ""))
-        deepseek_api_key_var = StringVar(master=self.root, value=self.settings.get("deepseek_api_key", ""))
-        deepgram_api_key_var = StringVar(master=self.root, value=self.settings.get("deepgram_api_key", ""))
-        assemblyai_api_key_var = StringVar(master=self.root, value=self.settings.get("assemblyai_api_key", ""))
-        elevenlabs_api_key_var = StringVar(master=self.root, value=self.settings.get("elevenlabs_api_key", ""))
-        metamuse_api_key_var = StringVar(master=self.root, value=self.settings.get("metamuse_api_key", ""))
-        alibaba_api_key_var = StringVar(master=self.root, value=self.settings.get("alibaba_api_key", ""))
-        g_ai_studio_api_key_var = StringVar(master=self.root, value=self.settings.get("g_ai_studio_api_key", ""))
-        imei_api_key_var = StringVar(master=self.root, value=self.settings.get("imei_api_key", ""))
-        police_name_var = StringVar(master=self.root, value=self.settings.get("police_name", ""))
-        police_role_var = StringVar(master=self.root, value=self.settings.get("police_role", ""))
-        police_station_var = StringVar(master=self.root, value=self.settings.get("police_station", ""))
-        police_delegate_var = StringVar(master=self.root, value=self.settings.get("police_delegate", ""))
-        police_city_var = StringVar(master=self.root, value=self.settings.get("police_city", ""))
-        grok_chunk_ms_var = StringVar(master=self.root, value=str(self.settings.get("grok_chunk_ms", 100)))
-        grok_rest_var = BooleanVar(master=self.root, value=bool(self.settings.get("grok_rest_requests", False)))
+        ui.qualification_reasoning_var = StringVar(master=self.root, value=self.settings.get("qualification_reasoning", "low"))
+        ui.qualification_model_labels: dict[str, str] = {}
+        ui.grok_api_key_var = StringVar(master=self.root, value=self.settings.get("grok_api_key", ""))
+        ui.deepseek_api_key_var = StringVar(master=self.root, value=self.settings.get("deepseek_api_key", ""))
+        ui.deepgram_api_key_var = StringVar(master=self.root, value=self.settings.get("deepgram_api_key", ""))
+        ui.assemblyai_api_key_var = StringVar(master=self.root, value=self.settings.get("assemblyai_api_key", ""))
+        ui.elevenlabs_api_key_var = StringVar(master=self.root, value=self.settings.get("elevenlabs_api_key", ""))
+        ui.metamuse_api_key_var = StringVar(master=self.root, value=self.settings.get("metamuse_api_key", ""))
+        ui.alibaba_api_key_var = StringVar(master=self.root, value=self.settings.get("alibaba_api_key", ""))
+        ui.g_ai_studio_api_key_var = StringVar(master=self.root, value=self.settings.get("g_ai_studio_api_key", ""))
+        ui.imei_api_key_var = StringVar(master=self.root, value=self.settings.get("imei_api_key", ""))
+        ui.police_name_var = StringVar(master=self.root, value=self.settings.get("police_name", ""))
+        ui.police_role_var = StringVar(master=self.root, value=self.settings.get("police_role", ""))
+        ui.police_station_var = StringVar(master=self.root, value=self.settings.get("police_station", ""))
+        ui.police_delegate_var = StringVar(master=self.root, value=self.settings.get("police_delegate", ""))
+        ui.police_city_var = StringVar(master=self.root, value=self.settings.get("police_city", ""))
+        ui.grok_chunk_ms_var = StringVar(master=self.root, value=str(self.settings.get("grok_chunk_ms", 100)))
+        ui.grok_rest_var = BooleanVar(master=self.root, value=bool(self.settings.get("grok_rest_requests", False)))
 
         # A aba Modelos usa uma única coluna para evitar largura horizontal
         # desperdiçada e manter a leitura das seções em sequência.
-        models_column = ttk.Frame(models_tab, style="Settings.TFrame")
+        models_column = ttk.Frame(ui.models_tab, style="Settings.TFrame")
         models_column.pack(fill=BOTH, expand=True, anchor="n")
         model_titles = (
             "Transcrição",
@@ -11024,86 +10934,89 @@ try {
             model_sections.append(section)
         # Aba Avançado: Paralelismo e, logo abaixo, a seção de Keywords (o
         # conteúdo que antes ficava numa tela separada atrás do botão KEYWORDS).
-        parallel_frame = ttk.LabelFrame(
-            advanced_tab,
+        ui.parallel_frame = ttk.LabelFrame(
+            ui.advanced_tab,
             text="Paralelismo",
             padding=(12, 8),
             style="Settings.TLabelframe",
         )
-        parallel_frame.pack(fill=X, anchor="n")
+        ui.parallel_frame.pack(fill=X, anchor="n")
         # Coluna do rótulo estreita: o slider começa logo depois do texto, sem o
         # vão grande que existia quando a coluna reservava 170px.
-        parallel_frame.columnconfigure(0, minsize=0)
-        parallel_frame.columnconfigure(1, weight=1)
-        columns = [model_sections, [parallel_frame]]
+        ui.parallel_frame.columnconfigure(0, minsize=0)
+        ui.parallel_frame.columnconfigure(1, weight=1)
+        ui.columns = [model_sections, [ui.parallel_frame]]
         (
-            transcription_frame,
-            history_frame,
-            statement_frame,
-            qualification_frame,
-            extraction_frame,
+            ui.transcription_frame,
+            ui.history_frame,
+            ui.statement_frame,
+            ui.qualification_frame,
+            ui.extraction_frame,
         ) = model_sections
 
-        police_subtab_bar = ttk.Frame(police_tab, style="Settings.Inner.TFrame")
+
+        police_subtab_bar = ttk.Frame(ui.police_tab, style="Settings.Inner.TFrame")
         police_subtab_bar.pack(fill=X, pady=(0, 8))
-        police_subtab_content = ttk.Frame(police_tab, style="Settings.Inner.TFrame")
+        police_subtab_content = ttk.Frame(ui.police_tab, style="Settings.Inner.TFrame")
         police_subtab_content.pack(fill=BOTH, expand=True)
-        police_subtab_pages = {}
+        ui.police_subtab_pages = {}
         police_subtab_buttons = {}
         for name in ("Oitiva", "Diárias"):
-            police_subtab_pages[name] = ttk.Frame(police_subtab_content, style="Settings.Inner.TFrame")
+            ui.police_subtab_pages[name] = ttk.Frame(police_subtab_content, style="Settings.Inner.TFrame")
             button = tk.Label(
                 police_subtab_bar, text=name, width=12, height=1, borderwidth=1,
-                relief="solid", font=settings_tab_font, cursor="hand2",
+                relief="solid", font=ui.settings_tab_font, cursor="hand2",
             )
             button.pack(side=LEFT, padx=(0 if not police_subtab_buttons else 4, 0))
             police_subtab_buttons[name] = button
 
         def select_police_subtab(name):
-            for page in police_subtab_pages.values():
+            for page in ui.police_subtab_pages.values():
                 page.pack_forget()
-            police_subtab_pages[name].pack(fill=BOTH, expand=True)
+            ui.police_subtab_pages[name].pack(fill=BOTH, expand=True)
             for label, button in police_subtab_buttons.items():
                 button.configure(
-                    background=settings_active_bg if label == name else settings_inactive_bg,
-                    foreground=settings_active_fg if label == name else settings_inactive_fg,
+                    background=ui.settings_active_bg if label == name else ui.settings_inactive_bg,
+                    foreground=ui.settings_active_fg if label == name else ui.settings_inactive_fg,
                 )
-            if janela_montada["pronta"]:
-                ajustar_janela_ao_conteudo()
+            if ui.janela_montada["pronta"]:
+                ui.resize()
+
+        ui.select_police = select_police_subtab
 
         for name, button in police_subtab_buttons.items():
-            button.bind("<Button-1>", lambda _event, label=name: select_police_subtab(label))
-        select_police_subtab("Oitiva")
+            button.bind("<Button-1>", lambda _event, label=name: ui.select_police(label))
+        ui.select_police("Oitiva")
         self.diarias_profiles_panel = None
 
         def build_diarias_profiles_panel():
             if self.diarias_profiles_panel is None:
                 painel = DiariasProfilesPanel(
-                    police_subtab_pages["Diárias"], ufesp_var=self.diarias_ufesp_var,
+                    ui.police_subtab_pages["Diárias"], ufesp_var=self.diarias_ufesp_var,
                     on_change=self._on_diarias_profiles_changed,
-                    on_resize=lambda: ajustar_janela_ao_conteudo() if janela_montada["pronta"] else None,
+                    on_resize=lambda: ui.resize() if ui.janela_montada["pronta"] else None,
                 )
-                painel.on_edit_change = lambda: cancel_button.configure(
+                painel.on_edit_change = lambda: ui.cancel_button.configure(
                     text="Voltar" if painel.editing else "Cancelar"
                 )
-                self.diarias_profiles_panel = win.diarias_profiles_panel = painel
+                self.diarias_profiles_panel = ui.win.diarias_profiles_panel = painel
             return self.diarias_profiles_panel
 
-        tab_builders["Policial"] = build_diarias_profiles_panel
+        ui.tab_builders["Policial"] = build_diarias_profiles_panel
         # Expostos no diálogo para navegação e verificações da interface.
-        win.police_subtab_pages = police_subtab_pages
-        win.police_subtab_buttons = police_subtab_buttons
-        win.diarias_profiles_panel = None
+        ui.win.police_subtab_pages = ui.police_subtab_pages
+        ui.win.police_subtab_buttons = police_subtab_buttons
+        ui.win.diarias_profiles_panel = None
 
-        police_frame = ttk.LabelFrame(
-            police_subtab_pages["Oitiva"],
+        ui.police_frame = ttk.LabelFrame(
+            ui.police_subtab_pages["Oitiva"],
             text="Policial",
             padding=(12, 8),
             style="Settings.TLabelframe",
         )
-        police_frame.pack(fill=X, anchor="n")
-        police_frame.columnconfigure(0, minsize=170)
-        police_frame.columnconfigure(1, weight=1)
+        ui.police_frame.pack(fill=X, anchor="n")
+        ui.police_frame.columnconfigure(0, minsize=170)
+        ui.police_frame.columnconfigure(1, weight=1)
 
         def make_api_section(parent, title: str):
             section = ttk.LabelFrame(
@@ -11120,13 +11033,13 @@ try {
             section.columnconfigure(1, weight=1)
             return section
 
-        api_import_frame = ttk.Frame(api_tab, style="Settings.Inner.TFrame")
+        api_import_frame = ttk.Frame(ui.api_tab, style="Settings.Inner.TFrame")
         api_import_frame.pack(anchor="e", pady=(0, 8))
         # Uma única seção para TODAS as chaves de modelo: transcrição e texto
         # juntas, na ordem pedida pelo usuário (Deepseek, xAI, Meta, ElevenLabs,
         # Deepgram, AssemblyAI, Alibaba). Labels exatas, sem alterações.
-        api_models_frame = make_api_section(api_tab, "Modelos")
-        api_imei_frame = make_api_section(api_tab, "IMEI CHECK")
+        ui.api_models_frame = make_api_section(ui.api_tab, "Modelos")
+        ui.api_imei_frame = make_api_section(ui.api_tab, "IMEI CHECK")
 
         # Campos de chave da aba inteira (Modelos + IMEI CHECK): o botão de olho
         # mostra/esconde todos de uma vez.
@@ -11149,56 +11062,56 @@ try {
             return entry
 
         add_api_field(
-            api_models_frame,
+            ui.api_models_frame,
             0,
             "Deepseek",
-            deepseek_api_key_var,
+            ui.deepseek_api_key_var,
             "Obrigatória para selecionar modelos DeepSeek V4.",
         )
         add_api_field(
-            api_models_frame,
+            ui.api_models_frame,
             1,
             "xAI",
-            grok_api_key_var,
+            ui.grok_api_key_var,
             "Obrigatória para selecionar modelos da xAI em transcrição ou texto.",
         )
         add_api_field(
-            api_models_frame,
+            ui.api_models_frame,
             2,
             "Meta",
-            metamuse_api_key_var,
+            ui.metamuse_api_key_var,
             "Preencha para liberar o Meta Muse Voice na lista de transcrição.",
         )
         add_api_field(
-            api_models_frame,
+            ui.api_models_frame,
             3,
             "ElevenLabs",
-            elevenlabs_api_key_var,
+            ui.elevenlabs_api_key_var,
             "Preencha para liberar o Scribe v2 Realtime da ElevenLabs na lista de transcrição.",
         )
         add_api_field(
-            api_models_frame,
+            ui.api_models_frame,
             4,
             "Deepgram",
-            deepgram_api_key_var,
+            ui.deepgram_api_key_var,
             "Preencha para liberar o modelo Nova 3 do Deepgram na lista de transcrição.",
         )
         add_api_field(
-            api_models_frame,
+            ui.api_models_frame,
             5,
             "AssemblyAI",
-            assemblyai_api_key_var,
+            ui.assemblyai_api_key_var,
             "Preencha para liberar o modelo AssemblyAI Universal-3.5 Pro na lista de transcrição.",
         )
         add_api_field(
-            api_models_frame,
+            ui.api_models_frame,
             6,
             "Alibaba",
-            alibaba_api_key_var,
+            ui.alibaba_api_key_var,
             "Preencha para liberar o Alibaba Fun ASR/Qwen na lista de transcrição.",
         )
-        add_api_field(api_imei_frame, 0, "IMEI Check", imei_api_key_var)
-        add_api_field(api_models_frame, 7, "G AI Studio", g_ai_studio_api_key_var,
+        add_api_field(ui.api_imei_frame, 0, "IMEI Check", ui.imei_api_key_var)
+        add_api_field(ui.api_models_frame, 7, "G AI Studio", ui.g_ai_studio_api_key_var,
                       "Preencha para liberar Gemini 3.5 Transcribe (REST e WebSocket).")
 
         # Botão de olho da aba (fica no topo, ao lado do IMPORTAR): revela as
@@ -11224,15 +11137,15 @@ try {
             eye_button.configure(image=hide_icon if api_keys_visible else reveal_icon)
 
         api_key_variables = {
-            "g_ai_studio_api_key": g_ai_studio_api_key_var,
-            "grok_api_key": grok_api_key_var,
-            "deepseek_api_key": deepseek_api_key_var,
-            "deepgram_api_key": deepgram_api_key_var,
-            "assemblyai_api_key": assemblyai_api_key_var,
-            "elevenlabs_api_key": elevenlabs_api_key_var,
-            "metamuse_api_key": metamuse_api_key_var,
-            "alibaba_api_key": alibaba_api_key_var,
-            "imei_api_key": imei_api_key_var,
+            "g_ai_studio_api_key": ui.g_ai_studio_api_key_var,
+            "grok_api_key": ui.grok_api_key_var,
+            "deepseek_api_key": ui.deepseek_api_key_var,
+            "deepgram_api_key": ui.deepgram_api_key_var,
+            "assemblyai_api_key": ui.assemblyai_api_key_var,
+            "elevenlabs_api_key": ui.elevenlabs_api_key_var,
+            "metamuse_api_key": ui.metamuse_api_key_var,
+            "alibaba_api_key": ui.alibaba_api_key_var,
+            "imei_api_key": ui.imei_api_key_var,
         }
         api_key_import_labels = {
             "g_ai_studio_api_key": "G AI Studio",
@@ -11248,7 +11161,7 @@ try {
 
         def import_api_keys():
             selected_path = filedialog.askopenfilename(
-                parent=win,
+                parent=ui.win,
                 title="Importar chaves API",
                 filetypes=(
                     ("Arquivos de texto", "*.txt"),
@@ -11266,7 +11179,7 @@ try {
                 messagebox.showerror(
                     "sig",
                     f"Não foi possível ler o arquivo selecionado:\n{exc}",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
 
@@ -11276,7 +11189,7 @@ try {
                 messagebox.showwarning(
                     "Importar chaves API",
                     "Nenhuma chave API reconhecida foi encontrada no arquivo.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
 
@@ -11291,7 +11204,7 @@ try {
                 "Chaves importadas: "
                 + ", ".join(imported_labels)
                 + ".\n\nClique em Salvar para manter as alterações.",
-                parent=win,
+                parent=ui.win,
             )
 
         import_button = ttk.Button(
@@ -11313,7 +11226,7 @@ try {
         # O ícone é o único componente deste botão, então a diferença de altura
         # para o IMPORTAR se corrige encolhendo o desenho. É medido na hora (e não
         # fixado) porque o padding do tema `clam` muda com o DPI da tela.
-        win.update_idletasks()
+        ui.win.update_idletasks()
         sobra = eye_button.winfo_reqheight() - import_button.winfo_reqheight()
         if sobra > 0:
             ajustado = max(API_KEY_VISIBILITY_ICON_MIN_SIZE, API_KEY_VISIBILITY_ICON_SIZE - sobra)
@@ -11346,10 +11259,10 @@ try {
                 variable.set(nearest_value(default_parallel, valores))
             else:
                 variable.set(nearest_value(variable.get(), valores))
-            ttk.Label(parallel_frame, text=label).grid(
+            ttk.Label(ui.parallel_frame, text=label).grid(
                 row=row, column=0, sticky="w", pady=5, padx=(0, 8)
             )
-            value_label = ttk.Label(parallel_frame, text=str(variable.get()), width=4)
+            value_label = ttk.Label(ui.parallel_frame, text=str(variable.get()), width=4)
             value_label.grid(row=row, column=2, sticky="w", pady=5, padx=(8, 0))
 
             def on_scale(value: str):
@@ -11362,7 +11275,7 @@ try {
                 value_label.configure(text=str(selected))
 
             scale = NodeSlider(
-                parallel_frame,
+                ui.parallel_frame,
                 values=valores,
                 # Um nó a cada ~12px para os círculos não se encostarem. O teto
                 # de 288px é MEDIDO: até ele a aba Avançado fica com 482px de
@@ -11375,7 +11288,7 @@ try {
             scale.set(variable.get())
             scale.grid(row=row, column=1, sticky="ew", pady=5)
 
-            help_button = create_info_marker(parallel_frame, label, help_text)
+            help_button = create_info_marker(ui.parallel_frame, label, help_text)
             help_button.grid(row=row, column=3, sticky="w", pady=5, padx=(8, 0))
             return scale
 
@@ -11392,7 +11305,7 @@ try {
             "diminuir a velocidade total em vez de aumentar. "
             "Metade dos núcleos mantém a máquina responsiva e a conversão eficiente."
         )
-        parallel_scale(0, "Conversões", conv_var, conv_valores, conv_help)
+        parallel_scale(0, "Conversões", ui.conv_var, conv_valores, conv_help)
 
         # Requisições: passo de 2 em 2, até 16 (regra do usuário de 31/08 — o
         # gargalo é a rede, não a CPU; a regra nova das opções vale só para as
@@ -11409,7 +11322,7 @@ try {
             "ou respostas instáveis. Metade dos núcleos dá o melhor equilíbrio "
             "entre velocidade e estabilidade."
         )
-        parallel_scale(1, "Requisições", req_var, req_valores, req_help)
+        parallel_scale(1, "Requisições", ui.req_var, req_valores, req_help)
 
         # VAD: TODOS os inteiros de 1 até n núcleos físicos (regra do usuário,
         # 13/09) — o VAD roda em processos separados e cada um usa UM núcleo,
@@ -11427,45 +11340,45 @@ try {
             "mais pesado; acima de metade dos núcleos o ganho costuma achatar "
             "(o disco passa a ser o gargalo)."
         )
-        parallel_scale(2, "VAD", vad_var, vad_valores, vad_help)
+        parallel_scale(2, "VAD", ui.vad_var, vad_valores, vad_help)
 
         # ── Aba Prompts (entre Chaves API e Avançado) ────────────────────
         # O usuario escolhe, edita e baixa os prompts de histórico,
         # oitiva e qualificação. A regra vive em `prompt_store.py`; o painel é
         # só a interface. `_reload_prompts` recarrega as constantes do app para
         # que a escolha valha na próxima requisição, sem reiniciar o SIG.
-        prompts_frame = ttk.Frame(
-            prompts_tab,
+        ui.prompts_frame = ttk.Frame(
+            ui.prompts_tab,
             padding=(12, 8),
             style="Settings.Inner.TFrame",
         )
-        prompts_frame.pack(fill=BOTH, expand=True, anchor="n")
+        ui.prompts_frame.pack(fill=BOTH, expand=True, anchor="n")
         prompts_panel = None
 
         def build_prompts_panel():
             nonlocal prompts_panel
             if prompts_panel is None:
                 prompts_panel = PromptsPanel(
-                    prompts_frame,
+                    ui.prompts_frame,
                     self.prompt_store,
                     reload_consumer=self._reload_prompts,
                     log_consumer=self._append_activity_log,
                 )
-                normalize_settings_surface(prompts_frame)
+                settings_window.normalize_settings_surface(ui.prompts_frame)
 
-        tab_builders["Prompts"] = build_prompts_panel
+        ui.tab_builders["Prompts"] = build_prompts_panel
 
         # PERFIS: o usuário mantém várias listas nomeadas e escolhe a ativa nos
         # seletores "Keywords" das telas de Transcrição e Ocorrência. Cada
         # modelo continua montando o próprio parâmetro na requisição.
-        keywords_page = ttk.LabelFrame(
-            advanced_tab,
+        ui.keywords_page = ttk.LabelFrame(
+            ui.advanced_tab,
             text="Keywords",
             padding=(12, 8),
             style="Settings.TLabelframe",
         )
-        keywords_page.pack(fill=X, anchor="n", pady=(8, 0))
-        keywords_profiles_edit: dict[str, list[str]] = {
+        ui.keywords_page.pack(fill=X, anchor="n", pady=(8, 0))
+        ui.keywords_profiles_edit: dict[str, list[str]] = {
             nome: list(termos)
             for nome, termos in keyword_profiles(self.settings).items()
         }
@@ -11477,16 +11390,16 @@ try {
             return keywords_profile_var.get().strip()
 
         def current_items() -> list[str]:
-            return keywords_profiles_edit.get(current_profile_name(), [])
+            return ui.keywords_profiles_edit.get(current_profile_name(), [])
 
         def set_current_items(termos: list[str]) -> None:
             nome = current_profile_name()
             if nome:
-                keywords_profiles_edit[nome] = termos
+                ui.keywords_profiles_edit[nome] = termos
 
         def keywords_hint() -> str:
             """Resumo HONESTO do que cada modelo vai receber (sem truncar calado)."""
-            if not keywords_profiles_edit:
+            if not ui.keywords_profiles_edit:
                 return (
                     "Nenhum perfil criado. Clique em \"+ Perfil\" para nomear e "
                     "cadastrar termos — sem perfil ativo os modelos transcrevem sem viés."
@@ -11516,10 +11429,10 @@ try {
 
         # Botões dos perfis ACIMA do seletor (o usuário pediu nesta ordem:
         # primeiro as ações, depois o seletor de qual perfil está em edição).
-        keywords_profiles_bar = ttk.Frame(keywords_page, style="Settings.Inner.TFrame")
+        keywords_profiles_bar = ttk.Frame(ui.keywords_page, style="Settings.Inner.TFrame")
         keywords_profiles_bar.pack(fill=X, pady=(0, 8))
 
-        keywords_profile_row = ttk.Frame(keywords_page, style="Settings.Inner.TFrame")
+        keywords_profile_row = ttk.Frame(ui.keywords_page, style="Settings.Inner.TFrame")
         keywords_profile_row.pack(fill=X, pady=(0, 8))
         ttk.Label(keywords_profile_row, text="Perfil:", style="Settings.TLabel").pack(side=LEFT)
         keywords_profile_combo = ttk.Combobox(
@@ -11534,13 +11447,13 @@ try {
         self._make_help_marker(keywords_profile_row, "Keywords", self._keywords_help_text).pack(
             side=LEFT, padx=(10, 0))
 
-        keywords_entry_row = ttk.Frame(keywords_page, style="Settings.Inner.TFrame")
+        keywords_entry_row = ttk.Frame(ui.keywords_page, style="Settings.Inner.TFrame")
         keywords_entry_row.pack(fill=X, pady=(0, 10))
         keyword_entry_var = StringVar(master=self.root)
         keyword_entry = ttk.Entry(keywords_entry_row, textvariable=keyword_entry_var, width=40)
         keyword_entry.pack(side=LEFT)
 
-        keywords_table_frame = ttk.Frame(keywords_page, style="Settings.Inner.TFrame")
+        keywords_table_frame = ttk.Frame(ui.keywords_page, style="Settings.Inner.TFrame")
         keywords_table_frame.pack(fill=X, anchor="w")
         keywords_tree = ttk.Treeview(
             keywords_table_frame,
@@ -11564,7 +11477,7 @@ try {
         keywords_scroll.pack(side=LEFT, fill=Y)
 
         def refresh_profile_combo(selecionar: str | None = None):
-            nomes = list(keywords_profiles_edit)
+            nomes = list(ui.keywords_profiles_edit)
             if keywords_profile_combo is not None:
                 keywords_profile_combo.configure(values=nomes)
             alvo = selecionar if selecionar is not None else current_profile_name()
@@ -11577,18 +11490,18 @@ try {
             base = DEFAULT_KEYWORD_PROFILE_NAME
             nome = base
             numero = 1
-            while nome in keywords_profiles_edit:
+            while nome in ui.keywords_profiles_edit:
                 numero += 1
                 nome = f"Lista {numero}"
             return nome
 
         def abrir_dialogo_nome(titulo: str, inicial: str, rotulo_ok: str, ao_confirmar):
             """Diálogo simples de nome (usado no '+ Perfil' e no Renomear)."""
-            janela = Toplevel(win)
+            janela = Toplevel(ui.win)
             janela.title(titulo)
             janela.configure(background="#f4f7f6")
             janela.resizable(False, False)
-            janela.transient(win)
+            janela.transient(ui.win)
             quadro = ttk.Frame(janela, padding=12)
             quadro.pack(fill=BOTH, expand=True)
             entrada = ttk.Entry(quadro, width=34)
@@ -11624,21 +11537,21 @@ try {
 
         def new_profile():
             """+ Perfil: cria um perfil com o nome escolhido pelo usuário."""
-            if len(keywords_profiles_edit) >= MAX_KEYWORD_PROFILES:
+            if len(ui.keywords_profiles_edit) >= MAX_KEYWORD_PROFILES:
                 messagebox.showinfo(
                     "Keywords",
                     f"O máximo é {MAX_KEYWORD_PROFILES} perfis.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
 
             def criar(novo: str) -> bool:
-                if novo in keywords_profiles_edit:
+                if novo in ui.keywords_profiles_edit:
                     messagebox.showinfo(
-                        "Keywords", f'Já existe o perfil "{novo}".', parent=win
+                        "Keywords", f'Já existe o perfil "{novo}".', parent=ui.win
                     )
                     return False
-                keywords_profiles_edit[novo] = []
+                ui.keywords_profiles_edit[novo] = []
                 refresh_profile_combo(selecionar=novo)
                 keyword_entry.focus_set()
                 return True
@@ -11648,23 +11561,23 @@ try {
         def rename_profile():
             nome = current_profile_name()
             if not nome:
-                messagebox.showinfo("Keywords", "Crie ou selecione um perfil primeiro.", parent=win)
+                messagebox.showinfo("Keywords", "Crie ou selecione um perfil primeiro.", parent=ui.win)
                 return
 
             def renomear(novo: str) -> bool:
-                if novo != nome and novo in keywords_profiles_edit:
+                if novo != nome and novo in ui.keywords_profiles_edit:
                     messagebox.showinfo(
-                        "Keywords", f'Já existe o perfil "{novo}".', parent=win
+                        "Keywords", f'Já existe o perfil "{novo}".', parent=ui.win
                     )
                     return False
                 if novo == nome:
                     return True
-                termos = keywords_profiles_edit.pop(nome)
+                termos = ui.keywords_profiles_edit.pop(nome)
                 # Preserva a ordem da lista renomeada.
                 reordenado = {novo: termos}
-                reordenado.update(keywords_profiles_edit)
-                keywords_profiles_edit.clear()
-                keywords_profiles_edit.update(reordenado)
+                reordenado.update(ui.keywords_profiles_edit)
+                ui.keywords_profiles_edit.clear()
+                ui.keywords_profiles_edit.update(reordenado)
                 if str(self.settings.get("stt_keyword_profile") or "").strip() == nome:
                     self.settings["stt_keyword_profile"] = novo
                 refresh_profile_combo(selecionar=novo)
@@ -11675,15 +11588,15 @@ try {
         def delete_profile():
             nome = current_profile_name()
             if not nome:
-                messagebox.showinfo("Keywords", "Crie ou selecione um perfil primeiro.", parent=win)
+                messagebox.showinfo("Keywords", "Crie ou selecione um perfil primeiro.", parent=ui.win)
                 return
             if not messagebox.askyesno(
                 "Excluir perfil",
-                f'Excluir o perfil "{nome}" com {len(keywords_profiles_edit.get(nome, []))} termo(s)?',
-                parent=win,
+                f'Excluir o perfil "{nome}" com {len(ui.keywords_profiles_edit.get(nome, []))} termo(s)?',
+                parent=ui.win,
             ):
                 return
-            keywords_profiles_edit.pop(nome, None)
+            ui.keywords_profiles_edit.pop(nome, None)
             if str(self.settings.get("stt_keyword_profile") or "").strip() == nome:
                 self.settings["stt_keyword_profile"] = ""     # era o ativo: desliga
             refresh_profile_combo()
@@ -11719,12 +11632,12 @@ try {
                 messagebox.showinfo(
                     "Keywords",
                     "Crie um perfil primeiro (botão \"+ Perfil\").",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
             term = keyword_entry_var.get().strip()
             if not term:
-                messagebox.showinfo("Keywords", "Digite a palavra antes de adicionar.", parent=win)
+                messagebox.showinfo("Keywords", "Digite a palavra antes de adicionar.", parent=ui.win)
                 return
             if len(term) > MAX_STT_KEYWORD_LENGTH:
                 messagebox.showinfo(
@@ -11733,18 +11646,18 @@ try {
                     "Esse é o limite do WebSocket (ElevenLabs e Meta Muse Voice), que é "
                     "menor que o do REST — usar o menor garante que o termo funcione "
                     "também na Ocorrência.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
             termos = current_items()
             if any(existing.casefold() == term.casefold() for existing in termos):
-                messagebox.showinfo("Keywords", f'"{term}" já está nesta lista.', parent=win)
+                messagebox.showinfo("Keywords", f'"{term}" já está nesta lista.', parent=ui.win)
                 return
             if len(termos) >= MAX_STT_KEYWORDS:
                 messagebox.showinfo(
                     "Keywords",
                     f"A lista já tem o máximo de {MAX_STT_KEYWORDS} keywords.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
             set_current_items(termos + [term])
@@ -11758,7 +11671,7 @@ try {
                 messagebox.showinfo(
                     "Keywords",
                     "Selecione na tabela a keyword que deseja excluir.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
             index = int(str(selection[0])) - 1
@@ -11769,7 +11682,7 @@ try {
             if not messagebox.askyesno(
                 "Excluir keyword",
                 f'Excluir a keyword "{term}"?',
-                parent=win,
+                parent=ui.win,
             ):
                 return
             set_current_items([t for pos, t in enumerate(termos) if pos != index])
@@ -11785,7 +11698,7 @@ try {
         add_keyword_button.pack(side=LEFT, padx=(8, 0))
         keyword_entry.bind("<Return>", lambda _event: add_keyword())
 
-        keywords_actions = ttk.Frame(keywords_page, style="Settings.Inner.TFrame")
+        keywords_actions = ttk.Frame(ui.keywords_page, style="Settings.Inner.TFrame")
         keywords_actions.pack(fill=X, anchor="w", pady=(10, 0))
         ttk.Button(
             keywords_actions,
@@ -11805,7 +11718,7 @@ try {
             justify="left",
         ).pack(side=LEFT, padx=(12, 0))
         ttk.Label(
-            keywords_page,
+            ui.keywords_page,
             textvariable=keywords_hint_var,
             style="Muted.TLabel",
             wraplength=420,
@@ -11816,12 +11729,12 @@ try {
         # Dois seletores independentes: REST/offline (microfone branco e lote) e
         # Streaming/WebSocket (microfone vermelho e controles ao vivo).
         transcription_server_row = 0
-        ttk.Label(transcription_frame, text="REST / offline").grid(
+        ttk.Label(ui.transcription_frame, text="REST / offline").grid(
             row=transcription_server_row, column=0, sticky="w", pady=5, padx=(0, 12)
         )
         rest_transcription_combo = ttk.Combobox(
-            transcription_frame,
-            textvariable=transcription_server_var,
+            ui.transcription_frame,
+            textvariable=ui.transcription_server_var,
             state="readonly",
             width=44,
         )
@@ -11829,16 +11742,16 @@ try {
             row=transcription_server_row, column=1, sticky="ew", pady=5
         )
 
-        streaming_transcription_server_var = StringVar(master=self.root)
-        streaming_transcription_labels: dict[str, str] = {}
+        ui.streaming_transcription_server_var = StringVar(master=self.root)
+        ui.streaming_transcription_labels: dict[str, str] = {}
         refreshing_streaming_servers = False
         # REST e streaming: nome local configurado ausente do
         # catálogo (desinstalado) fica em branco no combo, mas SALVAR preserva
         # o nome — nunca cai no primeiro item (remoto) sem escolha do usuário.
-        rest_fallback = {
+        ui.rest_fallback = {
             "name": str(self.settings.get("transcription_server") or "").strip()
         }
-        streaming_fallback = {
+        ui.streaming_fallback = {
             "name": (
                 str(self.settings.get("transcription_streaming_server") or "").strip()
                 or str(self.settings.get("transcription_server") or "").strip()
@@ -11848,65 +11761,64 @@ try {
             return [
                 server
                 for server in servidores
-                if (server["name"] != GROK_API_NAME or plausible_xai_api_key(grok_api_key_var.get()))
+                if (server["name"] != GROK_API_NAME or plausible_xai_api_key(ui.grok_api_key_var.get()))
                 and (
                     server["name"] != DEEPGRAM_API_NAME
-                    or bool(deepgram_api_key_var.get().strip())
+                    or bool(ui.deepgram_api_key_var.get().strip())
                 )
                 and (
                     server["name"] != ASSEMBLYAI_API_NAME
-                    or plausible_assemblyai_api_key(assemblyai_api_key_var.get())
+                    or plausible_assemblyai_api_key(ui.assemblyai_api_key_var.get())
                 )
                 and (
                     server["name"] != ELEVENLABS_API_NAME
-                    or plausible_elevenlabs_api_key(elevenlabs_api_key_var.get())
+                    or plausible_elevenlabs_api_key(ui.elevenlabs_api_key_var.get())
                 )
                 and (
                     server["name"] != META_MUSE_API_NAME
-                    or bool(metamuse_api_key_var.get().strip())
+                    or bool(ui.metamuse_api_key_var.get().strip())
                 )
                 and (
                     server["name"] != ALIBABA_API_NAME
-                    or bool(alibaba_api_key_var.get().strip())
+                    or bool(ui.alibaba_api_key_var.get().strip())
                 )
                 and (
                     server["name"] != GEMINI_API_NAME
-                    or bool(g_ai_studio_api_key_var.get().strip())
+                    or bool(ui.g_ai_studio_api_key_var.get().strip())
                 )
             ]
 
         def refresh_transcription_servers(preferred_name: str | None = None):
-            nonlocal transcription_labels, refreshing_transcription_servers
-            if refreshing_transcription_servers:
+            if ui.refreshing_transcription_servers:
                 return
-            refreshing_transcription_servers = True
+            ui.refreshing_transcription_servers = True
             try:
                 servidores = filtrar_servidores_plausiveis(
                     read_rest_transcription_servers()
                 )
-                transcription_labels = {
+                ui.transcription_labels = {
                     transcription_server_label(server): server["name"]
                     for server in servidores
                 }
-                rest_transcription_combo.configure(values=list(transcription_labels))
+                rest_transcription_combo.configure(values=list(ui.transcription_labels))
                 previous_rest = (
-                    transcription_labels.get(transcription_server_var.get())
-                    or rest_fallback["name"]
+                    ui.transcription_labels.get(ui.transcription_server_var.get())
+                    or ui.rest_fallback["name"]
                 )
                 target_name = preferred_name or previous_rest or self.settings.get("transcription_server")
                 if target_name:
-                    rest_fallback["name"] = target_name
+                    ui.rest_fallback["name"] = target_name
                 selected_label = next(
-                    (label for label, name in transcription_labels.items()
+                    (label for label, name in ui.transcription_labels.items()
                      if name == target_name),
                     "",
                 )
-                transcription_server_var.set(selected_label)
+                ui.transcription_server_var.set(selected_label)
             finally:
-                refreshing_transcription_servers = False
+                ui.refreshing_transcription_servers = False
 
         def refresh_streaming_transcription_servers(preferred_name: str | None = None):
-            nonlocal streaming_transcription_labels, refreshing_streaming_servers
+            nonlocal refreshing_streaming_servers
             if refreshing_streaming_servers:
                 return
             refreshing_streaming_servers = True
@@ -11914,17 +11826,17 @@ try {
                 servidores = filtrar_servidores_plausiveis(
                     read_streaming_transcription_servers()
                 )
-                streaming_transcription_labels = {
+                ui.streaming_transcription_labels = {
                     transcription_server_label(server): server["name"]
                     for server in servidores
                 }
                 streaming_transcription_combo.configure(
-                    values=list(streaming_transcription_labels)
+                    values=list(ui.streaming_transcription_labels)
                 )
                 previous_streaming = (
-                    streaming_transcription_labels.get(
-                        streaming_transcription_server_var.get())
-                    or streaming_fallback["name"]
+                    ui.streaming_transcription_labels.get(
+                        ui.streaming_transcription_server_var.get())
+                    or ui.streaming_fallback["name"]
                 )
                 target_name = (
                     preferred_name
@@ -11933,13 +11845,13 @@ try {
                     or self.settings.get("transcription_server")
                 )
                 if target_name:
-                    streaming_fallback["name"] = target_name
+                    ui.streaming_fallback["name"] = target_name
                 selected_label = next(
-                    (label for label, name in streaming_transcription_labels.items()
+                    (label for label, name in ui.streaming_transcription_labels.items()
                      if name == target_name),
                     "",
                 )
-                streaming_transcription_server_var.set(selected_label)
+                ui.streaming_transcription_server_var.set(selected_label)
             finally:
                 refreshing_streaming_servers = False
 
@@ -11949,11 +11861,11 @@ try {
                 # preservado (normalize) e a operação bloqueia sem rede na UI.
                 self._refresh_files_grok_limit_warning()
                 refresh_transcription_servers(
-                    transcription_labels.get(transcription_server_var.get())
+                    ui.transcription_labels.get(ui.transcription_server_var.get())
                 )
                 refresh_streaming_transcription_servers(
-                    streaming_transcription_labels.get(
-                        streaming_transcription_server_var.get()
+                    ui.streaming_transcription_labels.get(
+                        ui.streaming_transcription_server_var.get()
                     )
                 )
 
@@ -11986,7 +11898,7 @@ try {
                     })
 
             dialogo_modelos = open_local_asr_dialog(
-                win,
+                ui.win,
                 category=category,
                 on_models_changed=models_changed,
                 on_apply_recommendation=apply_recommendation,
@@ -12010,31 +11922,31 @@ try {
                 pass
 
         ttk.Button(
-            transcription_frame,
+            ui.transcription_frame,
             text="Adicionar / gerenciar modelo local...",
             command=lambda: abrir_modelos_locais("offline"),
         ).grid(row=1, column=1, sticky="w", pady=(0, 4))
 
-        ttk.Label(transcription_frame, text="Streaming / WebSocket").grid(
+        ttk.Label(ui.transcription_frame, text="Streaming / WebSocket").grid(
             row=3, column=0, sticky="w", pady=5, padx=(0, 12)
         )
         streaming_transcription_combo = ttk.Combobox(
-            transcription_frame,
-            textvariable=streaming_transcription_server_var,
+            ui.transcription_frame,
+            textvariable=ui.streaming_transcription_server_var,
             state="readonly",
             width=44,
             height=16,
         )
         streaming_transcription_combo.grid(row=3, column=1, sticky="ew", pady=5)
         ttk.Button(
-            transcription_frame,
+            ui.transcription_frame,
             text="Adicionar / gerenciar modelo local...",
             command=lambda: abrir_modelos_locais("streaming"),
         ).grid(row=4, column=1, sticky="w", pady=(0, 4))
 
         def primary_server_changed(*_args):
             refresh_transcription_servers(
-                transcription_labels.get(transcription_server_var.get())
+                ui.transcription_labels.get(ui.transcription_server_var.get())
             )
             refresh_chunk_visibility()
 
@@ -12042,7 +11954,7 @@ try {
             refresh_chunk_visibility()
 
         chunk_size_row = 6
-        chunk_controls = ttk.Frame(transcription_frame, style="Settings.Inner.TFrame")
+        chunk_controls = ttk.Frame(ui.transcription_frame, style="Settings.Inner.TFrame")
         chunk_label = ttk.Label(
             chunk_controls,
             text="Chunk size:",
@@ -12053,7 +11965,7 @@ try {
         chunk_label.pack(side=tk.LEFT, padx=(0, 10))
         grok_chunk_entry = ttk.Combobox(
             chunk_controls,
-            textvariable=grok_chunk_ms_var,
+            textvariable=ui.grok_chunk_ms_var,
             values=("50", "100", "200", "500", "1000"),
             state="readonly",
             width=8,
@@ -12069,10 +11981,10 @@ try {
         chunk_help.pack(side=tk.LEFT, padx=(5, 0))
         chunk_controls.grid(row=chunk_size_row, column=1, columnspan=3, sticky="w", pady=5)
 
-        rest_controls = ttk.Frame(transcription_frame, style="Settings.Inner.TFrame")
+        rest_controls = ttk.Frame(ui.transcription_frame, style="Settings.Inner.TFrame")
 
         def confirm_grok_rest():
-            if not grok_rest_var.get():
+            if not ui.grok_rest_var.get():
                 return
             confirmed = messagebox.askyesno(
                 "Requisições REST do Grok",
@@ -12081,23 +11993,23 @@ try {
                 "Os rascunhos seguirão o intervalo t= selecionado, mas a atualização poderá ter mais atraso "
                 "e o consumo de requisições será maior.\n\n"
                 "Tem certeza que deseja usar Requisições REST?",
-                parent=win,
+                parent=ui.win,
             )
             if not confirmed:
-                grok_rest_var.set(False)
+                ui.grok_rest_var.set(False)
 
         rest_check = ttk.Checkbutton(
             rest_controls,
             text="Requisições REST",
-            variable=grok_rest_var,
+            variable=ui.grok_rest_var,
             command=confirm_grok_rest,
             style="Settings.TCheckbutton",
         )
         rest_check.pack(side=tk.LEFT)
 
         def refresh_chunk_visibility(*_args):
-            selected_name = streaming_transcription_labels.get(
-                streaming_transcription_server_var.get(), ""
+            selected_name = ui.streaming_transcription_labels.get(
+                ui.streaming_transcription_server_var.get(), ""
             )
             if selected_name == GROK_API_NAME:
                 chunk_controls.grid_configure(row=chunk_size_row, column=1)
@@ -12107,21 +12019,21 @@ try {
             else:
                 chunk_controls.grid_remove()
                 rest_controls.grid_remove()
-            if janela_montada["pronta"]:
-                ajustar_janela_ao_conteudo()
+            if ui.janela_montada["pronta"]:
+                ui.resize()
 
         def _postcommand_rest():
             # Ao abrir a lista, relê os instalados (N560 recém-instalado
             # aparece mesmo sem callback) preservando a seleção atual.
             refresh_transcription_servers(
-                transcription_labels.get(transcription_server_var.get())
+                ui.transcription_labels.get(ui.transcription_server_var.get())
             )
             refresh_chunk_visibility()
 
         def _postcommand_streaming():
             refresh_streaming_transcription_servers(
-                streaming_transcription_labels.get(
-                    streaming_transcription_server_var.get()
+                ui.streaming_transcription_labels.get(
+                    ui.streaming_transcription_server_var.get()
                 )
             )
             refresh_chunk_visibility()
@@ -12131,8 +12043,8 @@ try {
 
         refresh_transcription_servers()
         refresh_streaming_transcription_servers()
-        transcription_server_var.trace_add("write", primary_server_changed)
-        streaming_transcription_server_var.trace_add(
+        ui.transcription_server_var.trace_add("write", primary_server_changed)
+        ui.streaming_transcription_server_var.trace_add(
             "write", streaming_server_changed
         )
         refresh_chunk_visibility()
@@ -12256,10 +12168,10 @@ try {
                     model for model in read_text_models()
                     if (
                         model["name"] not in GROK_TEXT_API_NAMES
-                        or plausible_xai_api_key(grok_api_key_var.get())
+                        or plausible_xai_api_key(ui.grok_api_key_var.get())
                     ) and (
                         model["name"] not in DEEPSEEK_API_NAMES
-                        or plausible_deepseek_api_key(deepseek_api_key_var.get())
+                        or plausible_deepseek_api_key(ui.deepseek_api_key_var.get())
                     )
                 ]
                 model_labels_holder.clear()
@@ -12276,8 +12188,8 @@ try {
                 )
                 target = fallback_text_model_for_missing_api_key(
                     target,
-                    grok_api_key_var.get(),
-                    deepseek_api_key_var.get(),
+                    ui.grok_api_key_var.get(),
+                    ui.deepseek_api_key_var.get(),
                 )
                 if target not in model_labels_holder.values():
                     target = (
@@ -12319,26 +12231,26 @@ try {
                 "hideable": [model_label, model_combo, proxy_model_frame, reasoning_frame],
             }
 
-        history_ui = make_single_text_section(
-            history_frame,
-            model_var=history_model_var,
-            reasoning_var=history_reasoning_var,
-            proxy_var=history_proxy_model_var,
+        ui.history_ui = make_single_text_section(
+            ui.history_frame,
+            model_var=ui.history_model_var,
+            reasoning_var=ui.history_reasoning_var,
+            proxy_var=ui.history_proxy_model_var,
             settings_model_key="history_model",
             settings_reasoning_key="history_reasoning",
             settings_proxy_key="history_proxy_model",
-            model_labels_holder=history_model_labels,
+            model_labels_holder=ui.history_model_labels,
             label_text="Modelo de histórico",
         )
-        statement_ui = make_single_text_section(
-            statement_frame,
-            model_var=statement_model_var,
-            reasoning_var=statement_reasoning_var,
-            proxy_var=statement_proxy_model_var,
+        ui.statement_ui = make_single_text_section(
+            ui.statement_frame,
+            model_var=ui.statement_model_var,
+            reasoning_var=ui.statement_reasoning_var,
+            proxy_var=ui.statement_proxy_model_var,
             settings_model_key="statement_model",
             settings_reasoning_key="statement_reasoning",
             settings_proxy_key="statement_proxy_model",
-            model_labels_holder=statement_model_labels,
+            model_labels_holder=ui.statement_model_labels,
             label_text="Modelo de oitiva",
         )
 
@@ -12404,7 +12316,7 @@ try {
             def refresh():
                 current_name = model_labels_holder.get(model_var.get(), "")
                 model_labels_holder.clear()
-                model_labels_holder.update(history_ui["labels"])
+                model_labels_holder.update(ui.history_ui["labels"])
                 model_combo.configure(values=list(model_labels_holder))
                 current = (
                     current_name
@@ -12412,8 +12324,8 @@ try {
                 )
                 target = fallback_text_model_for_missing_api_key(
                     current,
-                    grok_api_key_var.get(),
-                    deepseek_api_key_var.get(),
+                    ui.grok_api_key_var.get(),
+                    ui.deepseek_api_key_var.get(),
                 )
                 if target not in model_labels_holder.values():
                     target = (
@@ -12463,7 +12375,7 @@ try {
             }
 
         extraction_row = 0
-        ttk.Label(extraction_frame, text="Método").grid(
+        ttk.Label(ui.extraction_frame, text="Método").grid(
             row=extraction_row,
             column=0,
             sticky="w",
@@ -12471,8 +12383,8 @@ try {
             padx=(0, 12),
         )
         extraction_combo = ttk.Combobox(
-            extraction_frame,
-            textvariable=extraction_var,
+            ui.extraction_frame,
+            textvariable=ui.extraction_var,
             values=list(PARTS_EXTRACTION_LABELS.values()),
             state="readonly",
             width=25,
@@ -12480,14 +12392,14 @@ try {
         extraction_combo.grid(row=extraction_row, column=1, sticky="ew", pady=5)
 
         extraction_ui = make_single_model_section(
-            extraction_frame,
-            model_var=parts_model_var,
-            reasoning_var=parts_reasoning_var,
-            proxy_var=parts_proxy_model_var,
+            ui.extraction_frame,
+            model_var=ui.parts_model_var,
+            reasoning_var=ui.parts_reasoning_var,
+            proxy_var=ui.parts_proxy_model_var,
             settings_model_key="parts_model",
             settings_reasoning_key="parts_reasoning",
             settings_proxy_key="parts_proxy_model",
-            model_labels_holder=parts_model_labels,
+            model_labels_holder=ui.parts_model_labels,
             start_row=1,
         )
 
@@ -12496,7 +12408,7 @@ try {
                 (
                     key
                     for key, label in PARTS_EXTRACTION_LABELS.items()
-                    if label == extraction_var.get()
+                    if label == ui.extraction_var.get()
                 ),
                 DEFAULT_SETTINGS["parts_extraction"],
             )
@@ -12511,49 +12423,49 @@ try {
                 for widget in extraction_ui["hideable"]:
                     widget.grid_remove()
 
-        extraction_var.trace_add("write", refresh_extraction_visibility)
-        parts_model_var.trace_add("write", refresh_extraction_visibility)
+        ui.extraction_var.trace_add("write", refresh_extraction_visibility)
+        ui.parts_model_var.trace_add("write", refresh_extraction_visibility)
         refresh_extraction_visibility()
 
         qualification_ui = make_single_model_section(
-            qualification_frame,
-            model_var=qualification_model_var,
-            reasoning_var=qualification_reasoning_var,
-            proxy_var=qualification_proxy_model_var,
+            ui.qualification_frame,
+            model_var=ui.qualification_model_var,
+            reasoning_var=ui.qualification_reasoning_var,
+            proxy_var=ui.qualification_proxy_model_var,
             settings_model_key="qualification_model",
             settings_reasoning_key="qualification_reasoning",
             settings_proxy_key="qualification_proxy_model",
-            model_labels_holder=qualification_model_labels,
+            model_labels_holder=ui.qualification_model_labels,
         )
 
         def refresh_api_key_dependent_selectors(*_args):
             refresh_transcription_servers(
-                transcription_labels.get(transcription_server_var.get())
+                ui.transcription_labels.get(ui.transcription_server_var.get())
             )
             refresh_streaming_transcription_servers(
-                streaming_transcription_labels.get(
-                    streaming_transcription_server_var.get()
+                ui.streaming_transcription_labels.get(
+                    ui.streaming_transcription_server_var.get()
                 )
             )
             refresh_chunk_visibility()
-            history_ui["refresh"]()
-            statement_ui["refresh"]()
+            ui.history_ui["refresh"]()
+            ui.statement_ui["refresh"]()
             refresh_extraction_visibility()
             qualification_ui["refresh"]()
 
         def refresh_discovered_model_labels():
-            if win.winfo_exists():
+            if ui.win.winfo_exists():
                 refresh_transcription_servers(
-                    transcription_labels.get(transcription_server_var.get())
+                    ui.transcription_labels.get(ui.transcription_server_var.get())
                 )
                 refresh_streaming_transcription_servers(
-                    streaming_transcription_labels.get(
-                        streaming_transcription_server_var.get()
+                    ui.streaming_transcription_labels.get(
+                        ui.streaming_transcription_server_var.get()
                     )
                 )
                 refresh_chunk_visibility()
-                history_ui["refresh"]()
-                statement_ui["refresh"]()
+                ui.history_ui["refresh"]()
+                ui.statement_ui["refresh"]()
                 extraction_ui["refresh"]()
                 qualification_ui["refresh"]()
 
@@ -12561,96 +12473,96 @@ try {
         self._refresh_local_granite_model_labels = refresh_discovered_model_labels
 
         for api_key_variable in (
-            grok_api_key_var,
-            deepseek_api_key_var,
-            deepgram_api_key_var,
-            assemblyai_api_key_var,
-            elevenlabs_api_key_var,
-            metamuse_api_key_var,
-            alibaba_api_key_var,
-            g_ai_studio_api_key_var,
+            ui.grok_api_key_var,
+            ui.deepseek_api_key_var,
+            ui.deepgram_api_key_var,
+            ui.assemblyai_api_key_var,
+            ui.elevenlabs_api_key_var,
+            ui.metamuse_api_key_var,
+            ui.alibaba_api_key_var,
+            ui.g_ai_studio_api_key_var,
         ):
             api_key_variable.trace_add("write", refresh_api_key_dependent_selectors)
 
-        ttk.Label(police_frame, text="Nome").grid(
+        ttk.Label(ui.police_frame, text="Nome").grid(
             row=0, column=0, sticky="w", pady=5, padx=(0, 12)
         )
-        ttk.Entry(police_frame, textvariable=police_name_var, width=44).grid(
+        ttk.Entry(ui.police_frame, textvariable=ui.police_name_var, width=44).grid(
             row=0, column=1, sticky="ew", pady=5
         )
-        ttk.Label(police_frame, text="Cargo").grid(
+        ttk.Label(ui.police_frame, text="Cargo").grid(
             row=1, column=0, sticky="w", pady=5, padx=(0, 12)
         )
-        ttk.Entry(police_frame, textvariable=police_role_var, width=44).grid(
+        ttk.Entry(ui.police_frame, textvariable=ui.police_role_var, width=44).grid(
             row=1, column=1, sticky="ew", pady=5
         )
-        ttk.Label(police_frame, text="Delegacia").grid(
+        ttk.Label(ui.police_frame, text="Delegacia").grid(
             row=2, column=0, sticky="w", pady=5, padx=(0, 12)
         )
-        police_station_entry = ttk.Entry(
-            police_frame,
-            textvariable=police_station_var,
+        ui.police_station_entry = ttk.Entry(
+            ui.police_frame,
+            textvariable=ui.police_station_var,
             width=44,
         )
-        police_station_entry.grid(row=2, column=1, sticky="ew", pady=5)
+        ui.police_station_entry.grid(row=2, column=1, sticky="ew", pady=5)
 
         def restore_station_placeholder(_event=None):
-            if police_station_entry.get().strip():
+            if ui.police_station_entry.get().strip():
                 return
-            police_station_entry.insert(0, "Ex: DEL.POL.TAGUAI")
-            police_station_entry.configure(foreground="#879491")
-            police_station_entry._placeholder_active = True
+            ui.police_station_entry.insert(0, "Ex: DEL.POL.TAGUAI")
+            ui.police_station_entry.configure(foreground="#879491")
+            ui.police_station_entry._placeholder_active = True
 
         def clear_station_placeholder(_event=None):
-            if getattr(police_station_entry, "_placeholder_active", False):
-                police_station_entry.delete(0, END)
-                police_station_entry.configure(foreground="#1d2b2a")
-                police_station_entry._placeholder_active = False
+            if getattr(ui.police_station_entry, "_placeholder_active", False):
+                ui.police_station_entry.delete(0, END)
+                ui.police_station_entry.configure(foreground="#1d2b2a")
+                ui.police_station_entry._placeholder_active = False
 
-        police_station_entry._placeholder_active = False
-        police_station_entry.bind("<FocusIn>", clear_station_placeholder, add="+")
-        police_station_entry.bind("<FocusOut>", restore_station_placeholder, add="+")
+        ui.police_station_entry._placeholder_active = False
+        ui.police_station_entry.bind("<FocusIn>", clear_station_placeholder, add="+")
+        ui.police_station_entry.bind("<FocusOut>", restore_station_placeholder, add="+")
         restore_station_placeholder()
 
-        ttk.Label(police_frame, text="Delegado").grid(
+        ttk.Label(ui.police_frame, text="Delegado").grid(
             row=3, column=0, sticky="w", pady=5, padx=(0, 12)
         )
-        ttk.Entry(police_frame, textvariable=police_delegate_var, width=44).grid(
+        ttk.Entry(ui.police_frame, textvariable=ui.police_delegate_var, width=44).grid(
             row=3, column=1, sticky="ew", pady=5
         )
-        ttk.Label(police_frame, text="Cidade").grid(
+        ttk.Label(ui.police_frame, text="Cidade").grid(
             row=4, column=0, sticky="w", pady=5, padx=(0, 12)
         )
-        police_city_entry = ttk.Entry(
-            police_frame,
-            textvariable=police_city_var,
+        ui.police_city_entry = ttk.Entry(
+            ui.police_frame,
+            textvariable=ui.police_city_var,
             width=44,
         )
-        police_city_entry.grid(row=4, column=1, sticky="ew", pady=5)
+        ui.police_city_entry.grid(row=4, column=1, sticky="ew", pady=5)
 
         def restore_city_placeholder(_event=None):
-            if police_city_entry.get().strip():
+            if ui.police_city_entry.get().strip():
                 return
-            police_city_entry.insert(0, "Ex: TAGUAI")
-            police_city_entry.configure(foreground="#879491")
-            police_city_entry._placeholder_active = True
+            ui.police_city_entry.insert(0, "Ex: TAGUAI")
+            ui.police_city_entry.configure(foreground="#879491")
+            ui.police_city_entry._placeholder_active = True
 
         def clear_city_placeholder(_event=None):
-            if getattr(police_city_entry, "_placeholder_active", False):
-                police_city_entry.delete(0, END)
-                police_city_entry.configure(foreground="#1d2b2a")
-                police_city_entry._placeholder_active = False
+            if getattr(ui.police_city_entry, "_placeholder_active", False):
+                ui.police_city_entry.delete(0, END)
+                ui.police_city_entry.configure(foreground="#1d2b2a")
+                ui.police_city_entry._placeholder_active = False
 
-        police_city_entry._placeholder_active = False
-        police_city_entry.bind("<FocusIn>", clear_city_placeholder, add="+")
-        police_city_entry.bind("<FocusOut>", restore_city_placeholder, add="+")
+        ui.police_city_entry._placeholder_active = False
+        ui.police_city_entry.bind("<FocusIn>", clear_city_placeholder, add="+")
+        ui.police_city_entry.bind("<FocusOut>", restore_city_placeholder, add="+")
         restore_city_placeholder()
 
         def edit_part_name(add: bool):
-            dialog = Toplevel(win)
+            dialog = Toplevel(ui.win)
             dialog.title("Adicionar nome à base" if add else "Remover nome da base")
             dialog.resizable(False, False)
-            dialog.transient(win)
+            dialog.transient(ui.win)
             dialog.grab_set()
             dialog_frame = ttk.Frame(dialog, padding=16)
             dialog_frame.pack(fill=BOTH, expand=True)
@@ -12682,37 +12594,37 @@ try {
             dialog.bind("<Return>", lambda _event: confirm_edit())
             dialog.bind("<Escape>", lambda _event: dialog.destroy())
 
-        buttons = ttk.Frame(frame)
+        buttons = ttk.Frame(ui.frame)
         buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(6, 0))
 
         def save_and_close():
             painel = self.diarias_profiles_panel
             if painel is not None and painel.editing:
-                select_settings_tab("Policial")
-                select_police_subtab("Diárias")
+                ui.select_tab("Policial")
+                ui.select_police("Diárias")
                 painel.save_profile()
                 return
             # Sem poda de local ausente: nome preservado (normalize) e bloqueio
             # sem rede na operação; combo em branco salva pelo holder.
             self._refresh_files_grok_limit_warning()
             selected_transcription = (
-                transcription_labels.get(transcription_server_var.get(), "")
-                or rest_fallback["name"]
+                ui.transcription_labels.get(ui.transcription_server_var.get(), "")
+                or ui.rest_fallback["name"]
             )
             selected_streaming = (
-                streaming_transcription_labels.get(
-                    streaming_transcription_server_var.get(), "")
-                or streaming_fallback["name"]
+                ui.streaming_transcription_labels.get(
+                    ui.streaming_transcription_server_var.get(), "")
+                or ui.streaming_fallback["name"]
             )
-            selected_history = history_ui["labels"].get(history_model_var.get(), "")
-            selected_statement = statement_ui["labels"].get(statement_model_var.get(), "")
-            api_key = grok_api_key_var.get().strip()
-            deepseek_api_key = deepseek_api_key_var.get().strip()
-            deepgram_api_key = deepgram_api_key_var.get().strip()
-            assemblyai_api_key = assemblyai_api_key_var.get().strip()
-            elevenlabs_api_key = elevenlabs_api_key_var.get().strip()
-            metamuse_api_key = metamuse_api_key_var.get().strip()
-            alibaba_api_key = alibaba_api_key_var.get().strip()
+            selected_history = ui.history_ui["labels"].get(ui.history_model_var.get(), "")
+            selected_statement = ui.statement_ui["labels"].get(ui.statement_model_var.get(), "")
+            api_key = ui.grok_api_key_var.get().strip()
+            deepseek_api_key = ui.deepseek_api_key_var.get().strip()
+            deepgram_api_key = ui.deepgram_api_key_var.get().strip()
+            assemblyai_api_key = ui.assemblyai_api_key_var.get().strip()
+            elevenlabs_api_key = ui.elevenlabs_api_key_var.get().strip()
+            metamuse_api_key = ui.metamuse_api_key_var.get().strip()
+            alibaba_api_key = ui.alibaba_api_key_var.get().strip()
             selected_transcription = fallback_transcription_server_for_missing_api_key(
                 selected_transcription,
                 api_key,
@@ -12721,7 +12633,7 @@ try {
                 elevenlabs_api_key,
                 metamuse_api_key,
                 alibaba_api_key,
-                g_ai_studio_api_key_var.get().strip(),
+                ui.g_ai_studio_api_key_var.get().strip(),
             )
             selected_streaming = fallback_transcription_server_for_missing_api_key(
                 selected_streaming,
@@ -12731,7 +12643,7 @@ try {
                 elevenlabs_api_key,
                 metamuse_api_key,
                 alibaba_api_key,
-                g_ai_studio_api_key_var.get().strip(),
+                ui.g_ai_studio_api_key_var.get().strip(),
             )
             if selected_streaming in LOCAL_ASR_OFFLINE_NAMES:
                 selected_streaming = DEFAULT_SETTINGS["transcription_streaming_server"]
@@ -12745,32 +12657,32 @@ try {
                 api_key,
                 deepseek_api_key,
             )
-            imei_api_key = imei_api_key_var.get().strip()
-            police_name = police_name_var.get().strip()
-            police_role = police_role_var.get().strip()
+            imei_api_key = ui.imei_api_key_var.get().strip()
+            police_name = ui.police_name_var.get().strip()
+            police_role = ui.police_role_var.get().strip()
             police_station = (
                 ""
-                if getattr(police_station_entry, "_placeholder_active", False)
-                else police_station_var.get().strip()
+                if getattr(ui.police_station_entry, "_placeholder_active", False)
+                else ui.police_station_var.get().strip()
             )
-            police_delegate = police_delegate_var.get().strip()
+            police_delegate = ui.police_delegate_var.get().strip()
             police_city = (
                 ""
-                if getattr(police_city_entry, "_placeholder_active", False)
-                else police_city_var.get().strip()
+                if getattr(ui.police_city_entry, "_placeholder_active", False)
+                else ui.police_city_var.get().strip()
             )
             if api_key and not plausible_xai_api_key(api_key):
                 messagebox.showerror(
                     "sig",
                     "A chave API da xAI deve começar com xai- e possuir exatamente 84 caracteres.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
             if deepseek_api_key and not plausible_deepseek_api_key(deepseek_api_key):
                 messagebox.showerror(
                     "sig",
                     "A chave API do Deepseek deve começar com sk- e possuir exatamente 35 caracteres.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
             selected_models = (
@@ -12779,47 +12691,47 @@ try {
                 selected_statement,
             )
             if any(model in GROK_TEXT_API_NAMES for model in selected_models) and not api_key:
-                messagebox.showerror("sig", "Insira uma chave API válida da xAI para selecionar este modelo.", parent=win)
+                messagebox.showerror("sig", "Insira uma chave API válida da xAI para selecionar este modelo.", parent=ui.win)
                 return
             if any(model in DEEPSEEK_API_NAMES for model in selected_models) and not deepseek_api_key:
                 messagebox.showerror(
                     "sig",
                     "Insira uma chave API válida do Deepseek para selecionar este modelo.",
-                    parent=win,
+                    parent=ui.win,
                 )
                 return
             try:
-                grok_chunk_ms = int(grok_chunk_ms_var.get().strip())
+                grok_chunk_ms = int(ui.grok_chunk_ms_var.get().strip())
             except ValueError:
-                messagebox.showerror("sig", "Chunk size deve ser um número inteiro em milissegundos.", parent=win)
+                messagebox.showerror("sig", "Chunk size deve ser um número inteiro em milissegundos.", parent=ui.win)
                 return
             if not 20 <= grok_chunk_ms <= 2000:
-                messagebox.showerror("sig", "Chunk size deve ficar entre 20 e 2000 ms.", parent=win)
+                messagebox.showerror("sig", "Chunk size deve ficar entre 20 e 2000 ms.", parent=ui.win)
                 return
             extraction_key = next(
                 (
                     key
                     for key, label in PARTS_EXTRACTION_LABELS.items()
-                    if label == extraction_var.get()
+                    if label == ui.extraction_var.get()
                 ),
                 DEFAULT_SETTINGS["parts_extraction"],
             )
-            selected_parts_model_name = parts_model_labels.get(
-                parts_model_var.get(), IA_PROXY_NAME
+            selected_parts_model_name = ui.parts_model_labels.get(
+                ui.parts_model_var.get(), IA_PROXY_NAME
             )
             selected_parts_model_name = fallback_text_model_for_missing_api_key(
                 selected_parts_model_name,
                 api_key,
                 deepseek_api_key,
             )
-            selected_parts_proxy_model = parts_proxy_model_var.get()
+            selected_parts_proxy_model = ui.parts_proxy_model_var.get()
             if (
                 extraction_key == "ai"
                 and selected_parts_model_name in GROK_TEXT_API_NAMES
                 and not plausible_xai_api_key(api_key)
             ):
                 messagebox.showerror(
-                    "sig", "Insira uma chave API válida da xAI para usar Grok na extração de partes.", parent=win
+                    "sig", "Insira uma chave API válida da xAI para usar Grok na extração de partes.", parent=ui.win
                 )
                 return
             if (
@@ -12828,11 +12740,11 @@ try {
                 and not plausible_deepseek_api_key(deepseek_api_key)
             ):
                 messagebox.showerror(
-                    "sig", "Insira uma chave API válida do Deepseek para usar DeepSeek na extração de partes.", parent=win
+                    "sig", "Insira uma chave API válida do Deepseek para usar DeepSeek na extração de partes.", parent=ui.win
                 )
                 return
-            selected_qualification_model = qualification_model_labels.get(
-                qualification_model_var.get(), IA_PROXY_NAME
+            selected_qualification_model = ui.qualification_model_labels.get(
+                ui.qualification_model_var.get(), IA_PROXY_NAME
             )
             selected_qualification_model = fallback_text_model_for_missing_api_key(
                 selected_qualification_model,
@@ -12844,7 +12756,7 @@ try {
                 and not plausible_xai_api_key(api_key)
             ):
                 messagebox.showerror(
-                    "sig", "Insira uma chave API válida da xAI para usar Grok na qualificação.", parent=win
+                    "sig", "Insira uma chave API válida da xAI para usar Grok na qualificação.", parent=ui.win
                 )
                 return
             if (
@@ -12852,27 +12764,27 @@ try {
                 and not plausible_deepseek_api_key(deepseek_api_key)
             ):
                 messagebox.showerror(
-                    "sig", "Insira uma chave API válida do Deepseek para usar DeepSeek na qualificação.", parent=win
+                    "sig", "Insira uma chave API válida do Deepseek para usar DeepSeek na qualificação.", parent=ui.win
                 )
                 return
             self.settings = save_settings(
                 {
-                    "convert_parallel": conv_var.get(),
-                    "transcribe_parallel": req_var.get(),
-                    "vad_parallel": vad_var.get(),
+                    "convert_parallel": ui.conv_var.get(),
+                    "transcribe_parallel": ui.req_var.get(),
+                    "vad_parallel": ui.vad_var.get(),
                     "grok_chunk_ms": grok_chunk_ms,
-                    "grok_rest_requests": bool(grok_rest_var.get()),
+                    "grok_rest_requests": bool(ui.grok_rest_var.get()),
                     "transcription_server": selected_transcription,
                     "transcription_streaming_server": selected_streaming,
                     "local_asr_offline_threads": self.settings.get("local_asr_offline_threads"),
                     "local_asr_streaming_threads": self.settings.get("local_asr_streaming_threads"),
                     "local_asr_model_threads": self.settings.get("local_asr_model_threads", {}),
                     "history_model": selected_history,
-                    "history_reasoning": history_reasoning_var.get(),
-                    "history_proxy_model": history_proxy_model_var.get(),
+                    "history_reasoning": ui.history_reasoning_var.get(),
+                    "history_proxy_model": ui.history_proxy_model_var.get(),
                     "statement_model": selected_statement,
-                    "statement_reasoning": statement_reasoning_var.get(),
-                    "statement_proxy_model": statement_proxy_model_var.get(),
+                    "statement_reasoning": ui.statement_reasoning_var.get(),
+                    "statement_proxy_model": ui.statement_proxy_model_var.get(),
                     "parts_extraction": extraction_key,
                     "parts_model": selected_parts_model_name,
                     "parts_proxy_model": selected_parts_proxy_model,
@@ -12881,10 +12793,10 @@ try {
                         if selected_parts_proxy_model == DEEPSEEK_TEXT_NAME
                         else "grok"
                     ),
-                    "parts_reasoning": parts_reasoning_var.get(),
+                    "parts_reasoning": ui.parts_reasoning_var.get(),
                     "qualification_model": selected_qualification_model,
-                    "qualification_reasoning": qualification_reasoning_var.get(),
-                    "qualification_proxy_model": qualification_proxy_model_var.get(),
+                    "qualification_reasoning": ui.qualification_reasoning_var.get(),
+                    "qualification_proxy_model": ui.qualification_proxy_model_var.get(),
                     "grok_api_key": api_key,
                     "deepseek_api_key": deepseek_api_key,
                     "deepgram_api_key": deepgram_api_key,
@@ -12893,9 +12805,9 @@ try {
                     "metamuse_api_key": metamuse_api_key,
                     "alibaba_api_key": alibaba_api_key,
                     "gcloud_api_key": self.settings.get("gcloud_api_key", ""),
-                    "g_ai_studio_api_key": g_ai_studio_api_key_var.get().strip(),
+                    "g_ai_studio_api_key": ui.g_ai_studio_api_key_var.get().strip(),
                     "stt_keyword_profiles": {
-                        nome: list(termos) for nome, termos in keywords_profiles_edit.items()
+                        nome: list(termos) for nome, termos in ui.keywords_profiles_edit.items()
                     },
                     # Perfil ativo (escolhido no seletor das telas): entra no
                     # save porque o normalize parte dos defaults — sem esta
@@ -12915,87 +12827,28 @@ try {
             self._refresh_server_label()
             self._refresh_live_grok_controls()
             self._refresh_files_grok_limit_warning()
-            win.destroy()
+            ui.win.destroy()
 
         def cancel_or_back():
-            painel = win.diarias_profiles_panel
+            painel = ui.win.diarias_profiles_panel
             if painel is not None and painel.editing:
-                select_settings_tab("Policial")
-                select_police_subtab("Diárias")
-                if win.diarias_profiles_panel.has_unsaved_changes() and not messagebox.askyesno(
+                ui.select_tab("Policial")
+                ui.select_police("Diárias")
+                if ui.win.diarias_profiles_panel.has_unsaved_changes() and not messagebox.askyesno(
                     "Alterações não salvas",
                     "Ao voltar, as alterações não salvas do perfil serão perdidas. Deseja continuar?",
-                    parent=win,
+                    parent=ui.win,
                 ):
                     return
-                win.diarias_profiles_panel.cancel_edit()
+                ui.win.diarias_profiles_panel.cancel_edit()
                 return
-            win.destroy()
+            ui.win.destroy()
 
-        cancel_button = ttk.Button(buttons, text="Cancelar", command=cancel_or_back)
-        cancel_button.pack(side=LEFT, padx=(0, 8))
+        ui.cancel_button = ttk.Button(buttons, text="Cancelar", command=cancel_or_back)
+        ui.cancel_button.pack(side=LEFT, padx=(0, 8))
         ttk.Button(buttons, text="Salvar", command=save_and_close).pack(side=LEFT)
 
-        def normalize_settings_surface(widget):
-            for child in widget.winfo_children():
-                if isinstance(child, ttk.Label):
-                    child.configure(style="Settings.TLabel")
-                elif isinstance(child, ttk.Checkbutton):
-                    child.configure(style="Settings.TCheckbutton")
-                elif isinstance(child, ttk.Frame):
-                    child.configure(style="Settings.Inner.TFrame")
-                normalize_settings_surface(child)
-
-        all_settings_sections = [
-            section
-            for column_sections in columns
-            for section in column_sections
-        ] + [
-            police_frame,
-            api_models_frame,
-            api_imei_frame,
-            prompts_frame,
-            keywords_page,
-        ]
-        for section in all_settings_sections:
-            normalize_settings_surface(section)
-
-        def disable_settings_section(section):
-            section.configure(style="Disabled.Settings.TLabelframe")
-
-            def disable_children(widget):
-                for child in widget.winfo_children():
-                    if isinstance(child, ttk.LabelFrame):
-                        child.configure(style="Disabled.Settings.TLabelframe")
-                    elif isinstance(child, ttk.Label):
-                        child.configure(style="Disabled.Settings.TLabel")
-                    elif isinstance(child, ttk.Checkbutton):
-                        child.configure(state="disabled", style="Disabled.Settings.TCheckbutton")
-                    elif isinstance(child, (ttk.Entry, ttk.Combobox, ttk.Menubutton, ttk.Button)):
-                        child.configure(state="disabled")
-                    elif isinstance(child, ttk.Frame):
-                        child.configure(style="Disabled.Settings.TFrame")
-                    disable_children(child)
-
-            disable_children(section)
-
-        # A extração de partes está temporariamente fora do fluxo; a seção
-        # permanece visível apenas para deixar claro que a opção está
-        # indisponível, sem permitir alteração acidental.
-        disable_settings_section(extraction_frame)
-        # Conteúdo completo: agora sim o tamanho da janela é fixado no conteúdo
-        # da aba ativa (ver `ajustar_janela_ao_conteudo`).
-        janela_montada["pronta"] = True
-        win.transient(self.root)
-        if police_subtab in police_subtab_pages:
-            select_settings_tab("Policial")
-            select_police_subtab(police_subtab)
-        win.deiconify()
-        ajustar_janela_ao_conteudo()
-        win.grab_set()
-        win.wait_visibility()
-        win.update_idletasks()
-        win.focus()
+        settings_window.show_window(self, ui, police_subtab)
 
     def open_about(self):
         if self.about_window is not None:
