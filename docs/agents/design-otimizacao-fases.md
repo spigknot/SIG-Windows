@@ -262,7 +262,7 @@ bloco tem release própria, só com refatoração.
 - **M1, FFmpeg (`20261231_006`):** geometria da prévia e perfis de mídia (sem Tk),
   linhas do tempo, player MCI e cartões com acompanhamento de tarefas extraídos
   em cinco módulos. O painel mantém os nomes antigos para compatibilidade.
-- **M2, fila e lote:** `_poll_ui_queue` conserva o orçamento, o reagendamento
+- **M2, fila e lote (`20261231_007`):** `_poll_ui_queue` conserva o orçamento, o reagendamento
   e a rolagem. `ui_dispatch` resolve cada tupla numa tabela explícita, sem
   barramento de eventos; os handlers por domínio rodam na mesma thread Tk.
   `batch_workflow` coordena o lote e `batch_control` cuida do progresso,
