@@ -27,7 +27,9 @@ ao lado de `sig.exe`.
 As releases do GitHub sempre incluem um pacote **full** para instalação do zero:
 `sig.exe`, `SigUpdater.exe`, `ffmpeg.exe`, `ffplay.exe`, `_internal`, `vad_deps` e `vad_worker.py`.
 
-As atualizações automáticas do aplicativo usam a **sincronização por arquivo** publicada no Cloudflare R2: o `sync_manifest.json` assinado (schema 2) lista cada arquivo com `sha256`, `size` e `github_url`; o SIG e o `SigUpdater.exe` baixam somente o que mudou e convergem de qualquer versão. A publicação é feita por `scripts/sync_r2.py`. O pacote ZIP incremental antigo foi aposentado.
+No build com VAD integrado, o SIG executa Silero e WebRTC pelo próprio `sig.exe --vad-worker`. O usuário não precisa instalar Python. A pasta `vad_deps` continua obrigatória; o script solto é mantido para compatibilidade das atualizações.
+
+As atualizações automáticas do aplicativo usam a **sincronização por arquivo** publicada no Cloudflare R2: o `sync_manifest.json` assinado (schema 2) lista cada arquivo com `sha256`, `size` e `github_url`; o SIG e o `SigUpdater.exe` baixam somente o que mudou. O [procedimento de publicação](UPDATE.md) separa a preparação de objetos imutáveis, o ensaio em uma cópia da instalação e a promoção do manifesto testado. O pacote ZIP incremental antigo foi aposentado.
 
 ## Compilacao
 

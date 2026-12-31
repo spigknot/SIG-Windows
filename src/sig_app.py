@@ -33,6 +33,13 @@ nunca duplique a implementacao neste arquivo.
 Mapa completo, camadas e receitas: MODULE-MAP.md
 """
 
+import sys
+
+# O worker não inicializa Tk, instância única, configurações ou verificação de updates.
+if __name__ == "__main__" and sys.argv[1:] == ["--vad-worker"]:
+    import vad_worker
+    raise SystemExit(vad_worker.main())
+
 import base64
 import concurrent.futures
 import ctypes
@@ -53,7 +60,6 @@ import shutil
 import shlex
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -594,7 +600,7 @@ from log_formatting import (  # noqa: F401
 )
 
 
-APP_VERSION = "20261231_001"
+APP_VERSION = "20261231_002"
 
 
 def _diarias_selected_output_path(filename, file_type, default_extension: str) -> Path:
@@ -16636,7 +16642,8 @@ try {
                     self._show_folder_button(visible=True)
                     return
                 if vad_only:
-                    self._queue("status", "VAD concluído.")
+                    failed = sum(bool(job.vad_error or job.error) for job in jobs)
+                    self._queue("status", f"VAD: {failed} arquivo(s) com falha." if failed else "VAD concluído.")
                     self._queue("progress", 100)
                     self._show_folder_button(visible=True)
                     return
@@ -17173,15 +17180,7 @@ try {
         self._queue("progress", 0)
         vad_started = time.perf_counter()
 
-        worker = app_base_dir() / "vad_worker.py"
-        deps = app_base_dir() / "vad_deps"
-        python_exe = shutil.which("python") or shutil.which("python3")
-        if not worker.exists():
-            raise RuntimeError(f"vad_worker.py não encontrado: {worker}")
-        if not deps.is_dir():
-            raise RuntimeError(f"dependências do VAD não encontradas: {deps}")
-        if not python_exe:
-            raise RuntimeError("Python não encontrado para executar o VAD")
+        from vad_runner import run_workers
 
         def _vad_weight(job) -> int:
             """Peso do ramo: bytes do WAV de entrada (∝ duração em PCM 16k mono)."""
@@ -17201,56 +17200,9 @@ try {
         else:
             # Divisão por PESO: o tempo total é o do ramo mais pesado.
             ramos = split_balanced(eligible, parallel, weight=_vad_weight)
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-
-        output_events: queue.Queue = queue.Queue()
-        workers: list[dict] = []
-        for lote in ramos:
-            payload = {
-                "vad_type": vad_type,
-                "level": level,
-                "vad_deps": str(deps),
-                "files": [
-                    {"input": str(job.converted_path), "output": str(job.vad_output_path)}
-                    for job in lote
-                ],
-            }
-            process = subprocess.Popen(
-                [python_exe, str(worker)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                creationflags=creationflags,
-            )
-            with self.process_lock:
-                self.active_processes.add(process)
-            ramo = {"process": process, "jobs": lote, "stderr": [], "payload": payload, "threads": []}
-            workers.append(ramo)
-
-            def read_stdout(process=process):
-                assert process.stdout is not None
-                for line in process.stdout:
-                    output_events.put(line)
-                output_events.put(None)
-
-            def read_stderr(process=process, ramo=ramo):
-                assert process.stderr is not None
-                for line in process.stderr:
-                    ramo["stderr"].append(line)
-
-            for alvo in (read_stdout, read_stderr):
-                thread = threading.Thread(target=alvo, daemon=True)
-                thread.start()
-                ramo["threads"].append(thread)
 
         jobs_by_input = {str(job.converted_path): job for job in eligible}
-        ramo_por_input = {
-            str(job.converted_path): ramo for ramo in workers for job in ramo["jobs"]
-        }
         completed_inputs: set[str] = set()
-        diagnostics: list[str] = []
         completed = 0
 
         def accept_result(item: dict):
@@ -17259,7 +17211,6 @@ try {
             job = jobs_by_input.get(input_path)
             if job is None or input_path in completed_inputs:
                 return
-            completed_inputs.add(input_path)
             if item.get("ok"):
                 job.vad_input_bytes = int(item.get("input_bytes", 0))
                 job.vad_output_bytes = int(item.get("output_bytes", 0))
@@ -17274,76 +17225,25 @@ try {
                     self._note_vad_problem(job, "arquivo filtrado vazio")
             else:
                 self._note_vad_problem(job, str(item.get("error", "erro não informado pelo worker")))
+            completed_inputs.add(input_path)
             completed += 1
             self._queue_phase_progress(rotulo_vad, completed, len(eligible), "vad", vad_started)
 
-        def encerrar(process):
-            """Encerra um worker do VAD: termina e, se preciso, mata."""
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-
-        try:
-            for ramo in workers:
-                assert ramo["process"].stdin is not None
-                ramo["process"].stdin.write(json.dumps(ramo["payload"], ensure_ascii=False))
-                ramo["process"].stdin.close()
-            # Um stream fechado = um worker terminou (cada leitor enfileira None).
-            streams_abertos = len(workers)
-            while streams_abertos:
-                if self.cancel_event.is_set():
-                    for ramo in workers:
-                        encerrar(ramo["process"])
-                    raise Cancelled()
-                try:
-                    line = output_events.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                if line is None:
-                    streams_abertos -= 1
-                    continue
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    item = json.loads(stripped)
-                except json.JSONDecodeError:
-                    diagnostics.append(stripped)
-                    continue
-                if isinstance(item, dict):
-                    accept_result(item)
-            for ramo in workers:
-                ramo["process"].wait()
-                for thread in ramo["threads"]:
-                    thread.join(timeout=1)
-        finally:
-            with self.process_lock:
-                for ramo in workers:
-                    self.active_processes.discard(ramo["process"])
-
+        diagnostics = run_workers(ramos, app_base_dir(), vad_type, level, self, accept_result)
         for job in eligible:
             input_path = str(job.converted_path)
             if input_path in completed_inputs:
                 continue
-            ramo = ramo_por_input.get(input_path)
-            detalhe = "".join(ramo["stderr"]).strip() if ramo else ""
-            codigo = ramo["process"].returncode if ramo else None
-            if diagnostics:
-                detalhe = "\n".join([detalhe, *diagnostics]).strip()
-            detail = detalhe or f"worker encerrado sem resultado (código {codigo})"
+            detail = "".join(diagnostics[input_path]).strip() or "worker encerrado sem resultado"
             self._note_vad_problem(job, detail)
             completed += 1
             self._queue_phase_progress(rotulo_vad, completed, len(eligible), "vad", vad_started)
-        if eligible and all(job.vad_error for job in eligible):
-            # VAD é filtro, não requisito: os arquivos seguem para a transcrição
-            # sem VAD (regra do usuário, 13/09) — antes a fila inteira abortava.
-            self._queue(
-                "activity",
-                "O VAD falhou em todos os arquivos; seguindo para a transcrição sem VAD.",
-                "warning",
-            )
+        failures = [job for job in eligible if job.vad_error]
+        if failures:
+            first = failures[0]
+            reason = first.vad_error.strip().splitlines()[-1][:300] if first.vad_error.strip() else "erro sem detalhe"
+            self._queue("activity", f"VAD: falha em {len(failures)}/{len(eligible)}. "
+                        f"Primeiro motivo: {reason}", "warning")
 
     def _queue_phase_progress(
         self,

@@ -10,7 +10,7 @@ Por que este script existe (em vez de rodar PyInstaller direto):
   ``dist/sig/_internal``, mas o projeto espera o layout flat
   ``dist/sig.exe`` + ``dist/_internal`` (o mesmo que o ``release.py``
   consome e que os assets de runtime esperam);
-- preserva ``ffmpeg.exe``, ``ffplay.exe``, ``vad_worker.py`` e ``vad_deps``
+- sincroniza ``vad_worker.py`` com o fonte e preserva ``ffmpeg.exe``, ``ffplay.exe`` e ``vad_deps``
   em ``dist/`` (o ``--clean`` do PyInstaller só limpa ``build/``, nunca
   ``dist/``, então os assets não são tocados).
 """
@@ -87,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
                 "AVISO: build/sig/PYZ-00.pyz é mais antigo que src/sig_app.py "
                 "— o exe pode estar com código desatualizado."
             )
+
+    # O cliente antigo ainda exige o script solto; o novo usa a cópia embutida.
+    shutil.copy2(ROOT / "src" / "vad_worker.py", DIST / "vad_worker.py")
 
     # Sincroniza prompts/ e modelos/ da raiz para dist/: o exe lê os arquivos
     # ao lado dele com PRIORIDADE (assistant_prompts._prompt_path), então o

@@ -13,6 +13,21 @@ import release  # noqa: E402
 
 
 class ValidationOutputTests(unittest.TestCase):
+    def test_smoke_servidor_isola_atualizacao_sem_aceitar_duplicatas(self):
+        from unittest.mock import Mock
+        import ui_smoke
+
+        app, root = Mock(), Mock()
+        aviso = '05:10:40  Verificando atualizações - Não tem! (0.4s)\n'
+        servidor = '05:10:40  Server-side: 1011/4004 - 14.3x\n'
+        for texto in (servidor, aviso + servidor, servidor + aviso):
+            app.activity_log.get.return_value = texto
+            ui_smoke._check_server_line_without_audio(app, root)
+        for texto in (aviso, servidor + aviso + servidor, servidor.replace('14.3x', 'errado')):
+            app.activity_log.get.return_value = texto
+            with self.assertRaisesRegex(RuntimeError, 'linha viva'):
+                ui_smoke._check_server_line_without_audio(app, root)
+
     def test_release_supports_quiet_mode(self):
         args = release.parser().parse_args(
             ["release", "--version", "20260825_001", "--incremental", "--quiet"]
@@ -25,7 +40,11 @@ class ValidationOutputTests(unittest.TestCase):
             self.assertTrue(args.quiet, command)
 
     def test_console_safe_preserva_log_e_nao_quebra_no_cp1252(self):
-        self.assertEqual("histórico ?", release._console_safe("histórico �"))
+        from unittest.mock import patch
+
+        for encoding, expected in (("cp1252", "histórico ?"), ("utf-8", "histórico �")):
+            with self.subTest(encoding=encoding), patch.object(sys, "stdout", encoding=encoding):
+                self.assertEqual(expected, release._console_safe("histórico �"))
 
     def test_dialogo_modal_no_smoke_reprova_em_vez_de_travar(self):
         """No desktop oculto ninguém responde: "Retomar FFmpeg" prendeu o gate (30/12)."""

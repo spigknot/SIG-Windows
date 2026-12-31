@@ -38,6 +38,7 @@ a = Analysis(
         ('prompts/*.txt', 'prompts'),
     ] + sounddevice_datas + pdfium_datas,
     hiddenimports=[
+        'sysconfig',  # usado pelas dependências externas do VAD
         '_cffi_backend',
         '_sounddevice_data',
         'sounddevice',

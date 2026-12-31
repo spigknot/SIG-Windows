@@ -3,9 +3,14 @@
 import json
 import os
 import sys
+import tempfile
 import time
 import wave
 from pathlib import Path
+
+
+_DLL_DIRECTORY_HANDLES = []
+_ACTIVE_DEPS = None
 
 
 SILERO_LEVELS = {
@@ -36,19 +41,36 @@ SILERO_LEVELS = {
 }
 
 
+def _vad_deps_path(requested):
+    """No executável congelado as dependências ficam ao lado do próprio EXE."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "vad_deps"
+    if not requested:
+        raise RuntimeError("o pedido do worker VAD não informou a pasta vad_deps")
+    return Path(requested)
+
+
 def _configure_dependencies(path):
-    deps = Path(path)
+    global _ACTIVE_DEPS
+    deps = _vad_deps_path(path)
     if not deps.is_dir():
         raise RuntimeError(f"pasta de dependências não encontrada: {deps}")
-    sys.path.insert(0, str(deps))
+    text = str(deps)
+    while text in sys.path:
+        sys.path.remove(text)
+    sys.path.insert(0, text)
     if os.name == "nt":
         candidates = [deps, deps / "numpy.libs", deps / "onnxruntime" / "capi"]
         for candidate in candidates:
             if candidate.is_dir():
                 try:
-                    os.add_dll_directory(str(candidate))
-                except OSError:
-                    pass
+                    # O handle precisa continuar vivo; descartá-lo desregistra a pasta.
+                    _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(str(candidate)))
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"não foi possível registrar as DLLs de {candidate}: {exc}"
+                    ) from exc
+    _ACTIVE_DEPS = deps
 
 
 def _read_pcm(path):
@@ -81,19 +103,30 @@ def _merge_segments(segments, total_frames):
 def _write_filtered_wav(output_path, pcm, segments, sample_rate):
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(output), "wb") as target:
-        target.setnchannels(1)
-        target.setsampwidth(2)
-        target.setframerate(sample_rate)
-        for start, end in segments:
-            target.writeframesraw(pcm[start * 2 : end * 2])
+    fd, temporary = tempfile.mkstemp(prefix=".vad-", suffix=".tmp", dir=str(output.parent))
+    os.close(fd)
+    try:
+        with wave.open(temporary, "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(sample_rate)
+            for start, end in segments:
+                target.writeframesraw(pcm[start * 2 : end * 2])
+        os.replace(temporary, output)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def _silero_detector(level):
+    _configure_single_thread_numpy()
     import numpy as np
     import onnxruntime
 
-    deps = Path(sys.path[0])
+    deps = Path(_ACTIVE_DEPS) if _ACTIVE_DEPS is not None else Path(sys.path[0])
     model_path = deps / "models" / "silero_vad.onnx"
     if not model_path.is_file():
         legacy_path = deps / "silero_vad" / "data" / "silero_vad_16k_op15.onnx"
@@ -207,6 +240,15 @@ def _webrtc_detector(level):
     return detect
 
 
+def _error_message(exc, fallback):
+    detail = str(exc).strip()
+    if detail:
+        return detail
+    if isinstance(exc, EOFError):
+        return "fim inesperado da entrada (EOF)"
+    return f"{fallback} ({type(exc).__name__} sem detalhes)"
+
+
 def _process_file(item, detect):
     input_path = Path(item["input"])
     output_path = Path(item["output"])
@@ -230,45 +272,154 @@ def _process_file(item, detect):
             "segment_count": len(segments),
         }
     except Exception as exc:
-        try:
-            output_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         return {
             "input": str(input_path),
             "output": str(output_path),
             "ok": False,
             "elapsed_ms": (time.perf_counter() - started) * 1000,
-            "error": str(exc),
+            "error": _error_message(exc, f"falha ao processar {input_path.name}"),
         }
+
+
+def _configure_single_thread_numpy():
+    """Chamado antes de importar numpy; não alterar o ambiente ao importar o módulo."""
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
+
+def _reopen_standard_stream(name):
+    """Recupera um dos pipes herdados da console oculta do executável congelado."""
+    if os.name != "nt":
+        raise RuntimeError(f"stream {name} ausente no worker VAD")
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    spec = {
+        "stdin": (-10, os.O_RDONLY, "r", "strict"),
+        "stdout": (-11, os.O_WRONLY, "w", "strict"),
+        "stderr": (-12, os.O_WRONLY, "w", "backslashreplace"),
+    }.get(name)
+    if spec is None:
+        raise ValueError(f"stream padrão desconhecido: {name}")
+    handle_id, flags, mode, errors = spec
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_std_handle = kernel32.GetStdHandle
+    get_std_handle.argtypes = [wintypes.DWORD]
+    get_std_handle.restype = wintypes.HANDLE
+    source = get_std_handle(handle_id & 0xFFFFFFFF)
+    invalid = ctypes.c_void_p(-1).value
+    if source in (None, 0, invalid):
+        raise RuntimeError(f"worker VAD sem {name} herdado (GetStdHandle falhou)")
+
+    get_current_process = kernel32.GetCurrentProcess
+    get_current_process.argtypes = []
+    get_current_process.restype = wintypes.HANDLE
+    duplicate_handle = kernel32.DuplicateHandle
+    duplicate_handle.argtypes = [
+        wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+    ]
+    duplicate_handle.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    duplicated = wintypes.HANDLE()
+    process = get_current_process()
+    if not duplicate_handle(
+        process, source, process, ctypes.byref(duplicated), 0, False, 0x00000002
+    ):
+        raise RuntimeError(
+            f"não foi possível duplicar o handle de {name} (Win32={ctypes.get_last_error()})"
+        )
+    try:
+        fd = msvcrt.open_osfhandle(
+            duplicated.value, flags | getattr(os, "O_BINARY", 0)
+        )
+    except Exception as exc:
+        close_handle(duplicated)
+        raise RuntimeError(f"não foi possível abrir o descritor de {name}: {exc}") from exc
+    try:
+        return os.fdopen(fd, mode, encoding="utf-8", errors=errors, closefd=True)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _configure_stdio():
     """O app fala UTF-8 com o worker; o padrão do Windows (cp1252) perde acentos."""
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    failures = []
+    for name in ("stdin", "stdout", "stderr"):
+        try:
+            stream = getattr(sys, name)
+            if stream is None:
+                stream = _reopen_standard_stream(name)
+                setattr(sys, name, stream)
+            else:
+                reconfigure = getattr(stream, "reconfigure", None)
+                if callable(reconfigure):
+                    if name == "stderr":
+                        reconfigure(encoding="utf-8", errors="backslashreplace")
+                    else:
+                        reconfigure(encoding="utf-8")
+        except Exception as exc:
+            failures.append(f"{name}: {_error_message(exc, 'falha ao configurar UTF-8')}")
+    if failures:
+        raise RuntimeError("streams do worker VAD: " + "; ".join(failures))
+
+
+def _emit_fatal(exc):
+    detail = str(exc).strip()
+    if not detail:
+        detail = (
+            "fim inesperado da entrada (EOF)"
+            if isinstance(exc, EOFError)
+            else f"erro interno sem detalhes ({type(exc).__name__})"
+        )
+    message = f"erro fatal no worker VAD: {detail}\n"
+    try:
+        stream = sys.stderr
+        if stream is None:
+            stream = _reopen_standard_stream("stderr")
+            sys.stderr = stream
+        stream.write(message)
+        stream.flush()
+    except Exception:
+        pass
 
 
 def main():
-    _configure_stdio()
-    request = json.loads(sys.stdin.read())
-    _configure_dependencies(request["vad_deps"])
-    level = str(request.get("level", "1"))
-    if level not in {"0", "1", "2", "3"}:
-        raise ValueError(f"nível de agressividade inválido: {level}")
-    vad_type = request.get("vad_type")
-    if vad_type == "silero":
-        detect = _silero_detector(level)
-    elif vad_type == "webrtc":
-        detect = _webrtc_detector(level)
-    else:
-        raise ValueError(f"tipo de VAD inválido: {vad_type}")
-    for item in request.get("files", []):
-        result = _process_file(item, detect)
-        sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+    try:
+        _configure_stdio()
+        _configure_single_thread_numpy()
+        raw = sys.stdin.read()
+        if not raw or not raw.strip():
+            raise ValueError("pedido do worker VAD vazio ou encerrado antes do envio (EOF)")
+        try:
+            request = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"pedido do worker VAD não é JSON válido: {exc}") from exc
+        if not isinstance(request, dict):
+            raise ValueError("pedido do worker VAD deve ser um objeto JSON")
+        _configure_dependencies(request.get("vad_deps"))
+        level = str(request.get("level", "1"))
+        if level not in {"0", "1", "2", "3"}:
+            raise ValueError(f"nível de agressividade inválido: {level}")
+        vad_type = request.get("vad_type")
+        if vad_type == "silero":
+            detect = _silero_detector(level)
+        elif vad_type == "webrtc":
+            detect = _webrtc_detector(level)
+        else:
+            raise ValueError(f"tipo de VAD inválido: {vad_type}")
+        for item in request.get("files", []):
+            result = _process_file(item, detect)
+            sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        _emit_fatal(exc)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

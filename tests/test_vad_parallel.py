@@ -206,6 +206,7 @@ class _PopenFalso:
         builder = self.builders[indice] if indice < len(self.builders) else _resultado_ok
         stderr = self.stderrs[indice] if indice < len(self.stderrs) else []
         self.popen_args = args
+        self.popen_kwargs = kwargs
         processo = _ProcessoFalso(builder, stderr)
         self.processos.append(processo)
         return processo
@@ -364,12 +365,62 @@ class VadFanOutTest(unittest.TestCase):
         # (é justamente o que o teste prova) e nada pode ficar escrevendo no
         # diretório do teste.
         popen = _PopenFalso([lambda _item: None, lambda _item: None])
-        self.app.cancel_event.set()
+        def cancelar_no_segundo(*args, **kwargs):
+            processo = popen(*args, **kwargs)
+            if len(popen.processos) == 2:
+                self.app.cancel_event.set()
+            return processo
+
         with self.assertRaises(Cancelled):
-            self._rodar(jobs, {"vad_parallel": 2}, popen)
+            self._rodar(jobs, {"vad_parallel": 2}, cancelar_no_segundo)
         self.assertEqual(2, len(popen.processos))
         for processo in popen.processos:
             self.assertTrue(processo.terminado, "ramo do VAD ficou rodando")
+
+    def test_cancelado_antes_de_iniciar_nao_cria_processos(self):
+        self.app.cancel_event.set()
+        popen = _PopenFalso([])
+        with self.assertRaises(Cancelled):
+            self._rodar(self._jobs(('voz', 500)), {}, popen)
+        self.assertFalse(popen.processos)
+
+    def test_worker_usa_interpretador_proprio_e_limita_openblas(self):
+        for frozen in (False, True):
+            popen = _PopenFalso([_resultado_ok])
+            with mock.patch.object(sys, 'frozen', frozen, create=True), mock.patch.dict(os.environ, OPENBLAS_NUM_THREADS='8'):
+                self._rodar(self._jobs(('voz', 300)), {}, popen)
+                self.assertEqual(sys.executable, popen.popen_args[0])
+                if frozen:
+                    self.assertEqual(['--vad-worker'], popen.popen_args[1:])
+                self.assertEqual('1', popen.popen_kwargs['env']['OPENBLAS_NUM_THREADS'])
+                self.assertEqual('8', os.environ['OPENBLAS_NUM_THREADS'])
+
+    def test_stdout_ilegivel_nao_trava_nem_contamina_outro_ramo(self):
+        def ilegivel(_item):
+            b'\xff'.decode('utf-8')
+        jobs = self._jobs(('ruim', 500), ('bom', 300))
+        prazo = threading.Timer(3, self.app.cancel_event.set)
+        prazo.start()
+        try:
+            self._rodar(jobs, {'vad_parallel': 2}, _PopenFalso([ilegivel, _resultado_ok]))
+        finally:
+            prazo.cancel()
+        self.assertIn('utf-8', jobs[0].vad_error)
+        self.assertFalse(jobs[1].vad_error)
+        self.assertTrue(any(e[0] == 'activity' and 'utf-8' in e[1] for e in self.eventos))
+        self.assertFalse(self.app.active_processes)
+
+    def test_falha_ao_iniciar_segundo_ramo_libera_primeiro(self):
+        popen = _PopenFalso([_resultado_ok])
+        def abrir(*args, **kwargs):
+            if popen.processos:
+                raise OSError('sem recursos')
+            return popen(*args, **kwargs)
+        jobs = self._jobs(('a', 300), ('b', 200))
+        self._rodar(jobs, {'vad_parallel': 2}, abrir)
+        self.assertIn('sem recursos', jobs[1].vad_error)
+        self.assertEqual(jobs[0].upload_path, jobs[0].vad_output_path)
+        self.assertFalse(self.app.active_processes)
 
     def test_processos_saem_do_active_processes(self):
         jobs = self._jobs(("a", 2000), ("b", 1000))

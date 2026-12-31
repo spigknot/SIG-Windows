@@ -16,7 +16,7 @@ repositório.
 | stt-transcricao | transcrever, provedor STT, upload, lote, diarização | [src/stt_clients.py](src/stt_clients.py) | [tests/test_stt_provider_rules.py](tests/test_stt_provider_rules.py) |
 | parsing-resposta-stt | texto, timestamps, palavras, JSON do provedor | [src/transcription_parsing.py](src/transcription_parsing.py) | [tests/test_transcription_parsing.py](tests/test_transcription_parsing.py) |
 | vad-worker-silero-web | worker de VAD, Silero, WebRTC, cortar silêncio, WAV só com voz | [src/vad_worker.py](src/vad_worker.py) | [tests/test_vad_parallel.py](tests/test_vad_parallel.py) |
-| vad-fanout-paralelo | fan-out do VAD, dividir fatias, orquestração em `SigApp._run_vad_on_jobs`, `split_balanced` | [src/batch_execution.py](src/batch_execution.py) `split_balanced` | [tests/test_vad_parallel.py](tests/test_vad_parallel.py) |
+| vad-fanout-paralelo | processos VAD, cancelamento, `SigApp._run_vad_on_jobs`, `split_balanced` | [src/vad_runner.py](src/vad_runner.py), [src/vad_process.py](src/vad_process.py), [divisão](src/batch_execution.py) | [paralelismo](tests/test_vad_parallel.py), [Job Object](tests/test_vad_process.py), [worker](tests/test_vad_worker_r1.py) |
 | converter-video | Converter, preset, encoder, GPU/CPU, fila adaptativa | [src/video_convert_tab.py](src/video_convert_tab.py) | [tests/test_video_conversion.py](tests/test_video_conversion.py) |
 | ffmpeg-ferramentas | cortar, juntar, extrair, girar, inserir áudio, player | [src/ffmpeg_tools_panel.py](src/ffmpeg_tools_panel.py) | [tests/test_ffmpeg_tools_logic.py](tests/test_ffmpeg_tools_logic.py) |
 | ffmpeg-divergencia-aviso | saída concluída divergente, validação falha vira aviso, staged | [src/ffmpeg_tools_panel.py](src/ffmpeg_tools_panel.py) `_validate_completed_output` | [tests/test_ffmpeg_recovery_integration.py](tests/test_ffmpeg_recovery_integration.py) |
@@ -30,6 +30,7 @@ repositório.
 | asr-local | ASR local, modelo local, offline, streaming, Nemotron, Parakeet, threads | [src/local_asr_engine.py](src/local_asr_engine.py) | [motores e benchmark](tests/test_local_asr_engine.py), [download e instalação](tests/test_local_asr_store.py), [tarefas do painel](tests/test_local_asr_panel_jobs.py), [integração](tests/test_local_asr_ui.py), [refinamento](tests/test_live_local_refinement.py) |
 | asr-benchmark-historico | histórico do benchmark persistente, benchmark_results.json, benchmark por categoria | [src/local_asr_benchmark_history.py](src/local_asr_benchmark_history.py) | [tests/test_local_asr_benchmark_history.py](tests/test_local_asr_benchmark_history.py) |
 | build-release-updater | compilar, release, updater, sincronizar, publicar | [scripts/release.py](scripts/release.py) | [UPDATE.md](UPDATE.md) |
+| ensaio-sync-r2 | preparar, ensaiar e promover manifesto de atualização | [scripts/sync_r2.py](scripts/sync_r2.py), [scripts/verify_real_update.py](scripts/verify_real_update.py) | [publicação](tests/test_sync_r2.py), [ensaio](tests/test_verify_real_update.py) |
 | mapa-e-agentes | onde mora, mapa de módulos, contexto do agente, AGENTS | [MODULE-MAP.md](MODULE-MAP.md) | [scripts/check_module_map.py](scripts/check_module_map.py) |
 
 ## Panorama (inventário de 12/12/2026: 58 fontes, 56.732 linhas em `src/`)
@@ -45,7 +46,7 @@ repositório.
   implementa domínio.
 - **Rotas críticas:** STT em lote (`sig_app.py` → `stt_clients.py` →
   `transcription_parsing.py` → `transcription_history.py`); VAD paralelo
-  (`batch_execution.split_balanced` → subprocessos `vad_worker.py`); Converter
+  (`batch_execution.split_balanced` → `vad_runner` → `sig.exe --vad-worker`); Converter
   (`video_convert_tab.py` → `video_conversion.py` + `video_encoders.py` →
   `video_conversion_queue.py`); Diárias (`diarias_workflow.py` →
   `diarias_mapa.py` + `documents.py` → `pdf_printing.py`); updater
@@ -117,7 +118,9 @@ repositório.
 | `src/transcription_parsing.py` | 412 | JSON/texto cru da resposta STT → `ParsedTranscription` (texto, timestamps, palavras); sem rede. |
 | `src/text_models.py` | 304 | Modelo de texto por tarefa (`selected_text_model_for`) e extração/decodificação do texto das respostas (`TextModelStream`). |
 | `src/concatenated_audio.py` | 297 | WAV com silêncio PCM, agrupamento de arquivos inteiros sob limites de API e atribuição de timestamps por arquivo. |
-| `src/vad_worker.py` | 266 | Aplica VAD (Silero/WebRTC) em WAV PCM e grava WAV só com voz; roda como subprocesso em fan-out (`split_balanced`). |
+| `src/vad_worker.py` | — | Aplica VAD (Silero/WebRTC) em WAV PCM e publica o WAV filtrado por troca atômica. |
+| `src/vad_runner.py` | — | Supervisiona `--vad-worker`, pipes UTF-8, cancelamento e diagnósticos por ramo. |
+| `src/vad_process.py` | — | Job Object do Windows para não deixar processos do VAD órfãos. |
 | `src/reporting.py` | 237 | HTML do relatório final e da janela ao vivo a partir dos `AudioJob`. |
 | `src/name_database.py` | 176 | Base de nomes: extração de maiúsculas, normalização, chave fonética e persistência em `%APPDATA%\sig\Nomes`. |
 | `src/grok_stt_client.py` | 160 | Grok STT: pacing compartilhado 8 RPS, cooldown de 429, `Retry-After`, backoff e métricas. |
@@ -185,13 +188,14 @@ repositório.
 | `scripts/release_validation.py` | Gates sem abrir Tk: onedir, layout, assinatura do manifesto, updater, warnings do PyInstaller. |
 | `scripts/build_dev.py` | Build de dev: PyInstaller `--clean` + achata `dist/sig/` → `dist/` plano, preservando FFmpeg/VAD. |
 | `scripts/ui_smoke.py` | Smoke Tk sem rede (~2,5k linhas, ~30 `_check_*` nas 7 abas). |
-| `scripts/sync_r2.py` | Publica `release/generated/<v>/package` no R2 (`sync_manifest.json` schema 2 assinado). |
+| `scripts/sync_r2.py` | Prepara objetos e candidato imutáveis; só promove o manifesto assinado do ensaio aprovado, com escrita condicional. |
 | `scripts/sync_prompts_r2.py` | Publica `prompts/` no bucket `prompts` (upload tudo, download só os 9 `.txt`). |
 | `scripts/sync_asr_models_r2.py` | Publica os 7 modelos ASR (incluindo Parakeet v3, TAGARELA PT-BR, Parakeet PT-BR 30s e Nemotron 320 ms) + runtime Sherpa + WAV de benchmark em `asr-models/` no bucket `sig` (nunca toca `sync_manifest.json`). |
 | `scripts/check_qualification_prompt.py` | Vacina: prompt REAL contra o modelo REAL; reprova regra de qualificação violada (fora do pytest — rede/GPU). |
 | `scripts/check_oitiva_prompt.py` | Idem para a oitiva (quebra de linha, abertura, dado probatório). |
 | `scripts/check_prompt_context.py` | Valida o contrato prefixo estático × documentos condicionais (roda no preflight). |
-| `scripts/verify_real_update.py` | Teste real do diff R2 aplicado pelo `SigUpdater.exe` numa cópia da instalação. |
+| `scripts/verify_real_update.py` | Testa candidato ou produção numa cópia isolada com `SigUpdater.exe`; emite recibo local do ensaio aprovado. |
+| `scripts/verify_vad_frozen.py` | Compara WAVs e segmentos do worker congelado com a R0 nos dois motores e quatro níveis. |
 | `scripts/importa_icones_ocorrencia.py` | One-off: gera os PNGs dos microfones a partir de `D:/icones`. |
 | `updater_v2/updater.py` | Updater transacional (~2,1k linhas): journal, rollback, lock, anti-zip-bomb, RSA-2048. |
 | `updater_v2/harness.py` | Harness orientado a falha do updater (zips inválidos, diff, processo segurando). |

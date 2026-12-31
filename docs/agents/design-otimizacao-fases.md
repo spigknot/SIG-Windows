@@ -1,7 +1,7 @@
 # Otimização do SIG Windows — plano revisado
 
-Estado: **Etapa 0 implementada para a R0 (`20261231_001`)**. A medição da Etapa 1
-foi antecipada; o ensaio de publicação continua pendente.
+Estado: **R0 (`20261231_001`); Etapa 1 ensaiada; Etapa 2 integrada à R1 (`20261231_002`)**.
+A R1 inaugura a promoção do manifesto ensaiado no canal dos clientes.
 Substitui o plano anterior (Fases 0–4 com Rust) depois de 7 pareceres externos e
 de medições próprias em 30/12/2026. Comandos, versões e publicação continuam
 pertencendo só ao `UPDATE.md`.
@@ -98,20 +98,18 @@ O Python do PATH não devolveu versão nesse PC. O roteiro usou seu próprio Pyt
    envia UTF-8 e o worker lia o stdin na codificação do Windows: `Gravação.wav`
    "não existia" e seguia sem VAD. Com `Á` ou `Í` maiúsculos o worker morria e
    levava junto os arquivos sem acento do mesmo grupo.
-2. **O VAD exige Python 3.11 no PATH do usuário** (`sig_app.py`,
-   `_run_vad_on_jobs`). Sem Python, dá erro. Com 3.12, `vad_deps` não carrega
-   (testado), porque os binários são `cp311`.
-3. **Erro vazio para WAV inválido.** O worker devolve `error: ""`.
-4. **`verify_real_update.py` não reprova o que promete.** Mostra o hash do
-   `settings.json` e a versão da origem, mas não os inclui na condição de PASS.
-5. **Publicação no R2 não é atômica.** `sync_r2.py` sobrescreve os arquivos e
-   troca o manifesto no fim. Nesse intervalo, clientes com o manifesto antigo
-   recebem "SHA-256 divergente". Falha segura, mas bloqueia a atualização.
+2. **O VAD exigia Python 3.11 no PATH do usuário.** Corrigido na Etapa 2 com o
+   interpretador embarcado, compatível com as dependências `cp311`.
+3. **Erro vazio para WAV inválido.** Corrigido na Etapa 2, inclusive para EOF.
+4. **O verificador podia aprovar apesar de mudanças na origem ou configurações.**
+   Na Etapa 1 as comparações passaram a fazer parte da decisão de sucesso.
+5. **O publicador anterior sobrescrevia os arquivos antes do manifesto.** Nesse
+   intervalo, o cliente com o manifesto antigo podia receber "SHA-256 divergente".
+   A Etapa 1 separa os conteúdos por hash e promove só o manifesto ensaiado.
 6. **`ffprobe.exe` duplicado (201 MB)** na raiz e em `_internal/tools/`. Dois
    pontos do app só procuram na raiz: `_probe_durations` e `gemini_stt_client`.
-7. **O app espera para sempre se a saída do worker for ilegível.** A thread
-   leitora de `_run_vad_on_jobs` morre sem sinalizar o fim do stream. A correção do
-   defeito 1 elimina a causa conhecida; o conserto estrutural fica na Etapa 2.
+7. **A saída ilegível do worker podia bloquear a fila.** Na Etapa 2 o leitor
+   sinaliza o fim do stream em `finally` e isola o diagnóstico por ramo.
 8. **O `ui-smoke` podia travar o preflight** (corrigido na Etapa 0). Ele lia as
    tarefas FFmpeg pendentes do usuário e abria "Retomar FFmpeg" no desktop oculto,
    onde ninguém responde. Agora a oferta é isolada e qualquer diálogo reprova.
@@ -154,18 +152,31 @@ conferidas nos quatro ângulos de rotação e em uma retomada real.
 
 ### Etapa 1 — Ensaio de publicação e baseline (sem release)
 
-- `sync_r2.py`: gravar objetos imutáveis em `objects/<sha256>` e publicar o
-  manifesto por último. Ensaio e produção apontam para os **mesmos** objetos;
-  promover é publicar o mesmo manifesto assinado no endereço definitivo.
-- `verify_real_update.py`: aceitar o manifesto de ensaio e corrigir o defeito 4.
-- Provar a atualização a partir da versão mais antiga ainda em uso e da atual. Os
-  updaters das 6 tags verificadas aceitam qualquer caminho no host do R2, mas
-  isso ainda precisa de teste real.
-- Medição nos dois PCs e revisão dos gatilhos concluídas. Falta o ensaio acima.
-- Atualizar o `UPDATE.md` no mesmo commit.
+O candidato é o manifesto schema 2 assinado, identificado pelo SHA-256 dos bytes
+finais. Os caminhos locais são os mesmos. Só as URLs dos downloads mudam, para
+`objects/<sha256>`. O ensaio cria objetos sem sobrescrever os existentes. O
+verificador aplica o diff numa cópia e checa todos os arquivos gerenciados,
+inicialização, versão de origem e configurações. A promoção exige recibo local
+desse candidato a partir da versão pública e usa o ETag de produção como condição
+da escrita. O recibo protege contra engano operacional; não autoriza uma release.
 
-**Pronto quando:** uma atualização completa roda pelo ensaio sem tocar no
-manifesto de produção.
+**Ensaio real de 31/12/2026:** R0 como destino, 1.822 arquivos, 1.787 conteúdos
+distintos. A segunda preparação reaproveitou todos, sem enviar novos objetos, e
+produziu o mesmo identificador. Os validadores da ponte, da versão anterior
+e da R0 aceitaram o novo manifesto; a R0 não pediu downloads. A ponte é a versão
+pública mais antiga do canal R2, não uma estimativa de instalações ativas.
+
+| Origem da cópia | Downloads | Remoções | Arquivos iguais após o relançamento |
+|---|---:|---:|---:|
+| `20260821_013` (ponte) | 96 | 3 | 1.822/1.822 |
+| `20261214_001` | 4 | 0 | 1.822/1.822 |
+
+Ambas usaram o atualizador real, incluindo o recém-baixado no caso da ponte.
+O teste dos validadores congelados foi separado do ensaio de aplicação: este
+usou o downloader atual e não exercitou a espera pelo PID do aplicativo antigo.
+O manifesto de produção manteve o mesmo SHA-256. Falhas de transferência,
+conteúdo inválido e promoção concorrente foram simuladas sem escrever no canal
+dos clientes. O procedimento de publicação está na seção 4 do `UPDATE.md`.
 
 ### Etapa 2 — Release R1: VAD sem Python externo
 
@@ -182,8 +193,11 @@ manifesto de produção.
   em `finally`. Corrigir o defeito 3. Aviso visível quando o VAD falhar.
 - Continuar entregando `vad_worker.py`, exigido por `SYNC_REQUIRED_FILES`.
 
-O protótipo congelado já funcionou com PATH sem Python e pasta com acento: saída
-byte a byte idêntica nos níveis 0–3 de Silero e WebRTC (3 arquivos por modo).
+Validação do build local: 24 WAVs sintéticos byte a byte idênticos à R0 nos
+níveis 0–3 de Silero e WebRTC, com acentos e PATH sem Python. Um WAV truncado por
+modo gerou erro não vazio. O cancelamento de dois workers congelados e a morte
+forçada de um pai de teste não deixaram workers vivos. Não houve mudança do
+paralelismo padrão nem medição nova no Ryzen.
 
 **Pronto quando:** o teste real roda contra o `sig.exe` empacotado com PATH limpo,
 a saída é idêntica à atual e cancelar ou fechar não deixa processo vivo.

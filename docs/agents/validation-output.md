@@ -25,7 +25,9 @@ python scripts\release.py syntax --quiet
 python scripts\release.py release --version YYYYMMDD_NNN --incremental --quiet
 python scripts\build_dev.py --quiet
 .\updater_v2\build.ps1 -Quiet
-python scripts\sync_r2.py --package release/generated/<versão>/package --version <versão> --quiet
+python scripts\sync_r2.py --stage --package release/generated/<versão>/package --version <versão> --quiet
+python scripts\verify_real_update.py --candidate <sha256> --install <origem> --receipt <recibo>
+python scripts\sync_r2.py --promote <sha256> --receipt <recibo> --package release/generated/<versão>/package --version <versão> --quiet
 ```
 
 Sem `--quiet`/`-Quiet`, o comando pode mostrar progresso e diagnóstico para

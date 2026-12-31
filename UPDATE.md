@@ -10,7 +10,7 @@
 ## 0. Visão geral do fluxo
 
 ```
-bump da versão → release.py (preflight interno + build paralelo + harness completo) → sync no R2 (diff) → commit + push → GitHub (full + instaladores)
+bump → release.py (preflight + build + harness) → R2: preparar → ensaiar → promover → commit + push → GitHub (full + instaladores) → verificar produção
 ```
 
 - **Sync por arquivo (atualização automática)**: Cloudflare R2, SEMPRE no bucket `sig` (`https://pub-abb3913e7d83457bae19e41b1e4020cc.r2.dev`).
@@ -31,7 +31,7 @@ bump da versão → release.py (preflight interno + build paralelo + harness com
 ## 0.2 Regras obrigatórias (não negociáveis)
 
 1. Nenhum processo `sig.exe` / `SigUpdater.exe` pode estar rodando durante o build (verifique e encerre antes — seção 1.2).
-2. O `--package` do `sync_r2.py` DEVE apontar para a pasta `package/` — nunca a raiz `release/generated/<v>` (corrompe o manifesto — seção 4).
+2. O `--package` do `sync_r2.py` DEVE apontar para a pasta `package/` — nunca a raiz `release/generated/<v>`. `--stage` não publica no canal dos clientes. `--promote` só em release autorizada e após o ensaio da seção 4.
 3. O sync é SOMENTE no Cloudflare R2. O Google Drive está APOSENTADO desde `20260821_013`.
 4. No GitHub: subir SOMENTE o `full.zip` + `setup_sig_<v>.exe` + `online_setup_sig<v>.exe`. NUNCA subir `sig.exe`/`SigUpdater.exe` avulsos (eles são servidos pelo R2).
 5. Manter o histórico de releases no GitHub: NUNCA deletar releases anteriores (regra vigente desde `20260907` — seção 6).
@@ -46,6 +46,7 @@ bump da versão → release.py (preflight interno + build paralelo + harness com
 1. **Ambiente de build aprovado**: Python `3.11.0` + PyInstaller `6.21.0` (o `release.py` valida e falha com diagnóstico se divergir).
    - Verificar: `python -c "import sys, PyInstaller; print(sys.version_info[:3], PyInstaller.__version__)"`
    - Verificar também: `python -c "import sounddevice"` e `python -c "import websocket"`.
+   - Ao alterar o VAD, após o build local executar `python scripts/verify_vad_frozen.py` antes de publicar. Requer o pacote R0 `20261231_001` em `release/generated/` como referência. O gate executa os dois motores em quatro níveis sem Python no PATH. Manter `vad_deps/` e `vad_worker.py` no pacote mesmo com o worker embarcado.
 2. **Fechar o SIG**: nenhum processo `sig.exe` / `SigUpdater.exe` pode estar rodando (o build sobrescreve os executáveis).
    - Checar: `tasklist //FI "IMAGENAME eq sig.exe"` e `tasklist //FI "IMAGENAME eq SigUpdater.exe"` (as duas respostas vazias/"Nenhuma tarefa" = ok).
    - **Verificado em 20260913_004**: um `sig.exe` rodando de OUTRA pasta (ex.: a instalação em `C:\Program Files\SIG`) **não** bloqueia o build nem o harness — a checagem `_wait_for_processes` do updater só considera bloqueador o `sig.exe` cujo caminho de imagem é o MESMO do alvo do teste (instância do próprio pacote em teste, ex.: rodando de dentro do `dist/`/pacote validado). Nesse caso o app do usuário pode permanecer aberto (comprovado: `dist/sig.exe` permaneceu vivo por 12s com o app instalado aberto e o `release`+harness 9/9 passou). A regra de encerrar continua valendo para instâncias do PRÓPRIO alvo.
@@ -161,17 +162,82 @@ Antes de encerrar processo, identificar: `wmic process where
 "ProcessId=<pid>" get ProcessId,CommandLine` — no ambiente do agente ha
 `python.exe` do proprio Hermes, que NAO deve ser morto.
 
-## 4. Sync no Cloudflare R2 (o diff — só o que mudou)
+## 4. Sync no Cloudflare R2 (objetos imutáveis, ensaio e promoção)
 
-```bash
-"C:/Users/Gustavo/AppData/Local/Programs/Python/Python311/python.exe" scripts/sync_r2.py \
-  --package release/generated/YYYYMMDD_NNN/package --version YYYYMMDD_NNN --quiet
+Usar o Python aprovado da seção 1. Exemplos em PowerShell 7, a partir da raiz.
+Substituir `YYYYMMDD_NNN` pela versão do build aprovado e `ANTERIOR` pela versão
+do manifesto público vigente. Executar **uma etapa por vez**: conferir exit 0 e
+`PASS` antes de seguir. Em ensaio sem release, parar em 4.2. Nunca misturar os
+scripts novos com uma cópia do publicador antigo, que sobrescreve caminhos em uso.
+
+### 4.1 Preparar (não promove)
+
+```powershell
+$py = 'C:\Users\Gustavo\AppData\Local\Programs\Python\Python311\python.exe'
+$v = 'YYYYMMDD_NNN'
+$pkg = "release/generated/$v/package"
+& $py scripts/sync_r2.py --stage --package $pkg --version $v --quiet
 ```
 
-- **O `--package` DEVE apontar para a pasta `package/`** (a onedir full solta) — NUNCA a raiz `release/generated/<v>` (isso quebrou o manifesto com `package/_internal` aninhado).
-- O script: calcula o MD5 local, lista os ETags do R2 (1 chamada), sobe SÓ os que mudaram e publica o `sync_manifest.json` assinado.
-- Saída quiet esperada: uma linha `PASS: sync-r2` com versão, quantidade enviada, quantidade inalterada e manifesto. Sem `--quiet`, a saída mostra `subir: N` (N pequeno — só o diff) e o progresso.
-- **Verificação pós-sync** (obrigatória):
+- Guardar os 64 dígitos de `candidate=` da linha `PASS: sync-r2 stage`. `uploaded`
+  conta objetos novos e `reused` conteúdos únicos reaproveitados; `files` inclui
+  os caminhos lógicos duplicados. A primeira carga inclui a base de runtime.
+- O arquivo lógico `path` não muda. O `github_url` de cada entrada aponta para
+  `objects/<sha256>` no mesmo host R2. O script confere tamanho e SHA-256 de cada
+  conteúdo por leitura do R2, inclusive se já existe. Isso transfere mais dados na
+  máquina de publicação; cada cliente continua baixando apenas o próprio diff.
+- Só depois dos objetos verificados, grava o manifesto schema 2 assinado em
+  `staging/<candidate>.json`. O identificador é o SHA-256 dos **bytes assinados**;
+  o horário vem do build para permitir repetir uma preparação interrompida.
+  `objects/` e `staging/` são públicos: nunca incluir dados privados ou testes
+  fora do pacote oficial. Nenhum dos dois prefixos admite sobrescrita pelo script.
+- Preservar os caminhos legados e objetos antigos: clientes podem ainda estar
+  usando um manifesto anterior. Não apagar arquivos do bucket após promoção.
+
+### 4.2 Ensaiar (não promove)
+
+```powershell
+$id = 'SHA256_DO_CANDIDATO'
+$origem = 'release/generated/ANTERIOR/package'
+$ensaio = Join-Path $env:TEMP ('sig-ensaio-' + [guid]::NewGuid())
+$recibo = Join-Path $ensaio 'recibo.json'
+& $py scripts/verify_real_update.py --candidate $id --install $origem --work $ensaio --receipt $recibo
+```
+
+- Usar uma origem intacta, estritamente anterior ao destino. Com SIG fechado,
+  exigir `RESULTADO: PASS`, diff aplicado e origem e configurações inalteradas.
+  O recibo é evidência operacional **local**, não uma assinatura nem autorização;
+  só aceitar arquivo recém-criado pelo verificador, sem editar ou versionar.
+- Repetir com uma cópia da versão mais antiga suportada disponível, sem `--receipt`.
+  Para a ponte `20260821_013`, usar o full da release histórica, conferir o SHA-256
+  do ZIP antes de extrair. Não substituir o recibo da produção pelo da ponte.
+  Nunca usar a instalação real como destino nem simular uma versão alterando o EXE.
+- Conferir que o manifesto público continua idêntico ao anterior. Falha de rede,
+  hash, assinatura ou atualização: **não promover**. Diagnosticar, repetir com
+  pasta nova e usar somente o recibo da rodada aprovada.
+- Limite do recibo: ele identifica o candidato por hash e a origem por versão,
+  não por conteúdo. Antes de promover, conferir a origem contra o manifesto
+  público assinado e garantir que ele não mudou desde o início do ensaio. Se
+  houver divergência, inclusive com a mesma versão, descartar o recibo e parar.
+- O verificador usa os módulos do repositório e executa o updater diretamente,
+  sem aguardar o PID do SIG antigo. Ele não testa o clique na interface nem o
+  encerramento do processo antigo. Ao mudar o protocolo, validar separadamente
+  a aceitação do candidato pelos clientes antigos; não inferi-la só do recibo.
+
+### 4.3 Promover (somente em publicação autorizada)
+
+```powershell
+& $py scripts/sync_r2.py --promote $id --receipt $recibo --package $pkg --version $v --quiet
+```
+
+Exigir `PASS: sync-r2 promote`. O script reconfere o pacote, candidato, versão,
+origem do recibo e objetos e faz **um** PUT condicional dos mesmos bytes em
+`sync_manifest.json`, sem reassinar. Nunca repetir com outro ETag manualmente.
+Requer SDK com `IfNoneMatch` e `IfMatch` em `PutObject` e suporte do serviço a
+[escritas condicionais](https://developers.cloudflare.com/r2/api/s3/conditional-operations/).
+Um cliente que ainda receba o manifesto anterior continua usando os dados antigos.
+
+**Verificação pós-promoção** (obrigatória, antes do commit):
 
 ```bash
 "C:/Users/Gustavo/AppData/Local/Programs/Python/Python311/python.exe" -c "
@@ -181,7 +247,8 @@ print('manifesto R2:', m['version'], len(m['files']), 'arquivos')
 "
 ```
 
-Deve imprimir a versão nova. Se falhar, o manifesto não foi publicado corretamente.
+Deve imprimir a versão nova. Se falhar, parar e conferir o estado do canal.
+Após a conferência final, remover só os temporários e recibos desta rodada.
 
 ## 5. Commit e push
 
@@ -235,14 +302,14 @@ gh release view YYYYMMDD_NNN --repo spigknot/SIG-Windows --json tagName,url,asse
 3. O `git status` limpo (sem logs, sem `r2_config.json`, sem chaves).
 4. Teste real: atualizar uma instalação antiga pelo app (deve baixar o diff do R2 e relançar na versão nova) — o log do updater deve ter `Atualização aplicada e validada`.
    - Sem tocar na instalação do usuário: `python scripts/verify_real_update.py` copia
-     `C:\Program Files\SIG` para `%TEMP%\sig_real_update_test`, valida a assinatura do
+     `C:\Program Files\SIG` para uma subpasta exclusiva em `%TEMP%\sig_real_update_test`, valida a assinatura do
      manifesto do R2, baixa o diff pelo mesmo caminho do app (`validate_sync_manifest` +
      `classify_sync_files` + `download_github_url`, com sha256 conferido), roda o
      `SigUpdater.exe` real contra a cópia e confere `Atualização aplicada e validada.`,
      a versão final e o `build-info.json`; termina com `RESULTADO: PASS` (exit 0).
-     Conferir também, separadamente, a igualdade dos hashes das configurações
-     antes/depois e das versões da origem antes/depois: o script exibe esses
-     valores, mas ainda não os inclui no critério de `PASS`.
+     O `PASS` exige também a integridade dos arquivos gerenciados, igualdade dos hashes
+     das configurações e das versões da origem antes/depois. Usar **sem** `--candidate`
+     e **sem** `--receipt` para testar o canal de produção após a promoção.
      Requer o SIG fechado — o updater relança o app da cópia e o script o encerra no fim.
 
 ## 8. Entrega (relatório final obrigatório)
@@ -251,7 +318,7 @@ Ao concluir, reportar APENAS valores reais das saídas dos comandos:
 
 1. A versão publicada (`YYYYMMDD_NNN`).
 2. O resultado do preflight e do harness (resumo `PASS` e código zero; a contagem real de cenários vem da saída do comando).
-3. Quantos arquivos subiram no R2 (`subir: N` — deve ser um número pequeno, o diff).
+3. Objetos novos e reutilizados no R2 (`uploaded`, `reused`), SHA-256 do candidato e diff visto pelo cliente.
 4. O link da release do GitHub.
 5. O hash do commit (`git rev-parse HEAD`).
 
@@ -300,7 +367,9 @@ para reespelhar o bloco no `AGENTS.md`. O verificador nunca edita nada sozinho:
 | `[Erro: 13] Permission denied` no lock | updater sem admin / SIG aberto | fechar o SIG; executar o updater como Administrador |
 | `HTTP 1010` no R2.dev | User-Agent de bot (urllib) | o updater/app usam o UA `SigUpdater/2.0 (+https://github.com/spigknot/SIG-Windows)` — nunca o UA do urllib |
 | Sync aparece em outro bucket | configuração de credenciais trouxe `bucket`/`public_base` de outro projeto | usar somente as credenciais S3 e manter o destino fixo `bucket = sig` e `https://pub-abb3913e7d83457bae19e41b1e4020cc.r2.dev` |
-| sync_r2 subindo 1791 arquivos | versão antiga do script (sem o diff) | usar o diff por ETag/MD5 (list_objects) — `subir: N` pequeno |
+| `sync_r2.py` exige `--stage` ou `--promote` | o comando antigo publicava diretamente | seguir 4.1–4.3; a primeira carga de `objects/` é completa, sem substituir os caminhos legados |
+| `PreconditionFailed` na promoção ou timeout no PUT | o manifesto mudou ou a gravação pode ter terminado sem resposta | interromper, reler o manifesto assinado e comparar versão e bytes com o candidato; se já foi promovido não repetir. Se a origem mudou, ensaiar de novo; nunca forçar a escrita |
+| Objeto existente divergente | conteúdo no endereço imutável não bate com seu SHA-256 | parar antes da promoção e investigar; não sobrescrever nem excluir o objeto automaticamente |
 | `RequestTimeTooSkewed` no sync_r2 (`ListObjectsV2`) | relógio do Windows dessincronizado (serviço `w32time` parado; diferença >15 min vs servidor) | iniciar o serviço e sincronizar: `powershell -c "Start-Service w32time; w32tm /resync"` (com elevação); conferir com `date -u` vs `curl -sI https://api.cloudflare.com | grep -i ^date:` |
 | `SignatureDoesNotMatch` no `ListObjectsV2` | `release/r2_config.json` usa um par de credenciais S3 incompatível, antigo ou de outro token/bucket | gerar um novo token S3 para o bucket `sig`, substituir o par `access_key_id` + `secret_access_key` localmente e manter o endpoint S3 e `bucket: sig`; nunca usar o token da API ou a URL pública `.r2.dev` como credencial |
 | `gh release create` interrompido durante upload grande; release parcial, URL `untagged-*` ou `HTTP 404` em `uploads.github.com` | assets grandes foram enviados junto da criação e o processo terminou antes de concluir todos os uploads | confirmar a situação com `gh release list/view`; se a release estiver parcial, excluí-la com sua tag órfã, recriar sem assets e enviar o full e os dois instaladores separadamente, aguardando cada comando |
@@ -315,14 +384,14 @@ para reespelhar o bloco no `AGENTS.md`. O verificador nunca edita nada sozinho:
 | `FAIL: release <v> não é posterior à versão publicada <v>` ao refazer a MESMA versão | a versão já foi publicado no R2 (o `sync_r2.py` rodou) e o `release.py` exige versão ESTRITAMENTE maior que a do manifesto — refazer o build da mesma versão (ex.: corrigir o pacote depois de um build com o fonte alterado) esbarra nisso | publicar a versão SEGUINTE (`NNN+1`): o conteúdo é o mesmo e o manifesto passa a apontar o número novo; NUNCA tentar "despublicar" o R2. Antes de gerar o pacote, conferir que o fonte parou de mudar e tirar um snapshot (`sha256sum src/*.py scripts/*.py updater_v2/*.py > antes.txt`) para PROVAR, depois do build, que o pacote corresponde ao fonte (`sha256sum -c antes.txt`) |
 | Saída quiet diferente entre gates | cada script tratava `--quiet` de forma isolada e o preflight deixava escapar linhas internas | seguir `docs/agents/validation-output.md`; sucesso em uma linha, falha com caminho do log e código não zero |
 | Wrapper reporta sucesso após falha do release | pipeline Bash para `tail` sem `pipefail` | usar `set -euo pipefail` ou propagar o exit code do `release.py` |
-| `verify_real_update.py` termina com `RESULTADO: FAIL` e o updater loga `a transação não contém arquivos para aplicar` | a instalação de origem JÁ está na versão publicada no R2 (o próprio app do usuário se atualizou, ou o teste rodou duas vezes) — o diff fica vazio e o updater recusa aplicar uma transação vazia | testar contra uma origem de uma versão ANTERIOR: `cp -r release/generated/<v_anterior>/package "$LOCALAPPDATA/Temp/origem"` e rodar `python scripts/verify_real_update.py --install "$LOCALAPPDATA/Temp/origem" --work "$LOCALAPPDATA/Temp/sig_verify"` (a cópia é somente leitura e a instalação real não é tocada). Evidência de sucesso: `Atualização aplicada e validada.` no trecho do updater |
+| `verify_real_update.py` diz que a origem não é estritamente anterior | o verificador bloqueia a transação vazia ou um downgrade antes de chamar o updater | usar `--install release/generated/<v_anterior>/package`; o script cria a cópia. Conferir `RESULTADO: PASS` e `Atualização aplicada e validada.` |
 | Harness falha porque o SIG atualizado encerra com código 0, e o rollback confirma outro `sig.exe` em execução | havia um processo do SIG sobrevivente antes do gate; a instância lançada pelo harness encerrou normalmente por já existir outra instância | confirmar e encerrar todos os processos `sig.exe`/`SigUpdater.exe` imediatamente antes do preflight e novamente antes do release, conforme a seção 1.2. **O bloqueio é por caminho de imagem**: um `sig.exe` de outra pasta (instalação em `Program Files\SIG`) NÃO é bloqueador e pode ficar aberto (verificado no `20260913_004`) — fechar só as instâncias do próprio alvo em teste |
 | `ui-smoke` falha com `image "pyimageN" doesn't exist` somente depois da suíte completa | ícones `ImageTk.PhotoImage` foram criados sem `master`, podendo ficar associados a um interpretador Tk anterior destruído pelos testes | criar toda `PhotoImage` da interface com `master=self.root`; manter o smoke no final do preflight para validar a sequência real dos gates |
 | `ui-smoke` falha com `can't read "PY_VARnn": no such variable` somente no preflight (avulso passa) | mesma família da linha acima: os `StringVar` do app são criados sem `master`, então ficam no `_default_root` do Tkinter — e a suíte unittest (in-process, que cria/destrói `Tk()` em testes de UI) deixa esse default apontando para outro interpretador; `root.getvar(nome)` falha mesmo com o objeto Python válido | ler o valor pelo OBJETO Python (`app.x_var.get()`), nunca por `root.getvar(cget("textvariable"))`, nos checks do smoke; e criar `StringVar`/`BooleanVar` novos com `master=self.root`. O smoke roda in-process no preflight (mesmo processo da suíte), o que explica o efeito só aparecer lá |
+| `a linha viva do servidor nao saiu (ou saiu repetida)` junto de `Verificando atualizações` | o smoke contava o log inteiro enquanto a consulta automática terminava | contar só linhas de servidor e exigir uma única no formato correto; regressão em `tests/test_validation_output.py` |
 | `FAIL: UI smoke: o log ganhou/perdeu linhas: [... 'Verificando atualizações']` | o check de 13/09 (`_check_batch_log_lines`) exigia o log inteiro com EXATAMENTE 4 linhas, mas o app continua escrevendo sozinho durante os `root.update()` do próprio check (a linha "Verificando atualizações" nasce de um `after` do app e é drenada da fila naquele instante) — corrida que falhava de vez em quando | contar só as linhas DO LOTE (filtro por conteúdo: `arquivo(s)` + `Convertendo arquivos`); regra geral do smoke: localizar/validar linhas por CONTEÚDO, nunca exigir o log inteiro nem usar "última linha" |
 | `FAIL: release <v> não é posterior à versão publicada <v>` depois de um release INTERROMPIDO (mesmo sem o `sync_r2.py` nunca ter rodado) | o `release.py` grava `release/content_snapshot.json` LOGO no começo do build, antes do harness; se o processo for morto no meio (ex.: terminal/aba encerrada), o snapshot já registra a versão e a repetição da MESMA versão é recusada | conferir o manifesto do R2 para saber se a versão foi publicada de verdade: **manifesto ANTIGO = nada saiu**, então só limpar o parcial (`rm -rf release/generated/<v>`) e publicar a versão SEGUINTE (`NNN+1`); **manifesto JÁ na versão = publicada**, seguir só o que faltou (sync/GitHub). Não existe "despublicar" |
 | `git rev-parse <VERSAO>` falha com exit 128 logo depois de `gh release create --target main` | a tag foi criada no GitHub mas ainda NÃO foi baixada para o repositório local; `git rev-parse` só conhece refs locais | não é erro de release: conferir o SHA da tag direto na API (`gh api repos/spigknot/SIG-Windows/git/ref/tags/<VERSAO> --jq '.object.sha'`) e comparar com `git rev-parse HEAD`; para o uso local, `git fetch --tags` |
-| O `verify_real_update.py` é rápido demais e o app instalado continua numa versão antiga | o próprio app do usuário se atualiza sozinho pelo menu (ou o teste rodou antes da sync); a instalação de origem já estava na versão do R2, o diff fica vazio e o updater recusa aplicar a transação vazia | copiar explicitamente o pacote de uma versão ANTERIOR para usar de origem (`cp -r release/generated/<v_anterior>/package "$LOCALAPPDATA/Temp/origem"`) e rodar `python scripts/verify_real_update.py --install "$LOCALAPPDATA/Temp/origem" --work "$LOCALAPPDATA/Temp/sig_verify"`; conferir no relatório `RESULTADO: PASS`, `Atualização aplicada e validada.` e `versao da instalacao de origem (intacta)` |
 | `release.py release` sai com código 0 mas `release/generated/<v>/` só tem `package/` e o zip — sem `*_full.zip` nem os 2 instaladores | o comando foi executado SEM a flag `--incremental` (a seção 3 traz `release --version <v> --incremental --quiet`); sem ela o passo de empacotamento/instaladores é pulado e a seção 6 não tem o que subir | repetir a seção 3 EXATAMENTE como está (com `--incremental`); conferir `ls release/generated/<v>/` esperando os 4 itens (`package`, `<v>_full.zip`, `setup_sig_<v>.exe`, `online_setup_sig<v>.exe`) ANTES do sync e do GitHub |
 | Botão da UI "funciona" nos testes e quebra em runtime com `AttributeError: 'SigApp' object has no attribute '<nome>'` | o `command` do botão chamava um nome DIFERENTE do método real; build e pytest não pegam nada disso porque o nome só é resolvido no clique | o gate `ui-smoke` não cobre clique em botão: para defeito de UI, medir/executar de verdade (`winfo_width/height/rooty` numa janela REALIZADA + `button.invoke()`) e registrar a vacina em `tests/`. Regra: nenhum botão novo sem teste que o ACIONE |
 | Botão verde `Atualizar` aparece parcialmente coberto pela barra de abas | em escalas de tela maiores, o botão posicionado no cabeçalho pode sobrepor a barra; como ela é criada depois, fica acima dele na ordem de empilhamento | depois de posicionar o botão, chamar `tkraise()` para trazê-lo à frente sem alterar as linhas empacotadas nem deslocar o conteúdo |

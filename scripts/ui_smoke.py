@@ -2187,9 +2187,11 @@ def _check_server_line_without_audio(app, root) -> None:
         root.update()
 
         linhas = [linha for linha in log.get("1.0", "end").splitlines() if linha.strip()]
-        if len(linhas) != 1:
+        # root.update() também pode registrar a verificação automática de atualizações.
+        servidor = [linha[10:] for linha in linhas if linha[10:].startswith(('Server-side:', 'Servidor:'))]
+        if len(servidor) != 1:
             raise RuntimeError(f"a linha viva do servidor nao saiu (ou saiu repetida): {linhas}")
-        texto = linhas[0][10:]
+        texto = servidor[0]
         if texto != "Server-side: 1011/4004 - 14.3x":
             raise RuntimeError(f"a linha viva do servidor mudou de formato: {texto!r}")
         for proibido in (" de audio", " de áudio", "de arquivos"):
