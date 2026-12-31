@@ -146,6 +146,10 @@ def copy_runtime_assets(runtime_root: Path, package_root: Path, updater_path: Pa
         if not source.exists():
             raise ValidationError(f"runtime asset ausente: {source}")
         destination = package_root / relative
+        if relative == "ffprobe.exe":
+            # Único caminho da sonda reconhecido pelo sync de clientes antigos.
+            destination = package_root / "_internal" / "tools" / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
             shutil.copytree(source, destination)
         else:
@@ -154,11 +158,6 @@ def copy_runtime_assets(runtime_root: Path, package_root: Path, updater_path: Pa
     if not updater_source.is_file():
         raise ValidationError(f"SigUpdater.exe ausente: {updater_source}")
     shutil.copy2(updater_source, package_root / "SigUpdater.exe")
-    # _internal é um componente conhecido também pelos updaters antigos.
-    # SmartJoin precisa dos pacotes/PTS reais; ffmpeg -i não substitui ffprobe.
-    probe_dir = package_root / "_internal" / "tools"
-    probe_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(runtime_root / "ffprobe.exe", probe_dir / "ffprobe.exe")
 
 
 def zip_directory(source_root: Path, zip_path: Path) -> None:

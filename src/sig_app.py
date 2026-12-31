@@ -556,6 +556,7 @@ from app_env import (  # noqa: F401
     IMEI_HISTORY_FILE,
     resource_path,
     app_base_dir,
+    ffprobe_path,
     project_root,
     settings_path,
     hostname_online,
@@ -14602,7 +14603,7 @@ try {
         áudio sai em amarelo com a contagem de não medidos).
         """
         resultados: dict[int, float] = {}
-        ffprobe = app_base_dir() / "ffprobe.exe"
+        ffprobe = ffprobe_path(app_base_dir())
         ffmpeg = app_base_dir() / "ffmpeg.exe"
         if not (ffprobe.exists() or ffmpeg.exists()):
             return resultados

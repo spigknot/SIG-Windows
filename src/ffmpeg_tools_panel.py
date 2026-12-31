@@ -59,7 +59,7 @@ import uuid
 import webbrowser
 from array import array
 from PIL import Image, ImageTk
-from app_env import app_base_dir
+from app_env import app_base_dir, ffprobe_path
 from dataclasses import replace
 from fractions import Fraction
 from domain_models import Cancelled
@@ -5484,12 +5484,7 @@ class FfmpegToolsPanel:
     def _get_ffprobe(self) -> "Path | None":
         try:
             ffmpeg = self._ffmpeg()
-            candidate = ffmpeg.parent / "ffprobe.exe"
-            if candidate.exists():
-                return candidate
-            # Instalações antigas recebem o runtime interno pelo sync, mas
-            # não recebem novos componentes na raiz (compatibilidade updater).
-            candidate = ffmpeg.parent / "_internal" / "tools" / "ffprobe.exe"
+            candidate = ffprobe_path(ffmpeg.parent)
             if candidate.is_file():
                 return candidate
         except Exception:

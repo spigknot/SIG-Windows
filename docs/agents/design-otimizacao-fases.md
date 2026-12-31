@@ -297,7 +297,18 @@ Quatro binários FFmpeg somam 806 MB, 85% do pacote.
 3. `ffplay.exe` (203 MB) só toca áudio (`-nodisp` nos 5 usos), mas é obrigatório
    no manifesto. Pode encolher; não pode sumir.
 
-Trocar o FFmpeg força um download grande em todos os PCs: fazer uma única vez.
+**Decisão do ensaio local R3:** manter FFmpeg e FFplay estáticos. As cinco
+prévias usam áudio sem janela, mas também precisam de seek, atempo, leitura de
+contêineres de vídeo e WAV por pipe. Um player menor exige validar esses caminhos,
+latência e saída física. DLLs compartilhadas exigem manter os dois executáveis
+obrigatórios da raiz compatíveis com clientes antigos, auditar dependências e
+licenças e testar os encoders por hardware. Não trocar o runtime sem essas provas.
+
+O pacote de ensaio sem a sonda duplicada, comparado à M3, passou de 995.984.957
+para 785.090.107 bytes descompactado; ZIP de 424.094.622 para 336.706.373 e
+instalador offline de 272.093.280 para 217.177.938. Não são tamanhos de release.
+O sync preserva a raiz antiga e reutiliza a sonda interna. Para reparo manual
+do ZIP reduzido é necessário o updater novo (ver `UPDATE.md`).
 
 ## Só entra com gatilho
 

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app_env import app_base_dir
+from app_env import app_base_dir, ffprobe_path
 from domain_models import Cancelled
 from http_clients import GraniteUploader
 from gemini_stt_quota import GeminiQuota
@@ -241,7 +241,8 @@ class GeminiTranscriptionUploader(GraniteUploader):
         settings = {**self.settings, **(form_fields or {})}
         config = gemini_transcription_config(settings)
         annotations = bool(settings.get("diarize") or settings.get("grok_diarize") or settings.get("gemini_timestamps"))
-        duration = audio_duration_seconds(path, ffprobe=app_base_dir() / "ffprobe.exe", ffmpeg=app_base_dir() / "ffmpeg.exe")
+        base = app_base_dir()
+        duration = audio_duration_seconds(path, ffprobe=ffprobe_path(base), ffmpeg=base / "ffmpeg.exe")
         limit = 1800 if annotations else 3600
         if duration is not None and duration > limit:
             raise ValueError(f"Gemini REST aceita até {limit // 60} minutos por arquivo. Divida o áudio antes de enviar.")

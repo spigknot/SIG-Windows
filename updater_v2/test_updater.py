@@ -55,6 +55,27 @@ class UpdaterV2ValidationTests(unittest.TestCase):
             self._zip_directory(root, zip_path)
             validate_zip(zip_path)
 
+    def test_full_accepts_internal_probe_but_not_missing_or_empty_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'package'
+            self._make_package(root, missing={'ffprobe.exe', '_internal/tools/ffprobe.exe'})
+            archive = root.parent / 'full.zip'
+            self._zip_directory(root, archive)
+            with self.assertRaises(UpdateError):
+                validate_zip(archive, full=True)
+            with self.assertRaises(UpdateError):
+                validate_install_tree(root)
+            probe = root / '_internal/tools/ffprobe.exe'
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            probe.touch()
+            with self.assertRaises(UpdateError):
+                validate_install_tree(root)
+            probe.write_bytes(b'fixture')
+            self._zip_directory(root, archive)
+            self.assertEqual(validate_zip(archive), 'full')
+            validate_zip(archive, full=True)
+            validate_install_tree(root)
+
     def test_prompts_directory_is_allowed(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "package"

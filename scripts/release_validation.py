@@ -34,7 +34,7 @@ REQUIRED_FULL_FILES = (
     "SigUpdater.exe",
     "ffmpeg.exe",
     "ffplay.exe",
-    "ffprobe.exe",
+    "_internal/tools/ffprobe.exe",
     "vad_worker.py",
     "prompts/historico_system.txt",
     "prompts/historico_user.txt",
@@ -63,7 +63,7 @@ INCREMENTAL_FORBIDDEN_TOP_LEVEL = {
 REQUIRED_INCREMENTAL_FILES = tuple(
     relative
     for relative in REQUIRED_FULL_FILES
-    if relative not in {"ffmpeg.exe", "ffplay.exe", "ffprobe.exe", "vad_worker.py"}
+    if relative not in {"ffmpeg.exe", "ffplay.exe", "_internal/tools/ffprobe.exe", "vad_worker.py"}
 )
 REQUIRED_INCREMENTAL_DIRECTORIES = ("_internal", "prompts", "modelos")
 DIFF_REQUIRED_FILES = ("sig.exe", "build-info.json", "removidos.txt")
@@ -115,6 +115,8 @@ def runtime_asset_fingerprint(runtime_root: Path) -> dict:
     files = {}
     for relative in RUNTIME_ASSET_FILES:
         path = runtime_root / relative
+        if relative == 'ffprobe.exe' and (runtime_root / '_internal/tools/ffprobe.exe').is_file():
+            path = runtime_root / '_internal/tools/ffprobe.exe'
         if not path.is_file():
             raise ValidationError(f"asset de runtime ausente: {path}")
         files[relative] = {
@@ -372,7 +374,7 @@ def validate_removidos_file(path: Path) -> list[str]:
     return validate_removidos_lines(path.read_text(encoding="utf-8").splitlines())
 
 
-def validate_package_layout(package_root: Path, full: bool = True, diff: bool = False) -> None:
+def validate_package_layout(package_root: Path, full: bool = True, diff: bool = False, *, development: bool = False) -> None:
     if not package_root.is_dir():
         raise ValidationError(f"raiz do pacote não encontrada: {package_root}")
     _assert_no_bad_layout(path.relative_to(package_root) for path in package_root.rglob("*"))
@@ -406,7 +408,11 @@ def validate_package_layout(package_root: Path, full: bool = True, diff: bool = 
         return
     required_files = REQUIRED_FULL_FILES if full else REQUIRED_INCREMENTAL_FILES
     required_dirs = REQUIRED_FULL_DIRECTORIES if full else REQUIRED_INCREMENTAL_DIRECTORIES
+    if full and not development and (package_root / 'ffprobe.exe').exists():
+        raise ValidationError('ffprobe.exe deve existir somente em _internal/tools')
     for relative in required_files:
+        if development and relative == '_internal/tools/ffprobe.exe':
+            relative = 'ffprobe.exe'
         if not (package_root / Path(relative)).is_file():
             raise ValidationError(f"componente obrigatório ausente: {relative}")
     for relative in required_dirs:
@@ -459,6 +465,8 @@ def validate_zip_layout(zip_path: Path, full: bool = True, diff: bool = False) -
                     raise ValidationError("removidos.txt inválido no ZIP diff")
                 return
             required_files = REQUIRED_FULL_FILES if full else REQUIRED_INCREMENTAL_FILES
+            if full and 'ffprobe.exe' in files:
+                raise ValidationError('ffprobe.exe deve existir somente em _internal/tools')
             for relative in required_files:
                 if relative not in files:
                     raise ValidationError(f"componente ausente no ZIP: {relative}")
@@ -613,7 +621,7 @@ def validate_current(
         raise ValidationError(
             f"versão congelada divergente: APP_VERSION={app_version}, executável={frozen_version}"
         )
-    validate_package_layout(package_root, full=True)
+    validate_package_layout(package_root, full=True, development=package_root.resolve() == (repo_root / 'dist').resolve())
     validate_frozen_dependencies(package_root)
     validate_updater_artifact(package_root, updater_metadata)
     if runtime_root is not None and runtime_manifest is not None:

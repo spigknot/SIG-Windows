@@ -39,6 +39,12 @@ def app_base_dir() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def ffprobe_path(base: Path) -> Path:
+    """Prefira a sonda sincronizada; dist e instalações antigas usam a raiz."""
+    managed = base / '_internal' / 'tools' / 'ffprobe.exe'
+    return managed if managed.is_file() else base / 'ffprobe.exe'
+
+
 def project_root() -> Path:
     """Raiz do projeto — contém assets/, dist/, src/, sig.spec."""
     if getattr(sys, "frozen", False):

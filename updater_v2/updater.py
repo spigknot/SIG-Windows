@@ -605,10 +605,18 @@ def _validate_removidos_entries(lines: list[str]) -> list[str]:
     return normalized
 
 
+def _runtime_files(names: set[str]) -> tuple[str, ...]:
+    """ZIPs antigos usam a raiz; desde R3 a sonda acompanha o sync interno."""
+    internal = '_internal/tools/ffprobe.exe'
+    if internal not in names:
+        return REQUIRED_RUNTIME_FILES
+    return tuple(internal if name == 'ffprobe.exe' else name for name in REQUIRED_RUNTIME_FILES)
+
+
 def _validate_required_names(
     file_names: set[str], all_names: set[str], *, full: bool
 ) -> None:
-    required_files = REQUIRED_UPDATE_FILES + (REQUIRED_RUNTIME_FILES if full else ())
+    required_files = REQUIRED_UPDATE_FILES + (_runtime_files(file_names) if full else ())
     for relative in required_files:
         if relative not in file_names:
             if "portaudio" in relative.casefold():
@@ -634,8 +642,8 @@ def _validate_top_level_names(file_names: set[str], all_names: set[str], *, full
             )
 
 
-def _validate_file_sizes(root: Path, *, full: bool) -> None:
-    required = REQUIRED_UPDATE_FILES + (REQUIRED_RUNTIME_FILES if full else ())
+def _validate_file_sizes(root: Path, files: set[str], *, full: bool) -> None:
+    required = REQUIRED_UPDATE_FILES + (_runtime_files(files) if full else ())
     for relative in required:
         path = root / Path(*PurePosixPath(relative).parts)
         if not path.is_file():
@@ -675,7 +683,7 @@ def validate_zip(zip_path: Path, *, full: bool | None = None) -> str:
                     raise UpdateError("o pacote descompactado excede o limite permitido")
             _validate_entry_topology(entries)
             file_names = {name for name, is_directory in entries.items() if not is_directory}
-            all_runtime_present = set(REQUIRED_RUNTIME_FILES) <= file_names
+            all_runtime_present = set(_runtime_files(file_names)) <= file_names
             is_diff = DIFF_REMOVED_FILE in file_names
             if full is None:
                 full = all_runtime_present
@@ -740,7 +748,7 @@ def validate_install_tree(root: Path, *, full: bool = True) -> None:
     files = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
     names = {path.relative_to(root).as_posix() for path in root.rglob("*")}
     _validate_required_names(files, names, full=full)
-    _validate_file_sizes(root, full=full)
+    _validate_file_sizes(root, files, full=full)
 
 
 def validate_target_shell(root: Path) -> None:

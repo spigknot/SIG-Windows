@@ -162,6 +162,7 @@ repositório.
 | `src/domain_models.py` | 151 | `AudioJob` (não-hashable — usar `id(job)` como chave), `Cancelled` e acessores do job. |
 | `src/batch_errors.py` | 119 | Rótulos curtos dos erros do lote (uma linha viva por TIPO, com contagem). |
 | `src/media_probe.py` | 107 | Duração de mídia: cabeçalho WAV (barato) e sonda `ffprobe`/`ffmpeg -i` (resumo antes do envio). |
+| Sonda do pacote | — | `app_env.ffprobe_path` prefere `_internal/tools/ffprobe.exe`; `scripts/release.py` copia de `dist/` e `tests/test_ffprobe_distribution.py` verifica layout e integridade. |
 | `src/batch_execution.py` | 85 | Futures do lote com cancelamento imediato (`cancellable_executor`, `iter_completed`) e `split_balanced` do VAD. |
 | `src/batch_workflow.py` | 211 | Orquestra as etapas do lote e notifica a interface pela fila. Não cria janelas nem acessa widgets. |
 | `src/batch_control.py` | 162 | Sinaliza cancelamento, encerra processos, oferece relatório parcial e calcula progresso por fase ou pipeline. Sem Tk. |

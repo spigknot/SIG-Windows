@@ -45,9 +45,11 @@ class SmartJoinPipelineTests(unittest.TestCase):
             self.assertEqual(p._get_ffprobe(), probe)
             root_probe = root / "ffprobe.exe"
             root_probe.write_bytes(b"root probe")
+            # A cópia antiga da raiz não pode ocultar a sonda atualizada pelo sync.
+            self.assertEqual(p._get_ffprobe(), probe)
+            probe.unlink()
             self.assertEqual(p._get_ffprobe(), root_probe)
             root_probe.unlink()
-            probe.unlink()
             self.assertIsNone(p._get_ffprobe())
 
     def test_copy_seek_keeps_keyframe_and_limits_packets(self):
